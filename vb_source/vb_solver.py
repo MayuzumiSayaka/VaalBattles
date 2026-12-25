@@ -936,8 +936,11 @@ def _local_polish(
     enemy_grid: tuple[Squad | None, ...],
     objective: str,
     sim_cache: dict[tuple, BattleResult],
+    *,
+    locked_empty_slot: int | None = None,
 ) -> BattleResult:
     """Run full 2-opt swap + 3-cycle local search in the exact simulator until convergence."""
+    active_slots = tuple(s for s in range(NUM_SLOTS) if s != locked_empty_slot)
 
     def eval_grid(g: tuple[Squad | None, ...]) -> BattleResult:
         sig = tuple(None if sq is None else (sq.troop.id, sq.count, sq.tier) for sq in g)
@@ -953,9 +956,9 @@ def _local_polish(
     while improved:
         improved = False
         cur = list(best.player_grid)
-        # All 28 pairwise swaps
-        for i in range(NUM_SLOTS):
-            for j in range(i + 1, NUM_SLOTS):
+        # All pairwise swaps across unlocked slots
+        for idx_i, i in enumerate(active_slots):
+            for j in active_slots[idx_i + 1:]:
                 if cur[i] is None and cur[j] is None:
                     continue
                 if (
@@ -974,11 +977,11 @@ def _local_polish(
                     improved = True
         if improved:
             continue
-        # 3-cycles (handles simultaneous triangle rotations like Shaman + Melee + Sniper)
+        # 3-cycles across unlocked slots (handles simultaneous triangle rotations like Shaman + Melee + Sniper)
         cur = list(best.player_grid)
-        for i in range(NUM_SLOTS):
-            for j in range(i + 1, NUM_SLOTS):
-                for k in range(j + 1, NUM_SLOTS):
+        for idx_i, i in enumerate(active_slots):
+            for idx_j, j in enumerate(active_slots[idx_i + 1:], start=idx_i + 1):
+                for k in active_slots[idx_j + 1:]:
                     if cur[i] is None and cur[j] is None and cur[k] is None:
                         continue
                     for a, b, c in ((j, k, i), (k, i, j)):
@@ -1614,9 +1617,17 @@ class SolveReport:
     monte_carlo: MonteCarloSummary | None = None
 
 
-def _best_siege_slot_for_result(res: BattleResult) -> tuple[int, float]:
-    """Choose the safest empty Backline slot (4..7) for a Siege Weapon and return (slot, safety_bonus)."""
-    empty_back = [s for s in range(NUM_COLS, NUM_SLOTS) if res.player_grid[s] is None]
+def _best_siege_slot_for_result(
+    res: BattleResult,
+    locked_siege_slot: int | None = None,
+) -> tuple[int, float]:
+    """Choose the safest empty Backline slot (4..7) for a Siege Weapon (or evaluate a gate-locked slot)."""
+    if locked_siege_slot is not None and NUM_COLS <= locked_siege_slot < NUM_SLOTS:
+        if res.player_grid[locked_siege_slot] is not None:
+            return -1, -1e9
+        empty_back = [locked_siege_slot]
+    else:
+        empty_back = [s for s in range(NUM_COLS, NUM_SLOTS) if res.player_grid[s] is None]
     if not empty_back:
         return -1, -1e9
 
@@ -1661,10 +1672,11 @@ def _score_with_siege(
     grid: tuple[Squad | None, ...],
     enemy_grid: tuple[Squad | None, ...],
     objective: str,
+    locked_siege_slot: int | None = None,
 ) -> tuple[BattleResult, int, float]:
-    """Simulate a <=7-squad grid and pick the safest empty Backline slot for the Siege Weapon."""
+    """Simulate a <=7-squad grid and pick the safest empty Backline slot (or locked Gate slot) for Siege."""
     res = simulate_battle(grid, enemy_grid, objective=objective, build_details=True)
-    s_slot, s_bonus = _best_siege_slot_for_result(res)
+    s_slot, s_bonus = _best_siege_slot_for_result(res, locked_siege_slot=locked_siege_slot)
     res.siege_slot = s_slot
     return res, s_slot, res.score + s_bonus
 
@@ -1677,6 +1689,7 @@ def solve_battle(
     baseline_grid: Sequence[Squad | None] | None = None,
     allow_bench: bool = False,
     has_siege_weapon: bool = False,
+    locked_siege_slot: int | None = None,
     mc_simulations: int = 0,
     top_k_prescreen: int = 160,
 ) -> SolveReport:
@@ -1693,6 +1706,11 @@ def solve_battle(
     active_squads = [sq for sq in player_squads if sq is not None and sq.count > 0][:NUM_SLOTS]
 
     if has_siege_weapon:
+        lock_s = (
+            int(locked_siege_slot)
+            if (locked_siege_slot is not None and NUM_COLS <= int(locked_siege_slot) < NUM_SLOTS)
+            else None
+        )
         baseline = (
             simulate_battle(baseline_grid, e_grid, objective=objective, build_details=True)
             if baseline_grid is not None
@@ -1701,7 +1719,7 @@ def solve_battle(
         if not active_squads:
             empty = (None,) * NUM_SLOTS
             best = simulate_battle(empty, e_grid, objective=objective, build_details=True)
-            best.siege_slot = 4
+            best.siege_slot = lock_s if lock_s is not None else 4
             return SolveReport(best=best, alternatives=(), baseline=baseline, evaluated_total=1, full_sims=1, exhaustive=True)
 
         # Build candidate <=7-squad subsets: if 8 squads provided, try benching each 1 squad; if <=7, use directly
@@ -1716,11 +1734,14 @@ def solve_battle(
         candidates: list[tuple[float, BattleResult]] = []
 
         for sub in subsets:
-            # Generate placements with at least 1 empty Backline slot (for the Siege Weapon)
-            sub_grids = [
-                g for g in _unique_grid_permutations(sub)
-                if any(g[bs] is None for bs in range(NUM_COLS, NUM_SLOTS))
-            ]
+            # Generate placements leaving the locked Gate slot (or any Backline slot) open for the Siege Weapon
+            if lock_s is not None:
+                sub_grids = [g for g in _unique_grid_permutations(sub) if g[lock_s] is None]
+            else:
+                sub_grids = [
+                    g for g in _unique_grid_permutations(sub)
+                    if any(g[bs] is None for bs in range(NUM_COLS, NUM_SLOTS))
+                ]
             eval_tot += len(sub_grids)
             if len(sub_grids) <= 180:
                 pick_grids = sub_grids
@@ -1737,10 +1758,27 @@ def solve_battle(
                 sub_best_raw.append(sim_cache[sig])
             sub_best_raw.sort(key=lambda r: r.score, reverse=True)
 
-            # Polish top 2 seeds per subset keeping >=1 empty backline slot
+            # Polish top 2 seeds per subset keeping the Siege slot open (and ensuring a surviving frontline shield!)
             for seed in sub_best_raw[:2]:
-                opt = _local_polish(seed.player_grid, e_grid, objective, sim_cache)
+                opt = _local_polish(seed.player_grid, e_grid, objective, sim_cache, locked_empty_slot=lock_s)
                 opt_g = opt.player_grid
+                if lock_s is not None:
+                    res_s, _ss, sc_s = _score_with_siege(opt_g, e_grid, objective, locked_siege_slot=lock_s)
+                    best_cand = (sc_s, res_s)
+                    # If the frontline shield right ahead of the locked Gate slot is empty or dies, try swapping a tank there
+                    shield_f = lock_s - NUM_COLS
+                    f_oc = res_s.player_outcomes.get(shield_f)
+                    if f_oc is None or f_oc.surviving_count <= 0:
+                        for alt_s in range(NUM_SLOTS):
+                            if alt_s in (lock_s, shield_f) or opt_g[alt_s] is None:
+                                continue
+                            gl = list(opt_g)
+                            gl[shield_f], gl[alt_s] = gl[alt_s], gl[shield_f]
+                            r_sw, _ss2, sc_sw = _score_with_siege(tuple(gl), e_grid, objective, locked_siege_slot=lock_s)
+                            if sc_sw > best_cand[0]:
+                                best_cand = (sc_sw, r_sw)
+                    candidates.append(best_cand)
+                    continue
                 if not any(opt_g[bs] is None for bs in range(NUM_COLS, NUM_SLOTS)):
                     # Swap the empty front slot into the weakest backline slot
                     empty_f = next((fs for fs in range(NUM_COLS) if opt_g[fs] is None), -1)
@@ -2010,6 +2048,7 @@ def select_best_army_from_pool(
     required_power: int = 0,
     allow_bench: bool = False,
     has_siege_weapon: bool = False,
+    locked_siege_slot: int | None = None,
     mc_simulations: int = 0,
     max_squads: int = NUM_SLOTS,
 ) -> LoadoutRecommendation:
@@ -2028,7 +2067,7 @@ def select_best_army_from_pool(
     if active_army:
         current_army_report = solve_battle(
             active_army, e_grid, objective=objective, allow_bench=allow_bench,
-            has_siege_weapon=has_siege_weapon, top_k_prescreen=60,
+            has_siege_weapon=has_siege_weapon, locked_siege_slot=locked_siege_slot, top_k_prescreen=60,
         )
 
     if len(pool) <= deploy_cap:
@@ -2040,6 +2079,7 @@ def select_best_army_from_pool(
             baseline_grid=(current_army_report.best.player_grid if current_army_report else None),
             allow_bench=allow_bench,
             has_siege_weapon=has_siege_weapon,
+            locked_siege_slot=locked_siege_slot,
             mc_simulations=mc_simulations,
         )
     else:
@@ -2207,6 +2247,7 @@ def select_best_army_from_pool(
             baseline_grid=(current_army_report.best.player_grid if current_army_report else None),
             allow_bench=allow_bench,
             has_siege_weapon=has_siege_weapon,
+            locked_siege_slot=locked_siege_slot,
             mc_simulations=mc_simulations,
             top_k_prescreen=120,
         )

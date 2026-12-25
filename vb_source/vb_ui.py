@@ -255,8 +255,9 @@ class HowToUseDialog(tk.Toplevel):
                 "#f5c249",
                 f"Enter the battle and press [{hk_scan}] once on the Battlefield screen. VaalBattles overlays exact "
                 "2×4 positions (F1–F4 Frontline, B1–B4 Backline), buff synergy lines, a crimson \u2316 FOCUS FIRST crosshair "
-                "on the deadliest enemy squad to kill first, and Siege Weapon (7+1) shielding. Once combat starts, the "
-                "overlay switches to a compact live Win Probability gauge that updates dynamically as troops deplete.",
+                "on the deadliest enemy squad, and automatically detects the CHECKPOINT gate lane to lock your Siege "
+                "Weapon (Catapult / Trebuchet) facing the gate while shielding it with a surviving defender. Once combat "
+                "starts, the overlay switches to a compact live Win Probability gauge as troops deplete.",
             ),
         )
 
@@ -549,6 +550,7 @@ class VaalBattlesApp:
         self.objective_var = tk.StringVar(value=self.settings.get("objective", OBJECTIVE_PRESERVE))
         self.allow_bench_var = tk.BooleanVar(value=bool(self.settings.get("allow_bench", False)))
         self.siege_weapon_var = tk.BooleanVar(value=False)
+        self.siege_slot_var = tk.StringVar(value="Auto")
         self.auto_overlay_var = tk.BooleanVar(value=bool(self.settings.get("auto_show_overlay_on_scan", True)))
         self.live_battle_var = tk.BooleanVar(value=bool(self.settings.get("live_battle_tracker", True)))
         try:
@@ -818,11 +820,20 @@ class VaalBattlesApp:
         ).pack(side="left", padx=(0, 6))
 
         tk.Checkbutton(
-            left_ctrl, text="Siege Weapon (7+1)", variable=self.siege_weapon_var,
+            left_ctrl, text="Siege (7+1)", variable=self.siege_weapon_var,
             command=self._on_option_change,
             bg=t.panel, fg="#f5c249", selectcolor=t.panel_3, activebackground=t.panel,
             activeforeground="#f5c249", font=("Segoe UI", 8, "bold"),
-        ).pack(side="left", padx=(0, 6))
+        ).pack(side="left", padx=(0, 2))
+
+        tk.Label(left_ctrl, text="Gate:", bg=t.panel, fg=t.muted, font=("Segoe UI", 8)).pack(side="left")
+        gmenu = tk.OptionMenu(left_ctrl, self.siege_slot_var, "Auto", "B1", "B2", "B3", "B4", command=lambda _v: self._on_siege_slot_change())
+        gmenu.configure(
+            bg=t.panel_3, fg="#f5c249", activebackground=t.panel_2, activeforeground="#f5c249",
+            highlightthickness=1, highlightbackground=t.btn_border, bd=0, padx=5, pady=1, font=("Segoe UI", 8, "bold"),
+        )
+        gmenu["menu"].configure(bg=t.panel_2, fg=t.text)
+        gmenu.pack(side="left", padx=(2, 6))
 
         tk.Checkbutton(
             left_ctrl, text="Auto-Overlay on Scan", variable=self.auto_overlay_var,
@@ -1067,6 +1078,16 @@ class VaalBattlesApp:
             border = t.primary_border if active else t.btn_border
             btn.configure(bg=bg, fg=fg, highlightbackground=border, font=("Segoe UI", 8, "bold" if active else "normal"))
 
+    def _locked_siege_slot(self) -> int | None:
+        val = self.siege_slot_var.get()
+        mapping = {"B1": 4, "B2": 5, "B3": 6, "B4": 7}
+        return mapping.get(val)
+
+    def _on_siege_slot_change(self):
+        if self._locked_siege_slot() is not None and not bool(self.siege_weapon_var.get()):
+            self.siege_weapon_var.set(True)
+        self.run_solver()
+
     def _on_option_change(self):
         self._save_prefs()
         self.run_solver()
@@ -1092,6 +1113,7 @@ class VaalBattlesApp:
         self.last_loadout = None
         self.last_required_power = 0
         self.siege_weapon_var.set(False)
+        self.siege_slot_var.set("Auto")
         self._last_screen_was_atlas = False
         self._watch_reserves_overlay = False
         self._disarm_live_battle(clear_update=True)
@@ -1139,6 +1161,7 @@ class VaalBattlesApp:
         self.last_loadout = None
         self.last_required_power = 0
         self.siege_weapon_var.set(False)
+        self.siege_slot_var.set("Auto")
         self._last_screen_was_atlas = False
         self._watch_reserves_overlay = False
         self.view_mode = "optimal"
@@ -1248,6 +1271,7 @@ class VaalBattlesApp:
             self.current_player_grid = [None] * NUM_SLOTS
             self.last_required_power = scan.required_power or 0
             self.siege_weapon_var.set(bool(scan.requires_siege or scan.has_siege_weapon))
+            self.siege_slot_var.set("Auto")
             self._last_screen_was_atlas = True
             self._reserves_screen_open = False
             self.view_mode = "optimal"
@@ -1272,6 +1296,10 @@ class VaalBattlesApp:
         self.last_loadout = None
         self.last_required_power = 0
         self.siege_weapon_var.set(bool(scan.has_siege_weapon))
+        if scan.has_siege_weapon and scan.gate_slot is not None and NUM_COLS <= scan.gate_slot < NUM_SLOTS:
+            self.siege_slot_var.set(SHORT_SLOT_LABELS[scan.gate_slot])
+        else:
+            self.siege_slot_var.set("Auto")
 
         self.enemy_grid = scan.enemy_grid()
         self.current_player_grid = scan.player_grid()
@@ -1303,11 +1331,12 @@ class VaalBattlesApp:
         objective = self.objective_var.get()
         allow_bench = bool(self.allow_bench_var.get())
         has_siege = bool(self.siege_weapon_var.get())
+        locked_siege = self._locked_siege_slot() if has_siege else None
         mc_sims = int(self.mc_simulations_var.get())
         req_power = int(self.last_required_power)
 
         self._busy = True
-        siege_note = " (7+1 Siege)" if has_siege else ""
+        siege_note = f" (7+1 Siege \u2192 {SHORT_SLOT_LABELS[locked_siege]})" if (has_siege and locked_siege is not None) else (" (7+1 Siege)" if has_siege else "")
         self.status_var.set(f"Selecting best army{siege_note} from {len(pool)} troops + {mc_sims:,} simulations...")
 
         def _worker():
@@ -1320,6 +1349,7 @@ class VaalBattlesApp:
                     required_power=req_power,
                     allow_bench=allow_bench,
                     has_siege_weapon=has_siege,
+                    locked_siege_slot=locked_siege,
                     mc_simulations=mc_sims,
                 )
                 solve_ms = (time.perf_counter() - t0) * 1000.0
@@ -1417,10 +1447,11 @@ class VaalBattlesApp:
         objective = self.objective_var.get()
         allow_bench = bool(self.allow_bench_var.get())
         has_siege = bool(self.siege_weapon_var.get())
+        locked_siege = self._locked_siege_slot() if has_siege else None
         mc_sims = int(self.mc_simulations_var.get())
 
         self._busy = True
-        mode_lbl = "7+1 Siege" if has_siege else "2x4"
+        mode_lbl = f"7+1 Siege ({SHORT_SLOT_LABELS[locked_siege]})" if (has_siege and locked_siege is not None) else ("7+1 Siege" if has_siege else "2x4")
         self.status_var.set(f"Solving {mode_lbl} placement + running {mc_sims:,} Monte Carlo simulations...")
 
         def _worker():
@@ -1433,6 +1464,7 @@ class VaalBattlesApp:
                     baseline_grid=baseline,
                     allow_bench=allow_bench,
                     has_siege_weapon=has_siege,
+                    locked_siege_slot=locked_siege,
                     mc_simulations=mc_sims,
                 )
                 solve_ms = (time.perf_counter() - t0) * 1000.0

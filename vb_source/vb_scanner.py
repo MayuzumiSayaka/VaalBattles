@@ -254,6 +254,8 @@ class ScanResult:
     has_siege_weapon: bool = False
     requires_siege: bool = False
     siege_box: tuple[int, int, int, int] | None = None
+    gate_slot: int | None = None  # Backline slot 4..7 (B1..B4) facing the CHECKPOINT gate
+    checkpoint_box: tuple[int, int, int, int] | None = None
     warnings: list[str] = field(default_factory=list)
 
     def enemy_grid(self) -> list[Squad | None]:
@@ -1290,6 +1292,115 @@ class BattlefieldScanner:
                 return True, slot_box
         return False, None
 
+    def _detect_checkpoint_gate(
+        self,
+        frame_bgr: np.ndarray,
+        scale: float,
+        player_centers: Sequence[tuple[float, float]],
+        enemy_centers: Sequence[tuple[float, float]],
+    ) -> tuple[int | None, tuple[int, int, int, int] | None]:
+        """Locate PoE2's world 'CHECKPOINT' gate label and map it to the facing Backline lane (B1..B4).
+
+        Even though battlefield terrain and gate art vary by biome, PoE2 consistently places the
+        crisp dark-pill white 'CHECKPOINT' nameplate on the gate behind the enemy army. Projecting
+        its center onto the 4 diagonal lane rays (B_c -> EB_c) identifies the exact Siege slot.
+        """
+        if frame_bgr is None or frame_bgr.size == 0 or len(player_centers) < NUM_SLOTS or len(enemy_centers) < NUM_SLOTS:
+            return None, None
+        h, w = frame_bgr.shape[:2]
+        rx0 = max(0, int(round(w * 0.25)))
+        ry0 = max(0, int(round(h * 0.02)))
+        rx1 = min(w, int(round(w * 0.98)))
+        ry1 = min(h, int(round(h * 0.78)))
+        roi = frame_bgr[ry0:ry1, rx0:rx1]
+        if roi.size == 0:
+            return None, None
+
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        sat = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)[:, :, 1]
+        white_txt = ((gray >= 155) & (sat <= 55)).astype(np.uint8) * 255
+        kx = max(5, int(round(12.0 * scale)))
+        ky = max(2, int(round(3.0 * scale)))
+        merged = cv2.dilate(white_txt, np.ones((ky, kx), np.uint8), iterations=1)
+        n_lbl, _labels, stats, _centroids = cv2.connectedComponentsWithStats(merged)
+
+        p_mid = np.mean(np.array(player_centers[:NUM_SLOTS], dtype=np.float64), axis=0)
+        e_mid = np.mean(np.array(enemy_centers[:NUM_SLOTS], dtype=np.float64), axis=0)
+        axis_pe = e_mid - p_mid
+
+        min_bw, max_bw = int(round(65.0 * scale)), int(round(205.0 * scale))
+        min_bh, max_bh = int(round(9.0 * scale)), int(round(32.0 * scale))
+        pad_x = max(4, int(round(6.0 * scale)))
+        pad_y = max(3, int(round(5.0 * scale)))
+
+        cands: list[tuple[float, int, int, int, int, np.ndarray]] = []
+        for i in range(1, n_lbl):
+            bx, by, bw, bh, _area = stats[i]
+            if not (min_bw <= bw <= max_bw and min_bh <= bh <= max_bh):
+                continue
+            if (bw / max(1.0, float(bh))) < 2.5:
+                continue
+            x0 = max(0, int(bx) - pad_x)
+            y0 = max(0, int(by) - pad_y)
+            x1 = min(roi.shape[1], int(bx + bw) + pad_x)
+            y1 = min(roi.shape[0], int(by + bh) + pad_y)
+            # Reject labels on the player side of the battlefield (e.g. 'PRISON HIDEOUT')
+            cx_abs = rx0 + (x0 + x1) * 0.5
+            cy_abs = ry0 + (y0 + y1) * 0.5
+            if float(np.dot(np.array([cx_abs, cy_abs]) - p_mid, axis_pe)) <= 0.0:
+                continue
+            crop = roi[y0:y1, x0:x1]
+            cg = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+            dark_frac = float((cg < 60).mean())
+            if dark_frac < 0.42:
+                continue
+            cands.append((dark_frac, rx0 + x0, ry0 + y0, rx0 + x1, ry0 + y1, crop))
+
+        if not cands:
+            return None, None
+        # Darkest crisp nameplate first — CHECKPOINT typically scores ~0.75-0.85 and matches on the 1st OCR check!
+        cands.sort(key=lambda item: item[0], reverse=True)
+
+        cp_box: tuple[int, int, int, int] | None = None
+        for _df, x0, y0, x1, y1, crop in cands[:8]:
+            txt = self._ocr.read_text(crop).strip()
+            alpha = "".join(ch for ch in txt.lower() if ch.isalpha())
+            if not alpha:
+                continue
+            if "check" in alpha or "point" in alpha or (len(alpha) >= 7 and sum(1 for ch in "checkpoint" if ch in alpha) >= 7):
+                cp_box = (int(x0), int(y0), int(x1), int(y1))
+                break
+
+        if cp_box is None:
+            return None, None
+
+        cx = (cp_box[0] + cp_box[2]) * 0.5
+        cy = (cp_box[1] + cp_box[3]) * 0.5
+        pt = np.array([cx, cy], dtype=np.float64)
+
+        best_col = -1
+        best_perp = 1e18
+        for col in range(NUM_COLS):
+            p0 = np.array(player_centers[NUM_COLS + col], dtype=np.float64)
+            p1 = np.array(enemy_centers[NUM_COLS + col], dtype=np.float64)
+            dvec = p1 - p0
+            dnorm = float(np.linalg.norm(dvec))
+            if dnorm < 1.0:
+                continue
+            uvec = dvec / dnorm
+            rel = pt - p0
+            proj = float(np.dot(rel, uvec))
+            if proj <= 0.0:
+                continue
+            perp = float(np.linalg.norm(rel - proj * uvec))
+            if perp < best_perp:
+                best_perp = perp
+                best_col = col
+
+        if best_col < 0:
+            return None, cp_box
+        return NUM_COLS + best_col, cp_box
+
     def _find_atlas_grid_anywhere(self, frame_bgr: np.ndarray, scale: float) -> tuple[float, float] | None:
         """Locate an Atlas Map Node 2x4 enemy card grid ANYWHERE on the full captured screen!
 
@@ -1706,6 +1817,11 @@ class BattlefieldScanner:
         has_siege, siege_box = (
             self._detect_battlefield_siege(frame_bgr, scale) if battlefield_detected else (False, None)
         )
+        gate_slot, checkpoint_box = (
+            self._detect_checkpoint_gate(frame_bgr, scale, player_centers, enemy_centers)
+            if battlefield_detected
+            else (None, None)
+        )
 
         if roster_slots and roster_total:
             calc_p = sum(
@@ -1734,6 +1850,8 @@ class BattlefieldScanner:
             player_deployed_power=player_deployed,
             has_siege_weapon=has_siege,
             siege_box=siege_box,
+            gate_slot=gate_slot,
+            checkpoint_box=checkpoint_box,
             warnings=warnings,
         )
 

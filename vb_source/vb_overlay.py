@@ -575,24 +575,45 @@ class BattlefieldOverlay:
         # 2b. If Siege Weapon is active, draw a dedicated golden SIEGE WEAPON guide at best.siege_slot!
         if 0 <= best.siege_slot < NUM_SLOTS:
             scx, scy = p_centers[best.siege_slot]
+            gate_matched = (scan is not None and scan.checkpoint_box is not None and scan.gate_slot == best.siege_slot)
+            # When CHECKPOINT gate was detected on the battlefield, draw a golden line of fire straight to it!
+            if scan is not None and scan.checkpoint_box is not None:
+                gx0, gy0, gx1, gy1 = scan.checkpoint_box
+                gcx = (gx0 + gx1) * 0.5
+                gcy = (gy0 + gy1) * 0.5
+                c.create_line(
+                    scx, scy, gcx, gcy, fill=_SIEGE_GOLD, width=2, dash=(8, 6), arrow=tk.LAST,
+                )
+                c.create_rectangle(gx0 - 3, gy0 - 3, gx1 + 3, gy1 + 3, outline=_SIEGE_GOLD, width=2)
+                gpw = max(36, int(round(40 * scale)))
+                gph = max(9, int(round(9.5 * scale)))
+                gpy = gy0 - gph - 4
+                c.create_rectangle(gcx - gpw, gpy - gph, gcx + gpw, gpy + gph, fill="#1c1408", outline=_SIEGE_GOLD, width=2)
+                c.create_text(
+                    gcx, gpy, text=f"GATE \u2192 {SHORT_SLOT_LABELS[best.siege_slot]}", fill=_SIEGE_GOLD,
+                    font=("Segoe UI", max(7, int(round(8.2 * scale))), "bold"),
+                )
+
             s_photo = _siege_badge_photo(badge_sz, _SIEGE_GOLD, self.win)
             self._photos.append(s_photo)
             c.create_image(scx, scy, image=s_photo)
 
             pill_y = scy - badge_sz * 0.5 - 12 * scale
+            pill_lbl = f"{SHORT_SLOT_LABELS[best.siege_slot]} \u2022 SIEGE"
             pw = max(38, int(round(44 * scale)))
             ph = max(10, int(round(10 * scale)))
             c.create_rectangle(scx - pw, pill_y - ph, scx + pw, pill_y + ph, fill="#1e1508", outline=_SIEGE_GOLD, width=2)
             c.create_text(
-                scx, pill_y, text=f"{SHORT_SLOT_LABELS[best.siege_slot]} \u2022 SIEGE", fill=_SIEGE_GOLD,
+                scx, pill_y, text=pill_lbl, fill=_SIEGE_GOLD,
                 font=("Segoe UI", max(8, int(round(8.8 * scale))), "bold"),
             )
             sub_y = scy + badge_sz * 0.5 + 13 * scale
-            bw = max(68, int(round(74 * scale)))
+            sub_lbl = "Siege Weapon (Faces Gate)" if gate_matched else "Siege Weapon (Protected)"
+            bw = max(72, int(round(78 * scale)))
             bh = max(10, int(round(11 * scale)))
             c.create_rectangle(scx - bw, sub_y - bh, scx + bw, sub_y + bh, fill="#18120a", outline=_SIEGE_GOLD, width=1)
             c.create_text(
-                scx, sub_y, text="Siege Weapon (Protected)", fill="#fff0c4",
+                scx, sub_y, text=sub_lbl, fill="#fff0c4",
                 font=("Segoe UI", max(7, int(round(8.0 * scale))), "bold"),
             )
             # Tag the bottom-left Siege Weapon box with "-> B1" so player drags it straight there!
