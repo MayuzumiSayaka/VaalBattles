@@ -1061,20 +1061,22 @@ class BattlefieldScanner:
         reserve_boxes = reserves_pool_boxes_for_screen(w, h)
 
         # Quick probe on top row of YOUR ARMY + first 2 RESERVE slots (~15ms)
-        probe_hits = 0
+        army_hits = 0
+        res_hits = 0
         probe_cache: dict[tuple[str, int], tuple[str | None, float]] = {}
         for idx in range(4):
             m = self._match_card_cell(frame_bgr, army_boxes[idx])
             probe_cache[("army", idx)] = m
             if m[0] and m[1] >= 0.58:
-                probe_hits += 1
+                army_hits += 1
         for idx in range(2):
             m = self._match_card_cell(frame_bgr, reserve_boxes[idx])
             probe_cache[("res", idx)] = m
             if m[0] and m[1] >= 0.58:
-                probe_hits += 1
+                res_hits += 1
 
-        if probe_hits < 2:
+        # Require either both panels active, >=2 Reserve cards, or >=3 YOUR ARMY cards (avoids shifted Atlas collisions)
+        if not (res_hits >= 2 or (army_hits >= 1 and res_hits >= 1) or army_hits >= 3):
             return None
 
         roster_slots: dict[int, DetectedSlot] = {}
@@ -1271,8 +1273,25 @@ class BattlefieldScanner:
                 break
 
         # Fit exact 2-row x 4-col Atlas card lattice (col_step=81*scale, row_step=70*scale) to peaks
-        best_fit: tuple[int, float, float, float] | None = None  # (inlier_count, score_sum, ox, oy)
+        best_fit: tuple[int, int, float, float, float, tuple[int, ...]] | None = None
         tol = 11.0 * scale
+        ep_dx0 = (ATLAS_ENEMY_POWER_REF[0] - ATLAS_COLS_REF_X[0][0]) * scale
+        ep_dx1 = (ATLAS_ENEMY_POWER_REF[2] - ATLAS_COLS_REF_X[0][0]) * scale
+        ep_dy0 = (ATLAS_ENEMY_POWER_REF[1] - ATLAS_ROW_BACK_REF_Y[0]) * scale
+        ep_dy1 = (ATLAS_ENEMY_POWER_REF[3] - ATLAS_ROW_BACK_REF_Y[0]) * scale
+
+        def _has_header_ink(ox_f: float, oy_f: float) -> int:
+            """Quick check (no OCR) whether bright ENEMY POWER text sits directly above Row II."""
+            x0 = max(0, min(w - 1, int(round(ox_f + ep_dx0))))
+            x1 = max(x0 + 1, min(w, int(round(ox_f + ep_dx1))))
+            y0 = max(0, min(h - 1, int(round(oy_f + ep_dy0))))
+            y1 = max(y0 + 1, min(h, int(round(oy_f + ep_dy1))))
+            patch = frame_bgr[y0:y1, x0:x1]
+            if patch.size == 0:
+                return 0
+            bright = int((patch.min(axis=2) >= 135).sum())
+            return 1 if 18 <= bright <= int(patch.shape[0] * patch.shape[1] * 0.45) else 0
+
         for _sc, ax, ay in unique_cards:
             for a_row in (0, 1):
                 for a_col in range(NUM_COLS):
@@ -1295,15 +1314,19 @@ class BattlefieldScanner:
                         ref_ox = float(np.mean([px - ci * col_step for ci, _ri, px, _py, _sc in inliers]))
                         ref_oy = float(np.mean([py - ri * row_step for _ci, ri, _px, py, _sc in inliers]))
                         sc_sum = sum(s for *_, s in inliers)
-                        cand = (len(inliers), sc_sum, ref_ox, ref_oy)
-                        if best_fit is None or cand[:2] > best_fit[:2]:
+                        # Map lattice (ri=0 Back -> 4+ci, ri=1 Front -> ci) to solver slot indices for fine-tuning
+                        matched_slots = tuple(sorted((ci if ri == 1 else NUM_COLS + ci) for ci, ri, *_ in inliers))
+                        hdr_ok = _has_header_ink(ref_ox, ref_oy)
+                        cand = (len(inliers), hdr_ok, sc_sum, ref_ox, ref_oy, matched_slots)
+                        if best_fit is None or cand[:3] > best_fit[:3]:
                             best_fit = cand
 
         if best_fit is None:
             return None
 
-        # Fine-tune (ox, oy) within +-3px at full resolution so card count plaques align pixel-perfectly!
-        _, _, raw_ox, raw_oy = best_fit
+        # Fine-tune (ox, oy) within +-2px using the actual matched slots (works for sparse & single-row maps!)
+        _, _, _, raw_ox, raw_oy, matched_slots = best_fit
+        check_slots = matched_slots[:4] if len(matched_slots) >= 2 else tuple(range(NUM_SLOTS))
         best_fine = (raw_ox, raw_oy)
         best_fine_sc = -1.0
         for dy in (-2, 0, 2):
@@ -1311,7 +1334,7 @@ class BattlefieldScanner:
                 cand_boxes = atlas_enemy_boxes_from_origin(raw_ox + dx, raw_oy + dy, w, h)
                 tot_sc = 0.0
                 good = 0
-                for idx in (0, 1, 4, 5):
+                for idx in check_slots:
                     fn, sc = self._match_card_cell(frame_bgr, cand_boxes[idx])
                     if fn and sc >= 0.56:
                         tot_sc += sc
