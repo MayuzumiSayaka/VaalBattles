@@ -1,0 +1,1335 @@
+"""Main VaalBattles interactive visual battlefield planner, roster editor, and overlay controller."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import queue
+import threading
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from PIL import Image, ImageDraw, ImageTk
+
+from vb_assets import resolve_asset
+from vb_brand import EYE_CENTER, EyeAnimationController, logo_with_gaze
+from vb_config import APP_DIR, APP_VERSION, DATA_DIR, SETTINGS_PATH
+from vb_overlay import BattlefieldOverlay, SLOT_COLORS
+from vb_scanner import BattlefieldScanner, ScanResult
+from vb_solver import (
+    ADJACENT_SLOTS,
+    ALIGNED_SLOTS,
+    BattleResult,
+    NUM_COLS,
+    NUM_SLOTS,
+    OBJECTIVE_MAX_WIN,
+    OBJECTIVE_PRESERVE,
+    SHORT_SLOT_LABELS,
+    SLOT_LABELS,
+    SolveReport,
+    Squad,
+    damage_multiplier,
+    solve_battle,
+)
+from vb_theme import (
+    APP_THEME_NAMES,
+    AppTheme,
+    DEFAULT_APP_THEME,
+    apply_dark_titlebar,
+    build_ornament_rail,
+    get_theme,
+    hex_to_rgba,
+    load_artwork,
+    render_header_backdrop,
+    styled_button,
+)
+from vb_tray import SystemTrayIcon, tray_supported
+from vb_troops import ARTWORK_REL, Troop, TroopCatalog, load_catalog, load_portrait_pil
+from vb_win32 import (
+    DEFAULT_HOTKEYS,
+    GlobalHotkeyManager,
+    capture_game_frame,
+    get_poe2_monitor_rect,
+    is_app_or_poe2_in_foreground,
+    is_poe2_in_foreground,
+)
+
+# Visual diagonal layout normalized coordinates inside the planner battlefield canvas (mirrors in-game PoE2!)
+_CANVAS_PLAYER_POS: tuple[tuple[float, float], ...] = (
+    (0.20, 0.27), (0.35, 0.45), (0.50, 0.63), (0.65, 0.81),  # F1..F4 along left bank of canal
+    (0.11, 0.37), (0.26, 0.55), (0.41, 0.73), (0.56, 0.90),  # B1..B4 behind F1..F4
+)
+_CANVAS_ENEMY_POS: tuple[tuple[float, float], ...] = (
+    (0.37, 0.14), (0.52, 0.32), (0.67, 0.50), (0.82, 0.68),  # EF1..EF4 along right bank of canal
+    (0.46, 0.05), (0.61, 0.22), (0.76, 0.40), (0.91, 0.58),  # EB1..EB4 behind EF1..EF4
+)
+_ROSTER_CODES: tuple[str, ...] = ("I-1", "I-2", "I-3", "I-4", "II-1", "II-2", "II-3", "II-4")
+
+
+def _settings_path() -> Path:
+    path = Path(SETTINGS_PATH)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _load_settings() -> dict:
+    path = _settings_path()
+    defaults = {
+        "theme": DEFAULT_APP_THEME,
+        "objective": OBJECTIVE_PRESERVE,
+        "allow_bench": False,
+        "auto_show_overlay_on_scan": True,
+        "hotkeys": dict(DEFAULT_HOTKEYS),
+    }
+    if not path.exists():
+        return defaults
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            defaults.update(raw)
+    except Exception:
+        pass
+    return defaults
+
+
+def _save_settings(data: dict):
+    try:
+        _settings_path().write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+class TroopPickerDialog(tk.Toplevel):
+    """Searchable dark Vaal-styled dialog to select a troop type and squad count for any slot."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        catalog: TroopCatalog,
+        theme: AppTheme,
+        *,
+        title: str,
+        initial: Squad | None = None,
+        on_confirm=None,
+    ):
+        super().__init__(parent)
+        self.catalog = catalog
+        self.theme = theme
+        self.on_confirm = on_confirm
+        self.selected_troop: Troop | None = initial.troop if initial else None
+        self._photos: dict[str, ImageTk.PhotoImage] = {}
+
+        self.title(title)
+        self.configure(bg=theme.bg)
+        self.geometry("560x580")
+        self.transient(parent)
+        self.grab_set()
+        apply_dark_titlebar(self, theme)
+
+        # Header & search bar
+        top = tk.Frame(self, bg=theme.panel, padx=12, pady=10)
+        top.pack(fill="x")
+        tk.Label(
+            top, text=title, bg=theme.panel, fg=theme.accent_hi,
+            font=(theme.title_font, 12, "bold"),
+        ).pack(anchor="w")
+
+        ctrl = tk.Frame(top, bg=theme.panel)
+        ctrl.pack(fill="x", pady=(8, 0))
+        tk.Label(ctrl, text="Search:", bg=theme.panel, fg=theme.muted, font=("Segoe UI", 9)).pack(side="left")
+        self.search_var = tk.StringVar()
+        entry = tk.Entry(
+            ctrl, textvariable=self.search_var, bg=theme.panel_2, fg=theme.text,
+            insertbackground=theme.accent_hi, relief="flat", highlightthickness=1,
+            highlightbackground=theme.panel_border, font=("Segoe UI", 10),
+        )
+        entry.pack(side="left", fill="x", expand=True, padx=(6, 10), ipady=3)
+        entry.focus_set()
+
+        tk.Label(ctrl, text="Faction:", bg=theme.panel, fg=theme.muted, font=("Segoe UI", 9)).pack(side="left")
+        self.faction_var = tk.StringVar(value="All")
+        factions = ["All", "None", "Ezomyte", "Karui", "Maraketh", "Sanguar"]
+        fmenu = tk.OptionMenu(ctrl, self.faction_var, *factions, command=lambda _v: self._refresh_list())
+        fmenu.configure(
+            bg=theme.panel_3, fg=theme.text, activebackground=theme.btn_hover,
+            activeforeground=theme.text, relief="flat", highlightthickness=1,
+            highlightbackground=theme.btn_border, font=("Segoe UI", 9),
+        )
+        fmenu["menu"].configure(bg=theme.panel_2, fg=theme.text)
+        fmenu.pack(side="left", padx=(4, 0))
+
+        # Count & action bar
+        bar = tk.Frame(self, bg=theme.panel_2, padx=12, pady=8)
+        bar.pack(fill="x")
+        tk.Label(bar, text="Count:", bg=theme.panel_2, fg=theme.text, font=("Segoe UI", 9, "bold")).pack(side="left")
+        self.count_var = tk.StringVar(value=str(initial.count if initial else 20))
+        cnt_spin = tk.Spinbox(
+            bar, from_=1, to=9999, textvariable=self.count_var, width=7,
+            bg=theme.panel_3, fg=theme.accent_hi, buttonbackground=theme.panel_3,
+            insertbackground=theme.accent_hi, relief="flat", highlightthickness=1,
+            highlightbackground=theme.panel_border, font=("Segoe UI", 10, "bold"),
+        )
+        cnt_spin.pack(side="left", padx=(6, 14))
+
+        self.sel_label = tk.Label(
+            bar, text=(initial.troop.name if initial else "Select a troop below"),
+            bg=theme.panel_2, fg=theme.accent_hi, font=("Segoe UI", 9, "bold"),
+        )
+        self.sel_label.pack(side="left", fill="x", expand=True)
+
+        styled_button(bar, "Clear Slot", self._clear_slot, theme, padx=10, pady=4).pack(side="right", padx=(6, 0))
+        styled_button(bar, "Apply", self._apply, theme, primary=True, padx=14, pady=4).pack(side="right")
+
+        # Scrollable troop list
+        list_wrap = tk.Frame(self, bg=theme.bg)
+        list_wrap.pack(fill="both", expand=True, padx=10, pady=8)
+        self.canvas = tk.Canvas(list_wrap, bg=theme.bg, bd=0, highlightthickness=0)
+        sb = ttk.Scrollbar(list_wrap, orient="vertical", command=self.canvas.yview)
+        self.inner = tk.Frame(self.canvas, bg=theme.bg)
+        self.inner.bind("<Configure>", lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self._win_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(self._win_id, width=e.width))
+        self.canvas.configure(yscrollcommand=sb.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        self.canvas.bind("<Enter>", lambda _e: self.canvas.bind_all("<MouseWheel>", self._on_wheel))
+        self.canvas.bind("<Leave>", lambda _e: self.canvas.unbind_all("<MouseWheel>"))
+
+        self.search_var.trace_add("write", lambda *_a: self._refresh_list())
+        self.bind("<Return>", lambda _e: self._apply())
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self._refresh_list()
+
+    def _on_wheel(self, event):
+        if self.canvas.winfo_exists():
+            self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+    def _photo_for(self, troop: Troop) -> ImageTk.PhotoImage:
+        ph = self._photos.get(troop.portrait_small)
+        if ph is None:
+            im = load_portrait_pil(troop.portrait_small, medium=False, size=(40, 40))
+            ph = ImageTk.PhotoImage(im, master=self)
+            self._photos[troop.portrait_small] = ph
+        return ph
+
+    def _refresh_list(self):
+        for w in self.inner.winfo_children():
+            w.destroy()
+        q = self.search_var.get().strip().lower()
+        fac = self.faction_var.get()
+        t = self.theme
+        for tr in self.catalog.troops:
+            if fac != "All" and tr.faction != fac:
+                continue
+            traits_txt = " ".join(tr.short_traits())
+            hay = f"{tr.name} {tr.faction} {' '.join(tr.tags)} {traits_txt}".lower()
+            if q and q not in hay:
+                continue
+            selected = self.selected_troop is not None and self.selected_troop.id == tr.id
+            row_bg = t.panel_3 if selected else t.panel
+            card = tk.Frame(
+                self.inner, bg=row_bg, highlightthickness=1,
+                highlightbackground=(t.accent if selected else t.line),
+                padx=8, pady=5, cursor="hand2",
+            )
+            card.pack(fill="x", pady=2)
+
+            img_lbl = tk.Label(card, image=self._photo_for(tr), bg=row_bg, cursor="hand2")
+            img_lbl.pack(side="left", padx=(0, 8))
+
+            info = tk.Frame(card, bg=row_bg)
+            info.pack(side="left", fill="x", expand=True)
+            top_line = f"{tr.name}   [{tr.role_label}]   P:{tr.power}  HP:{tr.life}  DMG:{tr.damage}"
+            l1 = tk.Label(info, text=top_line, bg=row_bg, fg=t.text, font=("Segoe UI", 9, "bold"), anchor="w")
+            l1.pack(fill="x")
+            sub = " \u2022 ".join(tr.short_traits()) or (f"Faction: {tr.faction}" if tr.faction != "None" else "Standard unit")
+            if tr.resistances:
+                sub = f"{sub}  |  {', '.join(tr.resistances)}"
+            l2 = tk.Label(info, text=sub, bg=row_bg, fg=t.muted, font=("Segoe UI", 8), anchor="w")
+            l2.pack(fill="x")
+
+            def _pick(_e=None, troop=tr):
+                self.selected_troop = troop
+                self.sel_label.configure(text=f"{troop.name} (P:{troop.power})")
+                self._refresh_list()
+
+            def _dbl(_e=None, troop=tr):
+                self.selected_troop = troop
+                self._apply()
+
+            for wdg in (card, img_lbl, info, l1, l2):
+                wdg.bind("<Button-1>", _pick)
+                wdg.bind("<Double-Button-1>", _dbl)
+
+    def _clear_slot(self):
+        if self.on_confirm:
+            self.on_confirm(None)
+        self.destroy()
+
+    def _apply(self):
+        if self.selected_troop is None:
+            self.destroy()
+            return
+        try:
+            cnt = max(1, int(self.count_var.get().strip()))
+        except ValueError:
+            cnt = 1
+        if self.on_confirm:
+            self.on_confirm(Squad(troop=self.selected_troop, count=cnt))
+        self.destroy()
+
+
+class VaalBattlesApp:
+    """Complete VaalBattles desktop application & live PoE2 overlay coordinator."""
+
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.catalog = load_catalog()
+        self.scanner = BattlefieldScanner(self.catalog)
+        self.settings = _load_settings()
+        self.theme: AppTheme = get_theme(self.settings.get("theme"))
+        self.overlay = BattlefieldOverlay(self.root, self.theme)
+
+        # State
+        self.roster: list[Squad | None] = [None] * NUM_SLOTS
+        self.enemy_grid: list[Squad | None] = [None] * NUM_SLOTS
+        self.current_player_grid: list[Squad | None] = [None] * NUM_SLOTS
+        self.last_scan: ScanResult | None = None
+        self.last_monitor: dict[str, int] | None = None
+        self.last_report: SolveReport | None = None
+        self.last_solve_ms: float = 0.0
+        self.view_mode: str = "optimal"  # "optimal" or "current"
+        self._busy = False
+        self._ui_queue: queue.Queue = queue.Queue()
+        self._canvas_photos: list[ImageTk.PhotoImage] = []
+        self._roster_photos: list[ImageTk.PhotoImage] = []
+        self._header_photo: ImageTk.PhotoImage | None = None
+        self._logo_photo: ImageTk.PhotoImage | None = None
+        self._wordmark_photo: ImageTk.PhotoImage | None = None
+        self._logo_item_id: int | None = None
+        self._eye_controller: EyeAnimationController | None = None
+        self._logo_master: Image.Image | None = None
+        self._tray: SystemTrayIcon | None = None
+        self._overlay_manual_pin = False
+
+        # Tk variables
+        self.theme_var = tk.StringVar(value=self.theme.name)
+        self.objective_var = tk.StringVar(value=self.settings.get("objective", OBJECTIVE_PRESERVE))
+        self.allow_bench_var = tk.BooleanVar(value=bool(self.settings.get("allow_bench", False)))
+        self.auto_overlay_var = tk.BooleanVar(value=bool(self.settings.get("auto_show_overlay_on_scan", True)))
+        self.status_var = tk.StringVar(value="Ready — press F7 on PoE2's Battlefield screen or click Load Sample Battle.")
+
+        # Configure main window
+        self.root.title(f"VaalBattles v{APP_VERSION} — Conquerors of Wraeclast Battle Solver")
+        self.root.geometry("1280x840")
+        self.root.minsize(1040, 700)
+        self.root.configure(bg=self.theme.bg)
+        apply_dark_titlebar(self.root, self.theme)
+        self._set_window_icon()
+
+        # Hotkeys
+        hotkeys = dict(DEFAULT_HOTKEYS)
+        if isinstance(self.settings.get("hotkeys"), dict):
+            hotkeys.update(self.settings["hotkeys"])
+        self.hotkeys = hotkeys
+        self.hotkey_mgr = GlobalHotkeyManager(self.hotkeys)
+        self.hotkey_mgr.start()
+
+        # Build UI + load sample demo battle so the visual board is immediately alive on launch!
+        self._build_ui()
+        self._load_sample_battle(solve_now=True)
+
+        # Track cursor across main window for animated Vaal eye emblem (never gated on OS visual effects)
+        self.root.bind("<Motion>", self._on_window_motion, add="+")
+        self.root.bind("<Leave>", self._on_window_leave, add="+")
+
+        # Start native Windows system tray icon
+        if tray_supported():
+            logo_asset = resolve_asset(f"{ARTWORK_REL}/{self.theme.logo_file}", APP_DIR, DATA_DIR)
+            self._tray = SystemTrayIcon(
+                icon_asset=logo_asset,
+                dispatch=self._ui_queue.put,
+                on_open=self._show_main_window,
+                on_scan=self.scan_live_game,
+                on_toggle_overlay=self.toggle_overlay,
+                on_exit=self._on_close,
+                get_state=lambda: {"overlay_visible": self.overlay.visible},
+            )
+            self._tray.start()
+
+        # Warm up EasyOCR in background so first F7 live scan is fast!
+        self.scanner.warmup_ocr_async()
+
+        # Periodic loop for global hotkeys + foreground overlay auto-visibility
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.after(80, self._tick)
+
+    def _show_main_window(self):
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+
+    def _render_eye_frame(self, dx: int, dy: int, blink: float):
+        if self._logo_master is None or not hasattr(self, "header_canvas") or not self.header_canvas.winfo_exists():
+            return
+        if self._logo_item_id is None:
+            return
+        rendered = logo_with_gaze(self._logo_master, dx, dy, blink).resize((50, 50), Image.Resampling.LANCZOS)
+        photo = ImageTk.PhotoImage(rendered, master=self.root)
+        self._logo_photo = photo
+        self.header_canvas.itemconfigure(self._logo_item_id, image=photo)
+
+    def _on_window_motion(self, event):
+        if self._eye_controller is None:
+            return
+        try:
+            eye_x = self.root.winfo_rootx() + 36
+            eye_y = self.root.winfo_rooty() + 33
+            dx = event.x_root - eye_x
+            dy = event.y_root - eye_y
+            dist = max(120.0, (dx * dx + dy * dy) ** 0.5)
+            self._eye_controller.set_pointer_gaze(round(12.0 * dx / dist), round(12.0 * dy / dist))
+        except Exception:
+            pass
+
+    def _on_window_leave(self, _event):
+        if self._eye_controller is not None:
+            self._eye_controller.set_pointer_gaze(0, 0)
+
+    def _set_window_icon(self):
+        logo = load_artwork(self.theme.logo_file)
+        if logo is not None:
+            try:
+                ico = ImageTk.PhotoImage(logo.resize((32, 32), Image.Resampling.LANCZOS), master=self.root)
+                self.root.iconphoto(True, ico)
+                self._win_ico = ico
+            except Exception:
+                pass
+
+    def _build_ui(self):
+        if self._eye_controller is not None:
+            self._eye_controller.stop()
+            self._eye_controller = None
+        for child in self.root.winfo_children():
+            if child is not self.overlay.win:
+                child.destroy()
+
+        t = self.theme
+        self.root.configure(bg=t.bg)
+        self._logo_master = load_artwork(t.logo_file)
+        self._logo_item_id = None
+
+        # ── 1. Ornate VaalAuras-Style Header ─────────────────────────────────
+        header_h = 68
+        self.header_canvas = tk.Canvas(self.root, height=header_h, bg=t.panel, bd=0, highlightthickness=0)
+        self.header_canvas.pack(fill="x")
+
+        # Left brand & right action container layered cleanly inside header
+        self.header_bar = tk.Frame(self.root, bg=t.panel)
+        self._header_state = {"w": 0}
+
+        def _redraw_header(event=None):
+            w = max(1, event.width if event else self.header_canvas.winfo_width())
+            if w == self._header_state["w"]:
+                return
+            self._header_state["w"] = w
+            self.header_canvas.delete("all")
+            bg_img = render_header_backdrop(t, w, header_h)
+            self._header_photo = ImageTk.PhotoImage(bg_img, master=self.root)
+            self.header_canvas.create_image(0, 0, image=self._header_photo, anchor="nw")
+
+            x_text = 18
+            if self._logo_master is not None:
+                emblem = self._logo_master.resize((50, 50), Image.Resampling.LANCZOS)
+                self._logo_photo = ImageTk.PhotoImage(emblem, master=self.root)
+                self._logo_item_id = self.header_canvas.create_image(36, header_h // 2, image=self._logo_photo)
+                x_text = 70
+
+            wm = load_artwork(t.wordmark_file)
+            if wm is not None:
+                wm_h = 38
+                wm_w = max(1, int(round(wm.width * wm_h / max(1, wm.height))))
+                self._wordmark_photo = ImageTk.PhotoImage(
+                    wm.resize((wm_w, wm_h), Image.Resampling.LANCZOS), master=self.root
+                )
+                self.header_canvas.create_image(x_text - 2, 23, anchor="w", image=self._wordmark_photo)
+            else:
+                self.header_canvas.create_text(
+                    x_text, 24, anchor="w", text="VAALBATTLES",
+                    fill=t.accent_hi, font=(t.title_font, 17, "bold"),
+                )
+            self.header_canvas.create_text(
+                x_text + 2, 51, anchor="w", text="Conquerors of Wraeclast Battle Solver",
+                fill=t.muted, font=("Segoe UI", 9),
+            )
+
+        self.header_canvas.bind("<Configure>", _redraw_header)
+        if self._logo_master is not None:
+            self._eye_controller = EyeAnimationController(
+                self.header_canvas,
+                self._render_eye_frame,
+                allow_twitch_lock=True,
+            )
+            self._eye_controller.start()
+
+        # Action toolbar overlaid cleanly on right of header via place()
+        hdr_actions = tk.Frame(self.header_canvas, bg=t.panel, padx=8, pady=6, highlightthickness=1, highlightbackground=t.panel_border)
+        hdr_actions.place(relx=1.0, rely=0.5, anchor="e", x=-14)
+
+        styled_button(
+            hdr_actions, f"Scan Live Game [{self.hotkeys['scan']}]", self.scan_live_game, t,
+            primary=True, padx=12, pady=5, font_size=9,
+        ).pack(side="left", padx=(0, 6))
+        styled_button(
+            hdr_actions, "Load Screenshot...", self.load_screenshot_file, t, padx=10, pady=5,
+        ).pack(side="left", padx=(0, 6))
+        self.overlay_btn = styled_button(
+            hdr_actions, f"Overlay: OFF [{self.hotkeys['toggle_overlay']}]", self.toggle_overlay, t, padx=10, pady=5,
+        )
+        self.overlay_btn.pack(side="left", padx=(0, 10))
+
+        tk.Label(hdr_actions, text="Theme:", bg=t.panel, fg=t.muted, font=("Segoe UI", 8)).pack(side="left")
+        tmenu = tk.OptionMenu(hdr_actions, self.theme_var, *APP_THEME_NAMES, command=self._on_theme_change)
+        tmenu.configure(
+            bg=t.panel_3, fg=t.text, activebackground=t.btn_hover, activeforeground=t.text,
+            relief="flat", highlightthickness=1, highlightbackground=t.btn_border, font=("Segoe UI", 8),
+        )
+        tmenu["menu"].configure(bg=t.panel_2, fg=t.text)
+        tmenu.pack(side="left", padx=(4, 0))
+
+        # Embossed Vaal ornament rail
+        build_ornament_rail(self.root, t, height=6).pack(fill="x")
+
+        # ── 2. Solver Controls & Outcome Summary Strip ───────────────────────
+        ctrl_strip = tk.Frame(self.root, bg=t.panel, padx=14, pady=8, highlightthickness=1, highlightbackground=t.line)
+        ctrl_strip.pack(fill="x", padx=10, pady=(8, 6))
+
+        left_ctrl = tk.Frame(ctrl_strip, bg=t.panel)
+        left_ctrl.pack(side="left")
+
+        tk.Label(left_ctrl, text="Goal:", bg=t.panel, fg=t.muted, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        self.btn_preserve = styled_button(
+            left_ctrl, "Minimize Losses", lambda: self._set_objective(OBJECTIVE_PRESERVE), t,
+            primary=(self.objective_var.get() == OBJECTIVE_PRESERVE), padx=10, pady=3, font_size=8,
+        )
+        self.btn_preserve.pack(side="left", padx=(0, 4))
+        self.btn_maxwin = styled_button(
+            left_ctrl, "Max Win Margin", lambda: self._set_objective(OBJECTIVE_MAX_WIN), t,
+            primary=(self.objective_var.get() == OBJECTIVE_MAX_WIN), padx=10, pady=3, font_size=8,
+        )
+        self.btn_maxwin.pack(side="left", padx=(0, 12))
+
+        tk.Checkbutton(
+            left_ctrl, text="Allow Benching", variable=self.allow_bench_var,
+            command=self._on_option_change,
+            bg=t.panel, fg=t.text, selectcolor=t.panel_3, activebackground=t.panel,
+            activeforeground=t.text, font=("Segoe UI", 8),
+        ).pack(side="left", padx=(0, 8))
+
+        tk.Checkbutton(
+            left_ctrl, text="Auto-Overlay on Scan", variable=self.auto_overlay_var,
+            command=self._save_prefs,
+            bg=t.panel, fg=t.text, selectcolor=t.panel_3, activebackground=t.panel,
+            activeforeground=t.text, font=("Segoe UI", 8),
+        ).pack(side="left", padx=(0, 12))
+
+        self.btn_view_toggle = styled_button(
+            left_ctrl, "Viewing: Optimal", self._toggle_view_mode, t, padx=9, pady=3, font_size=8,
+        )
+        self.btn_view_toggle.pack(side="left")
+
+        # Right side: outcome badge
+        self.outcome_frame = tk.Frame(ctrl_strip, bg=t.panel_2, padx=12, pady=4, highlightthickness=1, highlightbackground=t.panel_border)
+        self.outcome_frame.pack(side="right")
+        self.outcome_verdict_lbl = tk.Label(
+            self.outcome_frame, text="READY", bg=t.panel_2, fg=t.accent_hi, font=("Segoe UI", 10, "bold"),
+        )
+        self.outcome_verdict_lbl.pack(side="left", padx=(0, 10))
+        self.outcome_stats_lbl = tk.Label(
+            self.outcome_frame, text="Click any slot or press F7 on Battlefield",
+            bg=t.panel_2, fg=t.text, font=("Segoe UI", 9),
+        )
+        self.outcome_stats_lbl.pack(side="left")
+
+        # ── 3. Main Split: Visual Battlefield (Left) + Roster & Guide (Right) ─
+        main = tk.Frame(self.root, bg=t.bg)
+        main.pack(fill="both", expand=True, padx=10, pady=(0, 6))
+        main.columnconfigure(0, weight=13)
+        main.columnconfigure(1, weight=6)
+        main.rowconfigure(0, weight=1)
+
+        # Left panel: Interactive Diagonal Battlefield Canvas
+        board_wrap = tk.Frame(main, bg=t.panel, highlightthickness=1, highlightbackground=t.panel_border)
+        board_wrap.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+
+        board_hdr = tk.Frame(board_wrap, bg=t.panel_2, padx=10, pady=5)
+        board_hdr.pack(fill="x")
+        tk.Label(
+            board_hdr, text=f"{t.section_glyph}  BATTLEFIELD DEPLOYMENT MAP",
+            bg=t.panel_2, fg=t.accent_hi, font=(t.title_font, 10, "bold"),
+        ).pack(side="left")
+        tk.Label(
+            board_hdr, text="Click any Enemy or Player slot to edit  \u2022  Orange/Blue/Gold dashed lines = Active Allied Buffs",
+            bg=t.panel_2, fg=t.muted, font=("Segoe UI", 8),
+        ).pack(side="right")
+
+        self.board_canvas = tk.Canvas(board_wrap, bg="#141312", bd=0, highlightthickness=0, cursor="hand2")
+        self.board_canvas.pack(fill="both", expand=True)
+        self.board_canvas.bind("<Configure>", lambda _e: self._draw_battlefield())
+        self.board_canvas.bind("<Button-1>", self._on_board_click)
+
+        # Right panel: Roster Tray + Tactical Breakdown
+        side = tk.Frame(main, bg=t.bg)
+        side.grid(row=0, column=1, sticky="nsew")
+        side.rowconfigure(0, weight=0)
+        side.rowconfigure(1, weight=1)
+        side.columnconfigure(0, weight=1)
+
+        # Roster Tray card
+        roster_card = tk.Frame(side, bg=t.panel, highlightthickness=1, highlightbackground=t.panel_border)
+        roster_card.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+
+        rhdr = tk.Frame(roster_card, bg=t.panel_2, padx=10, pady=5)
+        rhdr.pack(fill="x")
+        tk.Label(
+            rhdr, text=f"{t.section_glyph}  YOUR ROSTER (I & II)",
+            bg=t.panel_2, fg=t.accent_hi, font=(t.title_font, 10, "bold"),
+        ).pack(side="left")
+        self.roster_power_lbl = tk.Label(rhdr, text="Power: 0", bg=t.panel_2, fg=t.gold, font=("Segoe UI", 9, "bold"))
+        self.roster_power_lbl.pack(side="right")
+
+        self.roster_grid_frame = tk.Frame(roster_card, bg=t.panel, padx=8, pady=8)
+        self.roster_grid_frame.pack(fill="x")
+
+        r_btns = tk.Frame(roster_card, bg=t.panel, padx=8)
+        r_btns.pack(fill="x", pady=(0, 8))
+        styled_button(r_btns, "Re-Solve Now", self.run_solver, t, primary=True, padx=10, pady=3, font_size=8).pack(side="left", padx=(0, 6))
+        styled_button(r_btns, "Sample Battle", lambda: self._load_sample_battle(solve_now=True), t, padx=8, pady=3, font_size=8).pack(side="left", padx=(0, 6))
+        styled_button(r_btns, "Clear All", self._clear_all, t, padx=8, pady=3, font_size=8).pack(side="right")
+
+        # Tactical Placement Breakdown card
+        guide_card = tk.Frame(side, bg=t.panel, highlightthickness=1, highlightbackground=t.panel_border)
+        guide_card.grid(row=1, column=0, sticky="nsew")
+
+        ghdr = tk.Frame(guide_card, bg=t.panel_2, padx=10, pady=5)
+        ghdr.pack(fill="x")
+        tk.Label(
+            ghdr, text=f"{t.section_glyph}  PLACEMENT GUIDE & MATCHUPS",
+            bg=t.panel_2, fg=t.accent_hi, font=(t.title_font, 10, "bold"),
+        ).pack(side="left")
+
+        guide_body = tk.Frame(guide_card, bg=t.panel)
+        guide_body.pack(fill="both", expand=True, padx=6, pady=6)
+        self.guide_canvas = tk.Canvas(guide_body, bg=t.panel, bd=0, highlightthickness=0)
+        gsb = ttk.Scrollbar(guide_body, orient="vertical", command=self.guide_canvas.yview)
+        self.guide_inner = tk.Frame(self.guide_canvas, bg=t.panel)
+        self.guide_inner.bind("<Configure>", lambda _e: self.guide_canvas.configure(scrollregion=self.guide_canvas.bbox("all")))
+        self._guide_win = self.guide_canvas.create_window((0, 0), window=self.guide_inner, anchor="nw")
+        self.guide_canvas.bind("<Configure>", lambda e: self.guide_canvas.itemconfigure(self._guide_win, width=e.width))
+        self.guide_canvas.configure(yscrollcommand=gsb.set)
+        self.guide_canvas.pack(side="left", fill="both", expand=True)
+        gsb.pack(side="right", fill="y")
+
+        # ── 4. Bottom Status Bar ─────────────────────────────────────────────
+        status_bar = tk.Frame(self.root, bg=t.panel_2, padx=12, pady=4, highlightthickness=1, highlightbackground=t.line)
+        status_bar.pack(fill="x")
+        tk.Label(status_bar, textvariable=self.status_var, bg=t.panel_2, fg=t.muted, font=("Segoe UI", 8)).pack(side="left")
+        hk_txt = f"Hotkeys:  [{self.hotkeys['scan']}] Scan & Solve   |   [{self.hotkeys['toggle_overlay']}] Overlay   |   [{self.hotkeys['show_window']}] Show Window"
+        tk.Label(status_bar, text=hk_txt, bg=t.panel_2, fg=t.accent, font=("Segoe UI", 8, "bold")).pack(side="right")
+
+        self._render_all()
+
+    # ── Settings & Controls Callbacks ────────────────────────────────────────
+
+    def _save_prefs(self):
+        self.settings["theme"] = self.theme.name
+        self.settings["objective"] = self.objective_var.get()
+        self.settings["allow_bench"] = bool(self.allow_bench_var.get())
+        self.settings["auto_show_overlay_on_scan"] = bool(self.auto_overlay_var.get())
+        _save_settings(self.settings)
+
+    def _on_theme_change(self, name: str):
+        self.theme = get_theme(name)
+        self._save_prefs()
+        apply_dark_titlebar(self.root, self.theme)
+        self._set_window_icon()
+        self.overlay.set_theme(self.theme)
+        self._build_ui()
+
+    def _set_objective(self, obj: str):
+        self.objective_var.set(obj)
+        self._save_prefs()
+        self._refresh_goal_buttons()
+        self.run_solver()
+
+    def _refresh_goal_buttons(self):
+        t = self.theme
+        for btn, active in (
+            (self.btn_preserve, self.objective_var.get() == OBJECTIVE_PRESERVE),
+            (self.btn_maxwin, self.objective_var.get() == OBJECTIVE_MAX_WIN),
+        ):
+            bg = t.primary if active else t.panel_3
+            fg = t.primary_fg if active else t.text
+            border = t.primary_border if active else t.btn_border
+            btn.configure(bg=bg, fg=fg, highlightbackground=border, font=("Segoe UI", 8, "bold" if active else "normal"))
+
+    def _on_option_change(self):
+        self._save_prefs()
+        self.run_solver()
+
+    def _toggle_view_mode(self):
+        if self.view_mode == "optimal" and any(self.current_player_grid):
+            self.view_mode = "current"
+            self.btn_view_toggle.configure(text="Viewing: Current")
+        else:
+            self.view_mode = "optimal"
+            self.btn_view_toggle.configure(text="Viewing: Optimal")
+        self._draw_battlefield()
+
+    def _clear_all(self):
+        self.roster = [None] * NUM_SLOTS
+        self.enemy_grid = [None] * NUM_SLOTS
+        self.current_player_grid = [None] * NUM_SLOTS
+        self.last_scan = None
+        self.last_report = None
+        self.overlay.hide()
+        self._update_overlay_button()
+        self.status_var.set("Board cleared — click any slot to add troops or press F7 on PoE2's Battlefield screen.")
+        self._render_all()
+
+    def _load_sample_battle(self, *, solve_now: bool = True):
+        """Load a realistic Conquerors of Wraeclast battle so the UI is immediately interactive."""
+        def _sq(name: str, count: int, r_idx: int = -1) -> Squad:
+            return Squad(troop=self.catalog.get(name), count=count, roster_index=r_idx)
+
+        self.roster = [
+            _sq("Azak Shaman", 48, 0),
+            _sq("Quadrilla", 19, 1),
+            _sq("Cultist Archer", 30, 2),
+            _sq("Hedge Knight", 22, 3),
+            _sq("Ezomyte Cleaver", 84, 4),
+            _sq("Skeleton Spriggan", 56, 5),
+            _sq("Faridun Butcher", 10, 6),
+            _sq("Cultist Witch", 30, 7),
+        ]
+        self.enemy_grid = [
+            _sq("Skeleton Spriggan", 38),
+            _sq("Cultist Witch", 12),
+            _sq("Skeleton Spriggan", 33),
+            _sq("Quadrilla", 21),
+            _sq("Cultist Witch", 14),
+            _sq("Cultist Archer", 25),
+            _sq("Cultist Archer", 34),
+            None,
+        ]
+        self.current_player_grid = [
+            _sq("Hedge Knight", 22, 3),
+            _sq("Ezomyte Cleaver", 84, 4),
+            _sq("Faridun Butcher", 10, 6),
+            _sq("Quadrilla", 19, 1),
+            _sq("Cultist Witch", 30, 7),
+            _sq("Skeleton Spriggan", 56, 5),
+            _sq("Cultist Archer", 30, 2),
+            _sq("Azak Shaman", 48, 0),
+        ]
+        self.last_scan = None
+        self.view_mode = "optimal"
+        if solve_now:
+            self.run_solver()
+        else:
+            self._render_all()
+
+    # ── Scanning & Solving (Async Worker) ────────────────────────────────────
+
+    def scan_live_game(self):
+        if self._busy:
+            return
+        self._busy = True
+        self.status_var.set("Capturing PoE2 screen & reading Battlefield troops...")
+        self.root.update_idletasks()
+        # Temporarily hide our overlay for 1 frame so we never scan our own badges!
+        was_visible = self.overlay.visible
+        if was_visible:
+            self.overlay.hide()
+            self.root.update()
+
+        def _worker():
+            t0 = time.perf_counter()
+            try:
+                frame, mon = capture_game_frame()
+                scan = self.scanner.scan_frame(frame)
+                self._ui_queue.put(lambda: self._on_scan_complete(scan, mon, time.perf_counter() - t0, show_overlay=self.auto_overlay_var.get()))
+            except Exception as exc:
+                msg = f"Live scan failed: {exc}"
+                self._ui_queue.put(lambda: self._on_worker_error(msg))
+
+        threading.Thread(target=_worker, daemon=True, name="vb-live-scan").start()
+
+    def load_screenshot_file(self):
+        if self._busy:
+            return
+        path = filedialog.askopenfilename(
+            title="Select a Path of Exile 2 Battlefield Screenshot",
+            filetypes=[("Image files", "*.png *.jpg *.jpeg *.webp *.bmp"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        self._busy = True
+        self.status_var.set(f"Scanning screenshot {Path(path).name}...")
+
+        def _worker():
+            t0 = time.perf_counter()
+            try:
+                scan = self.scanner.scan_file(path)
+                self._ui_queue.put(lambda: self._on_scan_complete(scan, None, time.perf_counter() - t0, show_overlay=False))
+            except Exception as exc:
+                msg = f"Screenshot scan failed: {exc}"
+                self._ui_queue.put(lambda: self._on_worker_error(msg))
+
+        threading.Thread(target=_worker, daemon=True, name="vb-file-scan").start()
+
+    def _on_worker_error(self, msg: str):
+        self._busy = False
+        self.status_var.set(msg)
+
+    def _on_scan_complete(self, scan: ScanResult, monitor: dict[str, int] | None, scan_s: float, *, show_overlay: bool):
+        self._busy = False
+        self.last_scan = scan
+        if monitor is not None:
+            self.last_monitor = monitor
+
+        if not scan.battlefield_detected:
+            self.status_var.set(
+                f"No Battlefield screen detected ({scan_s:.2f}s). Open the PoE2 Battlefield war-screen and press {self.hotkeys['scan']}."
+            )
+            return
+
+        # Populate enemy grid, player grid, and roster tray
+        self.enemy_grid = scan.enemy_grid()
+        self.current_player_grid = scan.player_grid()
+        self.roster = [None] * NUM_SLOTS
+        if scan.roster_slots:
+            for idx, det in scan.roster_slots.items():
+                if 0 <= idx < NUM_SLOTS:
+                    self.roster[idx] = Squad(troop=det.troop, count=det.count, roster_index=idx)
+        else:
+            for idx, sq in enumerate(scan.available_player_squads()[:NUM_SLOTS]):
+                self.roster[idx] = Squad(troop=sq.troop, count=sq.count, roster_index=idx)
+
+        self.view_mode = "optimal"
+        self.btn_view_toggle.configure(text="Viewing: Optimal")
+        self.run_solver(show_overlay=show_overlay, scan_time_s=scan_s)
+
+    def run_solver(self, *, show_overlay: bool = False, scan_time_s: float | None = None):
+        if self._busy:
+            return
+        squads = [sq for sq in self.roster if sq is not None and sq.count > 0]
+        e_grid = list(self.enemy_grid)
+        baseline = list(self.current_player_grid) if any(self.current_player_grid) else None
+        objective = self.objective_var.get()
+        allow_bench = bool(self.allow_bench_var.get())
+
+        self._busy = True
+        self.status_var.set("Computing optimal 2x4 deployment...")
+
+        def _worker():
+            t0 = time.perf_counter()
+            try:
+                report = solve_battle(
+                    squads,
+                    e_grid,
+                    objective=objective,
+                    baseline_grid=baseline,
+                    allow_bench=allow_bench,
+                )
+                solve_ms = (time.perf_counter() - t0) * 1000.0
+                self._ui_queue.put(lambda: self._on_solve_complete(report, solve_ms, show_overlay=show_overlay, scan_time_s=scan_time_s))
+            except Exception as exc:
+                msg = f"Solver error: {exc}"
+                self._ui_queue.put(lambda: self._on_worker_error(msg))
+
+        threading.Thread(target=_worker, daemon=True, name="vb-solver").start()
+
+    def _on_solve_complete(self, report: SolveReport, solve_ms: float, *, show_overlay: bool, scan_time_s: float | None):
+        self._busy = False
+        self.last_report = report
+        self.last_solve_ms = solve_ms
+        scan_note = f"Scanned in {scan_time_s:.2f}s  \u2022  " if scan_time_s is not None else ""
+        mode_note = "Exact exhaustive" if report.exhaustive else f"{report.evaluated_total:,} layouts screened + {report.full_sims} full sims"
+        self.status_var.set(f"{scan_note}Solved ({mode_note}) in {solve_ms:.0f} ms.")
+        self._render_all()
+
+        if show_overlay or self.overlay.visible:
+            mon = self.last_monitor or get_poe2_monitor_rect()
+            self.last_monitor = mon
+            self._overlay_manual_pin = show_overlay and not is_poe2_in_foreground()
+            self.overlay.render(report, self.last_scan, mon, hotkeys=self.hotkeys)
+            self._update_overlay_button()
+
+    def toggle_overlay(self):
+        if self.overlay.visible:
+            self.overlay.hide()
+            self._overlay_manual_pin = False
+        else:
+            if self.last_report is None:
+                self.run_solver(show_overlay=True)
+                return
+            mon = self.last_monitor or get_poe2_monitor_rect()
+            self.last_monitor = mon
+            self._overlay_manual_pin = not is_poe2_in_foreground()
+            self.overlay.render(self.last_report, self.last_scan, mon, hotkeys=self.hotkeys)
+        self._update_overlay_button()
+
+    def _update_overlay_button(self):
+        if hasattr(self, "overlay_btn") and self.overlay_btn.winfo_exists():
+            state = "ON" if self.overlay.visible else "OFF"
+            self.overlay_btn.configure(text=f"Overlay: {state} [{self.hotkeys['toggle_overlay']}]")
+
+    # ── Interactive Rendering ────────────────────────────────────────────────
+
+    def _render_all(self):
+        self._render_outcome_banner()
+        self._draw_battlefield()
+        self._render_roster_tray()
+        self._render_guide()
+
+    def _displayed_battle(self) -> BattleResult | None:
+        if self.last_report is None:
+            return None
+        if self.view_mode == "current" and self.last_report.baseline is not None:
+            return self.last_report.baseline
+        return self.last_report.best
+
+    def _render_outcome_banner(self):
+        t = self.theme
+        res = self._displayed_battle()
+        if res is None:
+            self.outcome_verdict_lbl.configure(text="NO BATTLE", fg=t.muted)
+            self.outcome_stats_lbl.configure(text="Add troops or scan a Battlefield screen")
+            return
+        if res.victory:
+            self.outcome_verdict_lbl.configure(text="VICTORY", fg=t.green)
+        else:
+            self.outcome_verdict_lbl.configure(text="DEFEAT", fg=t.red)
+
+        delta = ""
+        if (
+            self.view_mode == "optimal"
+            and self.last_report is not None
+            and self.last_report.baseline is not None
+            and self.last_report.baseline.player_initial_power > 0
+        ):
+            saved_p = self.last_report.baseline.player_lost_power - res.player_lost_power
+            saved_g = self.last_report.baseline.player_lost_gold - res.player_lost_gold
+            if saved_p > 0:
+                delta = f"   \u2022   Saved +{saved_p:,} Pwr (+{saved_g:,}g) vs Current!"
+            elif saved_p == 0 and res.victory:
+                delta = "   \u2022   Already optimal!"
+
+        txt = (
+            f"Power {res.player_initial_power:,} vs {res.enemy_initial_power:,}   \u2022   "
+            f"Losses: {res.player_permanent_losses} troops (-{res.player_lost_power:,} Pwr / -{res.player_lost_gold:,}g){delta}"
+        )
+        self.outcome_stats_lbl.configure(text=txt, fg=t.text)
+
+    def _make_circle_icon(self, filename: str, size: int, ring_hex: str) -> ImageTk.PhotoImage:
+        pad = 3
+        tot = size + pad * 2
+        img = Image.new("RGBA", (tot, tot), (0, 0, 0, 0))
+        src = load_portrait_pil(filename, medium=False, size=(size, size))
+        mask = Image.new("L", (size, size), 0)
+        ImageDraw.Draw(mask).ellipse((1, 1, size - 2, size - 2), fill=255)
+        img.paste(src, (pad, pad), mask)
+        dr = ImageDraw.Draw(img)
+        r, g, b, _ = hex_to_rgba(ring_hex)
+        dr.ellipse((1, 1, tot - 2, tot - 2), outline=(18, 16, 18, 255), width=3)
+        dr.ellipse((2, 2, tot - 3, tot - 3), outline=(r, g, b, 255), width=2)
+        return ImageTk.PhotoImage(img, master=self.root)
+
+    def _draw_battlefield(self):
+        c = self.board_canvas
+        if not c.winfo_exists():
+            return
+        w = max(200, c.winfo_width())
+        h = max(200, c.winfo_height())
+        c.delete("all")
+        self._canvas_photos.clear()
+        self._slot_hitboxes: list[tuple[str, int, float, float, float]] = []
+
+        t = self.theme
+        # Battlefield atmospheric ground + central diagonal canal separating Your Army (bottom-left) & Enemy (top-right)
+        c.create_rectangle(0, 0, w, h, fill="#161813", outline="")
+
+        # Subtle turf/terrain polygons
+        c.create_polygon(0, 0, w, 0, w, h * 0.88, w * 0.22, 0, fill="#1a1815", outline="")
+        # Diagonal canal (runs top-left to bottom-right between player front and enemy front!)
+        c.create_polygon(
+            w * 0.16, 0,
+            w * 0.28, 0,
+            w * 0.94, h,
+            w * 0.78, h,
+            fill="#142329", outline="#3c4640", width=2,
+        )
+        # Water shimmer centerline
+        c.create_line(w * 0.22, 0, w * 0.86, h, fill="#203942", width=3, dash=(14, 10))
+
+        # Corner side headers
+        c.create_text(
+            16, h - 18, anchor="sw", text="YOUR DEPLOYMENT (FRONT & BACK)",
+            fill=t.accent_hi, font=(t.title_font, 10, "bold"),
+        )
+        c.create_text(
+            w - 16, 16, anchor="ne", text="ENEMY FORMATION (CLICK TO EDIT)",
+            fill=t.red, font=(t.title_font, 10, "bold"),
+        )
+
+        res = self._displayed_battle()
+        p_grid = res.player_grid if res is not None else tuple(self.current_player_grid)
+        e_grid = res.enemy_grid if res is not None else tuple(self.enemy_grid)
+
+        p_pts = [(nx * w, ny * h) for nx, ny in _CANVAS_PLAYER_POS]
+        e_pts = [(nx * w, ny * h) for nx, ny in _CANVAS_ENEMY_POS]
+
+        # 1. Draw subtle lane connector tracks across the canal (Col 1..4)
+        for col in range(NUM_COLS):
+            px, py = p_pts[col]
+            ex, ey = e_pts[col]
+            c.create_line(px, py, ex, ey, fill="#2a2d27", width=1, dash=(3, 5))
+
+        # 2. Draw glowing synergy links on player side (Fire/Lightning Empower, Endurance, Invigorated, Intangible, Inspired)
+        for slot, sq in enumerate(p_grid):
+            if sq is None:
+                continue
+            tr = sq.troop
+            x0, y0 = p_pts[slot]
+            links: list[tuple[int, str]] = []
+            if tr.empower_fire:
+                for nb in ADJACENT_SLOTS[slot]:
+                    if p_grid[nb] is not None and p_grid[nb].troop.is_melee:
+                        links.append((nb, "#ff8b3d"))
+            if tr.empower_lightning:
+                for nb in ADJACENT_SLOTS[slot]:
+                    if p_grid[nb] is not None and p_grid[nb].troop.is_melee:
+                        links.append((nb, "#58c4ff"))
+            if tr.aura_endurance:
+                for nb in ADJACENT_SLOTS[slot]:
+                    if p_grid[nb] is not None:
+                        links.append((nb, "#7ee081"))
+            if (tr.aura_invigorated or tr.aura_intangible) and slot >= NUM_COLS:
+                if p_grid[slot - NUM_COLS] is not None:
+                    links.append((slot - NUM_COLS, "#f7d060"))
+            if tr.aura_inspired:
+                for al in ALIGNED_SLOTS[slot]:
+                    if p_grid[al] is not None:
+                        links.append((al, "#d49bff"))
+            for dst, col in links:
+                x1, y1 = p_pts[dst]
+                c.create_line(x0, y0, x1, y1, fill=col, width=3, dash=(6, 4))
+
+        # 3. Draw active counter / daze / block-break attack arrows across the canal!
+        if res is not None:
+            for col in range(NUM_COLS):
+                for p_s in (col, NUM_COLS + col):
+                    oc = res.player_outcomes.get(p_s)
+                    if oc is None or not oc.matchup_notes:
+                        continue
+                    note = oc.matchup_notes[0]
+                    if "2.0x" in note or "4.0x" in note or "Breaks" in note or "Dazes" in note or "Siphons" in note:
+                        tr = oc.squad.troop
+                        target_e = (NUM_COLS + col) if (tr.targets_backline and e_grid[NUM_COLS + col]) else (col if e_grid[col] else NUM_COLS + col)
+                        if e_grid[target_e] is not None:
+                            x0, y0 = p_pts[p_s]
+                            x1, y1 = e_pts[target_e]
+                            c.create_line(x0, y0, x1, y1, fill="#e8b85c", width=2, arrow=tk.LAST, dash=(5, 4))
+
+        # 4. Draw all 8 Enemy slots + 8 Player slots
+        icon_sz = max(36, min(54, int(min(w, h) * 0.085)))
+        rad = icon_sz * 0.5 + 4
+
+        for side_name, grid, pts, outcomes in (
+            ("enemy", e_grid, e_pts, res.enemy_outcomes if res else {}),
+            ("player", p_grid, p_pts, res.player_outcomes if res else {}),
+        ):
+            for slot in range(NUM_SLOTS):
+                cx, cy = pts[slot]
+                sq = grid[slot]
+                self._slot_hitboxes.append((side_name, slot, cx, cy, rad + 10))
+                slot_code = (f"E{SHORT_SLOT_LABELS[slot]}" if side_name == "enemy" else SHORT_SLOT_LABELS[slot])
+                ring = "#c95a5a" if side_name == "enemy" else SLOT_COLORS[slot]
+
+                if sq is None:
+                    # Empty dashed deployment slot rectangle/circle
+                    c.create_oval(cx - rad, cy - rad, cx + rad, cy + rad, fill="#1c1c1a", outline="#4a4842", width=1, dash=(4, 3))
+                    c.create_text(cx, cy, text=f"{slot_code}\n+", fill="#706d64", font=("Segoe UI", 8, "bold"), justify="center")
+                    continue
+
+                # Portrait circle
+                ph = self._make_circle_icon(sq.troop.portrait_small, icon_sz, ring)
+                self._canvas_photos.append(ph)
+                c.create_image(cx, cy, image=ph)
+
+                # Top badge: Slot code + Roster source code (e.g. "F1 • I-2") or inferred "?" marker
+                top_tag = slot_code
+                if side_name == "player" and 0 <= sq.roster_index < len(_ROSTER_CODES):
+                    top_tag = f"{slot_code}  ({_ROSTER_CODES[sq.roster_index]})"
+                elif side_name == "enemy" and self.last_scan and slot in self.last_scan.enemy_slots and self.last_scan.enemy_slots[slot].inferred:
+                    top_tag = f"{slot_code} ?"
+
+                tw = max(24, len(top_tag) * 3.6 + 8)
+                ty = cy - rad - 8
+                c.create_rectangle(cx - tw, ty - 8, cx + tw, ty + 8, fill="#121011", outline=ring, width=1)
+                c.create_text(cx, ty, text=top_tag, fill=ring, font=("Segoe UI", 8, "bold"))
+
+                # Bottom nameplate: Troop name + count + surviving count
+                oc = outcomes.get(slot)
+                short_name = sq.troop.name if len(sq.troop.name) <= 17 else sq.troop.name[:15] + ".."
+                if oc is not None:
+                    surv_str = f"{oc.surviving_count}/{oc.initial_count}"
+                    name_line = f"{short_name} ({surv_str})"
+                    name_col = t.green if (side_name == "player" and oc.permanent_losses == 0) else (t.red if oc.surviving_count == 0 else t.text)
+                else:
+                    name_line = f"{short_name} ({sq.count})"
+                    name_col = t.text
+
+                nw = max(46, len(name_line) * 3.3 + 10)
+                ny = cy + rad + 9
+                c.create_rectangle(cx - nw, ny - 9, cx + nw, ny + 9, fill="#131012", outline=t.line, width=1)
+                c.create_text(cx, ny, text=name_line, fill=name_col, font=("Segoe UI", 8, "bold"))
+
+                # Third compact badge: top buff / matchup / debuff callout
+                tag_txt = ""
+                tag_fg = t.accent_hi
+                if oc is not None:
+                    if oc.buff_notes:
+                        tag_txt = oc.buff_notes[0]
+                        tag_fg = "#ffbe6b"
+                    elif oc.matchup_notes:
+                        tag_txt = oc.matchup_notes[0]
+                        tag_fg = t.green if side_name == "player" else t.red
+                    elif oc.debuff_notes:
+                        tag_txt = oc.debuff_notes[0]
+                        tag_fg = t.red
+                if tag_txt:
+                    bw = max(40, len(tag_txt) * 3.1 + 8)
+                    by = ny + 17
+                    c.create_rectangle(cx - bw, by - 7, cx + bw, by + 7, fill="#1c1518", outline=tag_fg, width=1)
+                    c.create_text(cx, by, text=tag_txt, fill=tag_fg, font=("Segoe UI", 7, "bold"))
+
+    def _on_board_click(self, event):
+        for side_name, slot, cx, cy, r in self._slot_hitboxes:
+            if (event.x - cx) ** 2 + (event.y - cy) ** 2 <= r * r:
+                if side_name == "enemy":
+                    self._edit_enemy_slot(slot)
+                else:
+                    self._edit_player_slot(slot)
+                return
+
+    def _edit_enemy_slot(self, slot: int):
+        def _apply(new_sq: Squad | None):
+            self.enemy_grid[slot] = new_sq
+            self.run_solver()
+
+        TroopPickerDialog(
+            self.root, self.catalog, self.theme,
+            title=f"Edit Enemy {SLOT_LABELS[slot]}",
+            initial=self.enemy_grid[slot],
+            on_confirm=_apply,
+        )
+
+    def _edit_player_slot(self, slot: int):
+        res = self._displayed_battle()
+        cur = res.player_grid[slot] if res is not None else self.current_player_grid[slot]
+        # Map back to roster index if present so editing updates your roster cleanly
+        r_idx = cur.roster_index if (cur is not None and 0 <= cur.roster_index < NUM_SLOTS) else -1
+        if r_idx < 0:
+            # Find first empty roster slot
+            r_idx = next((i for i, sq in enumerate(self.roster) if sq is None), slot)
+
+        def _apply(new_sq: Squad | None):
+            self.roster[r_idx] = (
+                Squad(troop=new_sq.troop, count=new_sq.count, roster_index=r_idx) if new_sq is not None else None
+            )
+            self.run_solver()
+
+        TroopPickerDialog(
+            self.root, self.catalog, self.theme,
+            title=f"Edit Your Squad ({SLOT_LABELS[slot]})",
+            initial=cur,
+            on_confirm=_apply,
+        )
+
+    def _render_roster_tray(self):
+        for child in self.roster_grid_frame.winfo_children():
+            child.destroy()
+        self._roster_photos.clear()
+        t = self.theme
+
+        # Map each roster_index -> optimal target slot so every roster card displays "-> F1" in its matching color!
+        r_to_target: dict[int, int] = {}
+        if self.last_report is not None:
+            for slot, sq in enumerate(self.last_report.best.player_grid):
+                if sq is not None and sq.roster_index >= 0:
+                    r_to_target[sq.roster_index] = slot
+
+        total_power = sum(sq.total_power for sq in self.roster if sq is not None)
+        self.roster_power_lbl.configure(text=f"Total Power: {total_power:,}")
+
+        for col in range(4):
+            self.roster_grid_frame.columnconfigure(col, weight=1)
+
+        for idx in range(NUM_SLOTS):
+            row, col = divmod(idx, 4)
+            sq = self.roster[idx]
+            target_slot = r_to_target.get(idx)
+            border_col = SLOT_COLORS[target_slot] if target_slot is not None else t.line
+
+            cell = tk.Frame(
+                self.roster_grid_frame, bg=t.panel_2, highlightthickness=1,
+                highlightbackground=border_col, padx=4, pady=4, cursor="hand2",
+            )
+            cell.grid(row=row, column=col, sticky="nsew", padx=3, pady=3)
+
+            if sq is None:
+                lbl = tk.Label(
+                    cell, text=f"{_ROSTER_CODES[idx]}\n+ Add", bg=t.panel_2, fg=t.muted,
+                    font=("Segoe UI", 8), height=4, cursor="hand2",
+                )
+                lbl.pack(fill="both", expand=True)
+                lbl.bind("<Button-1>", lambda _e, i=idx: self._edit_roster_slot(i))
+                cell.bind("<Button-1>", lambda _e, i=idx: self._edit_roster_slot(i))
+                continue
+
+            # Top strip: roster code + destination pill ("-> F1")
+            top = tk.Frame(cell, bg=t.panel_2)
+            top.pack(fill="x")
+            tk.Label(top, text=_ROSTER_CODES[idx], bg=t.panel_2, fg=t.muted, font=("Segoe UI", 7, "bold")).pack(side="left")
+            if target_slot is not None:
+                tk.Label(
+                    top, text=f"\u2192 {SHORT_SLOT_LABELS[target_slot]}",
+                    bg=t.panel_3, fg=SLOT_COLORS[target_slot], font=("Segoe UI", 7, "bold"), padx=4,
+                ).pack(side="right")
+            elif self.last_report is not None:
+                tk.Label(top, text="BENCH", bg=t.panel_3, fg=t.muted, font=("Segoe UI", 7, "bold"), padx=3).pack(side="right")
+
+            im = load_portrait_pil(sq.troop.portrait_medium, medium=True, size=(68, 46))
+            ph = ImageTk.PhotoImage(im, master=self.root)
+            self._roster_photos.append(ph)
+            pic = tk.Label(cell, image=ph, bg=t.panel_2, cursor="hand2")
+            pic.pack(pady=(2, 1))
+
+            short_n = sq.troop.name if len(sq.troop.name) <= 13 else sq.troop.name[:11] + ".."
+            nlbl = tk.Label(cell, text=f"{short_n}", bg=t.panel_2, fg=t.text, font=("Segoe UI", 7, "bold"))
+            nlbl.pack()
+            clbl = tk.Label(cell, text=f"x{sq.count}  (P:{sq.total_power})", bg=t.panel_2, fg=t.accent_hi, font=("Segoe UI", 7))
+            clbl.pack()
+
+            for wdg in (cell, top, pic, nlbl, clbl):
+                wdg.bind("<Button-1>", lambda _e, i=idx: self._edit_roster_slot(i))
+
+    def _edit_roster_slot(self, r_idx: int):
+        def _apply(new_sq: Squad | None):
+            self.roster[r_idx] = (
+                Squad(troop=new_sq.troop, count=new_sq.count, roster_index=r_idx) if new_sq is not None else None
+            )
+            self.run_solver()
+
+        TroopPickerDialog(
+            self.root, self.catalog, self.theme,
+            title=f"Edit Roster Slot {_ROSTER_CODES[r_idx]}",
+            initial=self.roster[r_idx],
+            on_confirm=_apply,
+        )
+
+    def _render_guide(self):
+        for child in self.guide_inner.winfo_children():
+            child.destroy()
+        t = self.theme
+
+        # Show any scan warnings prominently at top of guide
+        if self.last_scan and self.last_scan.warnings:
+            for warn in self.last_scan.warnings:
+                wf = tk.Frame(self.guide_inner, bg="#2c1f16", highlightthickness=1, highlightbackground=t.gold, padx=8, pady=5)
+                wf.pack(fill="x", pady=(0, 6))
+                tk.Label(wf, text=f"\u26a0 {warn}", bg="#2c1f16", fg=t.gold, font=("Segoe UI", 8), wraplength=330, justify="left").pack(anchor="w")
+
+        res = self._displayed_battle()
+        if res is None:
+            tk.Label(self.guide_inner, text="No placement solved yet.", bg=t.panel, fg=t.muted, font=("Segoe UI", 9)).pack(pady=12)
+            return
+
+        for slot in range(NUM_SLOTS):
+            sq = res.player_grid[slot]
+            oc = res.player_outcomes.get(slot)
+            if sq is None or oc is None:
+                continue
+            col = SLOT_COLORS[slot]
+            card = tk.Frame(self.guide_inner, bg=t.panel_2, highlightthickness=1, highlightbackground=t.line, padx=8, pady=5)
+            card.pack(fill="x", pady=2)
+
+            head = tk.Frame(card, bg=t.panel_2)
+            head.pack(fill="x")
+            src_txt = f" [{_ROSTER_CODES[sq.roster_index]}]" if 0 <= sq.roster_index < len(_ROSTER_CODES) else ""
+            tk.Label(
+                head, text=f"{SLOT_LABELS[slot]}{src_txt}:", bg=t.panel_2, fg=col, font=("Segoe UI", 8, "bold"),
+            ).pack(side="left")
+            tk.Label(
+                head, text=f" {sq.count}x {sq.troop.name}", bg=t.panel_2, fg=t.text, font=("Segoe UI", 8, "bold"),
+            ).pack(side="left")
+
+            surv_col = t.green if oc.permanent_losses == 0 else (t.red if oc.surviving_count == 0 else t.gold)
+            tk.Label(
+                head, text=f"Surv: {oc.surviving_count}/{oc.initial_count}", bg=t.panel_2, fg=surv_col, font=("Segoe UI", 8, "bold"),
+            ).pack(side="right")
+
+            reasons = list(oc.buff_notes) + list(oc.matchup_notes) + [f"! {d}" for d in oc.debuff_notes]
+            detail = "  \u2022  ".join(reasons) if reasons else f"Role: {sq.troop.role_label}  \u2022  Est. DMG: {int(oc.damage_dealt):,}"
+            tk.Label(
+                card, text=detail, bg=t.panel_2, fg=t.muted, font=("Segoe UI", 8), wraplength=330, justify="left",
+            ).pack(anchor="w", pady=(2, 0))
+
+    # ── Periodic Event Pump (Hotkeys + Foreground Overlay Hygiene) ───────────
+
+    def _tick(self):
+        try:
+            while True:
+                try:
+                    cb = self._ui_queue.get_nowait()
+                except queue.Empty:
+                    break
+                cb()
+            for action in self.hotkey_mgr.poll():
+                if action == "scan":
+                    self.scan_live_game()
+                elif action == "toggle_overlay":
+                    self.toggle_overlay()
+                elif action == "show_window":
+                    self.root.deiconify()
+                    self.root.lift()
+                    self.root.focus_force()
+
+            # Automatically hide overlay when user alt-tabs away from PoE2 (unless manually pinned for preview)
+            if self.overlay.visible and not self._overlay_manual_pin:
+                if not is_app_or_poe2_in_foreground():
+                    if self.overlay.win and self.overlay.win.winfo_exists():
+                        self.overlay.win.withdraw()
+                else:
+                    if self.overlay.win and self.overlay.win.winfo_exists() and self.overlay.win.state() == "withdrawn":
+                        self.overlay.win.deiconify()
+        finally:
+            if self.root.winfo_exists():
+                self.root.after(100, self._tick)
+
+    def _on_close(self):
+        self._save_prefs()
+        if self._eye_controller is not None:
+            self._eye_controller.stop()
+            self._eye_controller = None
+        if self._tray is not None:
+            self._tray.stop()
+            self._tray = None
+        self.hotkey_mgr.stop()
+        self.overlay.destroy()
+        self.root.destroy()

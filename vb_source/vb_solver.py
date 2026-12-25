@@ -1,0 +1,1072 @@
+"""Conquerors of Wraeclast battle simulator and optimal 2x4 placement solver.
+
+Grid indexing (same for both Player and Enemy):
+  Frontline (row 0, adjacent to canal): slots 0, 1, 2, 3  (col 0..3, top-left -> bottom-right)
+  Backline  (row 1, behind frontline):  slots 4, 5, 6, 7  (col 0..3, directly behind 0..3)
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from itertools import permutations
+import math
+from typing import Iterable, Sequence
+
+from vb_troops import Troop
+
+NUM_SLOTS = 8
+NUM_COLS = 4
+
+SLOT_LABELS: tuple[str, ...] = (
+    "Front 1", "Front 2", "Front 3", "Front 4",
+    "Back 1", "Back 2", "Back 3", "Back 4",
+)
+SHORT_SLOT_LABELS: tuple[str, ...] = ("F1", "F2", "F3", "F4", "B1", "B2", "B3", "B4")
+
+# Precomputed orthogonal neighbors on a side's own 2x4 grid.
+ADJACENT_SLOTS: tuple[tuple[int, ...], ...] = tuple(
+    tuple(
+        nr * NUM_COLS + nc
+        for nr, nc in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1))
+        if 0 <= nr < 2 and 0 <= nc < NUM_COLS
+    )
+    for r in range(2) for c in range(NUM_COLS)
+)
+
+# Precomputed aligned slots (same row OR same column, excluding self).
+ALIGNED_SLOTS: tuple[tuple[int, ...], ...] = tuple(
+    tuple(
+        s2 for s2 in range(NUM_SLOTS)
+        if s2 != (r * NUM_COLS + c) and (s2 // NUM_COLS == r or s2 % NUM_COLS == c)
+    )
+    for r in range(2) for c in range(NUM_COLS)
+)
+
+# Column order of targets sorted by horizontal distance from each column.
+COL_DISTANCE_ORDER: tuple[tuple[int, ...], ...] = tuple(
+    tuple(sorted(range(NUM_COLS), key=lambda c2: (abs(c2 - c), c2)))
+    for c in range(NUM_COLS)
+)
+
+OBJECTIVE_PRESERVE = "preserve"
+OBJECTIVE_MAX_WIN = "max_win"
+
+
+@dataclass(frozen=True)
+class Squad:
+    """One deployable stack of identical troops."""
+
+    troop: Troop
+    count: int
+    roster_index: int = -1  # Optional index into player's roster tray (0..7)
+
+    @property
+    def total_power(self) -> int:
+        return self.troop.power * max(0, self.count)
+
+    @property
+    def total_gold(self) -> int:
+        return self.troop.effective_gold_cost * max(0, self.count)
+
+
+@dataclass
+class EffectiveSquad:
+    """Resolved pre-battle stats and active modifiers for one placed squad."""
+
+    slot: int
+    squad: Squad
+    unit_hp: float
+    unit_dps: float
+    elements: tuple[str, ...]
+    intangible: bool
+    block_broken: bool
+    buff_notes: list[str] = field(default_factory=list)
+    debuff_notes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class SlotOutcome:
+    """Post-battle outcome and tactical notes for one slot."""
+
+    slot: int
+    squad: Squad
+    initial_count: int
+    surviving_count: int
+    permanent_losses: int
+    lost_power: int
+    lost_gold: int
+    damage_dealt: float
+    buff_notes: tuple[str, ...]
+    debuff_notes: tuple[str, ...]
+    matchup_notes: tuple[str, ...]
+
+
+@dataclass
+class BattleResult:
+    """Complete result of simulating one placement against an enemy layout."""
+
+    player_grid: tuple[Squad | None, ...]
+    enemy_grid: tuple[Squad | None, ...]
+    victory: bool
+    ticks: int
+    player_initial_power: int
+    player_surviving_power: int
+    player_lost_power: int
+    player_lost_gold: int
+    player_initial_count: int
+    player_surviving_count: int
+    player_permanent_losses: int
+    enemy_initial_power: int
+    enemy_surviving_power: int
+    enemy_killed_power: int
+    player_hp_ratio: float
+    enemy_hp_ratio: float
+    player_outcomes: dict[int, SlotOutcome]
+    enemy_outcomes: dict[int, SlotOutcome]
+    score: float
+
+
+def compute_side_effective(
+    side_grid: Sequence[Squad | None],
+    opp_grid: Sequence[Squad | None],
+) -> dict[int, EffectiveSquad]:
+    """Resolve all static positional buffs and debuffs for every squad on `side_grid`."""
+    vamp_count = sum(1 for sq in side_grid if sq is not None and sq.troop.vampiric)
+    result: dict[int, EffectiveSquad] = {}
+
+    for slot, sq in enumerate(side_grid):
+        if sq is None or sq.count <= 0:
+            continue
+        tr = sq.troop
+        row, col = divmod(slot, NUM_COLS)
+        hp_mult = 1.0
+        dmg_mult = 1.0
+        intangible = tr.intangible
+        block_broken = False
+        buffs: list[str] = []
+        debuffs: list[str] = []
+
+        # 1. Vampiric synergy (+20% DMG & Life per other Vampiric placement)
+        if tr.vampiric and vamp_count > 1:
+            bonus = 0.20 * (vamp_count - 1)
+            hp_mult *= 1.0 + bonus
+            dmg_mult *= 1.0 + bonus
+            buffs.append(f"Vampiric +{int(round(bonus * 100))}%")
+
+        # 2. Unleashed (+100% DMG & Life if no adjacent allies)
+        adj_allies = [side_grid[nb] for nb in ADJACENT_SLOTS[slot] if side_grid[nb] is not None]
+        if tr.unleashed and not adj_allies:
+            hp_mult *= 2.0
+            dmg_mult *= 2.0
+            buffs.append("Unleashed 2x")
+
+        # 3. Adjacent allied auras: Endurance (+50% Life), Fire/Lightning Melee Empowerment
+        has_endurance = any(nb.troop.aura_endurance for nb in adj_allies)
+        if has_endurance:
+            hp_mult *= 1.5
+            buffs.append("Endurance +50% HP")
+
+        elements: list[str] = []
+        if tr.dmg_fire:
+            elements.append("fire")
+        if tr.dmg_cold:
+            elements.append("cold")
+        if tr.dmg_lightning:
+            elements.append("lightning")
+
+        if tr.is_melee:
+            if any(nb.troop.empower_fire for nb in adj_allies):
+                if "fire" not in elements:
+                    elements.append("fire")
+                buffs.append("Fire Empowered")
+            if any(nb.troop.empower_lightning for nb in adj_allies):
+                if "lightning" not in elements:
+                    elements.append("lightning")
+                buffs.append("Lightning Empowered")
+
+        if not elements:
+            elements.append("physical")
+
+        # 4. Aligned allied aura: Inspired (+50% Damage)
+        if any(side_grid[al] is not None and side_grid[al].troop.aura_inspired for al in ALIGNED_SLOTS[slot]):
+            dmg_mult *= 1.5
+            buffs.append("Inspired +50% DMG")
+
+        # 5. Backline-to-frontline directional auras ("Allied Troops in front are ...")
+        if row == 0:
+            behind = side_grid[NUM_COLS + col]
+            if behind is not None:
+                if behind.troop.aura_invigorated:
+                    dmg_mult *= 2.0
+                    buffs.append("Invigorated +100% DMG")
+                if behind.troop.aura_intangible:
+                    intangible = True
+                    buffs.append("Intangible (-90% Phys)")
+
+        # 6. Enemy positional debuffs
+        # Aligned enemy Siphon (-50% Life) from enemy Front or Back in same column
+        opp_front = opp_grid[col]
+        opp_back = opp_grid[NUM_COLS + col]
+        if (opp_front is not None and opp_front.troop.aura_siphon) or (
+            opp_back is not None and opp_back.troop.aura_siphon
+        ):
+            hp_mult *= 0.5
+            debuffs.append("Siphoned -50% HP")
+
+        # Adjacent enemy Armour Breaking (Frontline directly across canal)
+        if row == 0 and opp_front is not None and opp_front.troop.aura_no_block:
+            if tr.blocks_ranged:
+                block_broken = True
+                debuffs.append("Block Broken")
+
+        # Daze preview note (actual suppression is dynamic while dazer lives)
+        if not tr.unstoppable:
+            if row == 0 and opp_front is not None and opp_front.troop.daze_close:
+                debuffs.append("Dazed (Close)")
+            if row == 1 and (
+                (opp_front is not None and opp_front.troop.daze_distant)
+                or (opp_back is not None and opp_back.troop.daze_distant)
+            ):
+                debuffs.append("Dazed (Distant)")
+
+        unit_dps = tr.damage * dmg_mult * (2.0 if tr.hits_twice else 1.0)
+        result[slot] = EffectiveSquad(
+            slot=slot,
+            squad=sq,
+            unit_hp=max(1.0, tr.life * hp_mult),
+            unit_dps=max(0.0, unit_dps),
+            elements=tuple(elements),
+            intangible=intangible,
+            block_broken=block_broken,
+            buff_notes=buffs,
+            debuff_notes=debuffs,
+        )
+
+    return result
+
+
+def damage_multiplier(attacker: EffectiveSquad, defender: EffectiveSquad) -> float:
+    """Return the exact outgoing damage multiplier from attacker against defender."""
+    att = attacker.squad.troop
+    dfd = defender.squad.troop
+
+    if att.uses_unholy_magic and dfd.immune_unholy_magic:
+        return 0.0
+
+    # Elemental / Physical multiplier (if empowered with multiple elements, take best effective channel)
+    best_elem = 0.0
+    for elem in attacker.elements:
+        if elem == "physical":
+            em = 1.0
+            if dfd.sturdy:
+                em *= 0.5
+            if defender.intangible:
+                em *= 0.1
+        elif elem == "fire":
+            em = 2.0 if dfd.vuln_fire else (0.5 if dfd.res_fire else 1.0)
+        elif elem == "cold":
+            em = 2.0 if dfd.vuln_cold else (0.5 if dfd.res_cold else 1.0)
+        elif elem == "lightning":
+            em = 2.0 if dfd.vuln_lightning else (0.5 if dfd.res_lightning else 1.0)
+        else:
+            em = 1.0
+        if em > best_elem:
+            best_elem = em
+
+    mult = best_elem
+
+    # Tag counters (multiplicative 100% more damage)
+    if att.vs_beasts and dfd.is_beast:
+        mult *= 2.0
+    if att.vs_humans and dfd.is_human:
+        mult *= 2.0
+    if att.vs_undead and dfd.is_undead:
+        mult *= 2.0
+    if att.vs_gargantuan and dfd.is_gargantuan:
+        mult *= 2.0
+    if att.vs_lightweight and dfd.is_lightweight:
+        mult *= 2.0
+
+    # Ranged block (75% less damage from ranged attacks unless broken)
+    if att.counts_as_ranged_attack and dfd.blocks_ranged and not defender.block_broken:
+        mult *= 0.25
+
+    return mult
+
+
+def _pick_target(slot: int, troop: Troop, opp_alive_hp: list[float]) -> int:
+    """Choose the opposing slot index this squad currently attacks, or -1 if none alive."""
+    col = slot % NUM_COLS
+    order = COL_DISTANCE_ORDER[col]
+    if troop.targets_backline:
+        # Backline snipers prioritize opposing backline (same column first, then nearest backline), then frontline.
+        for c in order:
+            if opp_alive_hp[NUM_COLS + c] > 0.0:
+                return NUM_COLS + c
+        for c in order:
+            if opp_alive_hp[c] > 0.0:
+                return c
+        return -1
+
+    # Standard melee & ranged: clear opposing column front -> back, then flank nearest front -> back.
+    if opp_alive_hp[col] > 0.0:
+        return col
+    if opp_alive_hp[NUM_COLS + col] > 0.0:
+        return NUM_COLS + col
+    for c in order[1:]:
+        if opp_alive_hp[c] > 0.0:
+            return c
+    for c in order[1:]:
+        if opp_alive_hp[NUM_COLS + c] > 0.0:
+            return NUM_COLS + c
+    return -1
+
+
+def _daze_factor(
+    slot: int,
+    eff: EffectiveSquad,
+    opp_eff: dict[int, EffectiveSquad],
+    opp_hp: list[float],
+    own_hp_now: float,
+) -> float:
+    """Return outgoing action factor in [0, 1] after live enemy Daze sources.
+
+    A full-sized live dazer suppresses actions completely (0.0); a tiny token stack
+    below 25% of target power scales suppression smoothly so 1 troop cannot stun-lock 500.
+    """
+    tr = eff.squad.troop
+    if tr.unstoppable:
+        return 1.0
+    row, col = divmod(slot, NUM_COLS)
+    dazer_power = 0.0
+
+    if row == 0:
+        of = opp_eff.get(col)
+        if of is not None and opp_hp[col] > 0.0 and of.squad.troop.daze_close:
+            alive_frac = opp_hp[col] / (of.squad.count * of.unit_hp)
+            dazer_power += of.squad.total_power * alive_frac
+    else:
+        for os_idx in (col, NUM_COLS + col):
+            oe = opp_eff.get(os_idx)
+            if oe is not None and opp_hp[os_idx] > 0.0 and oe.squad.troop.daze_distant:
+                alive_frac = opp_hp[os_idx] / (oe.squad.count * oe.unit_hp)
+                dazer_power += oe.squad.total_power * alive_frac
+
+    if dazer_power <= 0.0:
+        return 1.0
+    own_frac = own_hp_now / (eff.squad.count * eff.unit_hp)
+    own_power = max(1.0, eff.squad.total_power * own_frac)
+    suppression = min(1.0, (dazer_power / own_power) / 0.25)
+    return max(0.0, 1.0 - suppression)
+
+
+def _objective_score(
+    *,
+    victory: bool,
+    player_initial_power: int,
+    player_surviving_power: int,
+    player_lost_power: int,
+    player_lost_gold: int,
+    enemy_initial_power: int,
+    enemy_surviving_power: int,
+    player_hp_ratio: float,
+    enemy_hp_ratio: float,
+    ticks: int,
+    objective: str,
+) -> float:
+    if objective == OBJECTIVE_MAX_WIN:
+        win_bonus = 1_000_000.0 if victory else 0.0
+        power_margin = (player_surviving_power - enemy_surviving_power) * 100.0
+        hp_bonus = (player_hp_ratio - enemy_hp_ratio) * 5_000.0
+        speed_bonus = max(0.0, 120.0 - ticks) * 2.0 if victory else 0.0
+        return win_bonus + power_margin + hp_bonus + speed_bonus
+
+    # Default: OBJECTIVE_PRESERVE — prioritize winning, then minimize permanent gold & power losses.
+    win_bonus = 10_000_000.0 if victory else 0.0
+    if victory:
+        return (
+            win_bonus
+            - player_lost_gold * 10.0
+            - player_lost_power * 120.0
+            + player_hp_ratio * 2_000.0
+            - ticks * 1.5
+        )
+    # If all placements lose, maximize enemy power eliminated while minimizing own losses.
+    enemy_killed = enemy_initial_power - enemy_surviving_power
+    return (
+        enemy_killed * 150.0
+        - enemy_hp_ratio * 5_000.0
+        - player_lost_gold * 2.0
+        - player_lost_power * 40.0
+        + player_hp_ratio * 1_000.0
+    )
+
+
+def _matchup_summary_for_slot(
+    slot: int,
+    eff: EffectiveSquad,
+    opp_eff: dict[int, EffectiveSquad],
+) -> tuple[str, ...]:
+    """Generate concise human-readable matchup callouts for this slot's primary opponent."""
+    col = slot % NUM_COLS
+    tr = eff.squad.troop
+    notes: list[str] = []
+
+    # Primary opposing target
+    if tr.targets_backline:
+        prim = opp_eff.get(NUM_COLS + col) or opp_eff.get(col)
+    else:
+        prim = opp_eff.get(col) or opp_eff.get(NUM_COLS + col)
+
+    if prim is not None:
+        m_out = damage_multiplier(eff, prim)
+        m_in = damage_multiplier(prim, eff)
+        opp_name = prim.squad.troop.name
+        if m_out >= 1.9:
+            notes.append(f"{m_out:.1f}x DMG vs {opp_name}")
+        elif m_out == 0.0:
+            notes.append(f"0x DMG vs {opp_name} (Immune)")
+        elif m_out <= 0.55:
+            notes.append(f"{m_out:.2f}x DMG vs {opp_name}")
+        if m_in == 0.0:
+            notes.append(f"Immune to {opp_name}")
+        elif m_in <= 0.30:
+            notes.append(f"Tanks {opp_name} ({int(round((1 - m_in) * 100))}% DR)")
+        elif m_in >= 1.9:
+            notes.append(f"Weak to {opp_name} ({m_in:.1f}x)")
+
+    # Offensive auras affecting opposing lane
+    opp_front = opp_eff.get(col)
+    opp_back = opp_eff.get(NUM_COLS + col)
+    row = slot // NUM_COLS
+    if row == 0 and tr.aura_no_block and opp_front is not None and opp_front.squad.troop.blocks_ranged:
+        notes.append(f"Breaks {opp_front.squad.troop.name} Block")
+    if row == 0 and tr.daze_close and opp_front is not None and not opp_front.squad.troop.unstoppable:
+        notes.append(f"Dazes {opp_front.squad.troop.name}")
+    if tr.daze_distant and opp_back is not None and not opp_back.squad.troop.unstoppable:
+        notes.append(f"Dazes {opp_back.squad.troop.name}")
+    if tr.aura_siphon and (opp_front is not None or opp_back is not None):
+        notes.append("Siphons Col (-50% Enemy HP)")
+
+    return tuple(notes)
+
+
+def simulate_battle(
+    player_grid: Sequence[Squad | None],
+    enemy_grid: Sequence[Squad | None],
+    *,
+    objective: str = OBJECTIVE_PRESERVE,
+    dt: float = 0.5,
+    max_ticks: int = 120,
+    build_details: bool = True,
+) -> BattleResult:
+    """Simulate a full 2x4 vs 2x4 Conquerors battle with Lanchester attrition."""
+    p_grid = tuple(player_grid)
+    e_grid = tuple(enemy_grid)
+    p_eff = compute_side_effective(p_grid, e_grid)
+    e_eff = compute_side_effective(e_grid, p_grid)
+
+    p_hp = [0.0] * NUM_SLOTS
+    e_hp = [0.0] * NUM_SLOTS
+    p_max_hp = [0.0] * NUM_SLOTS
+    e_max_hp = [0.0] * NUM_SLOTS
+    p_dmg_done = [0.0] * NUM_SLOTS
+    e_dmg_done = [0.0] * NUM_SLOTS
+
+    # Melee units placed in backline have an approach delay before swinging.
+    p_delay = [0.0] * NUM_SLOTS
+    e_delay = [0.0] * NUM_SLOTS
+
+    for s, ef in p_eff.items():
+        total = ef.unit_hp * ef.squad.count
+        p_hp[s] = total
+        p_max_hp[s] = total
+        if s >= NUM_COLS and not ef.squad.troop.can_attack_from_backline:
+            p_delay[s] = 2.0 if p_grid[s - NUM_COLS] is not None else 1.0
+
+    for s, ef in e_eff.items():
+        total = ef.unit_hp * ef.squad.count
+        e_hp[s] = total
+        e_max_hp[s] = total
+        if s >= NUM_COLS and not ef.squad.troop.can_attack_from_backline:
+            e_delay[s] = 2.0 if e_grid[s - NUM_COLS] is not None else 1.0
+
+    # Precompute pairwise multipliers once for the battle
+    p_mult = [[0.0] * NUM_SLOTS for _ in range(NUM_SLOTS)]
+    e_mult = [[0.0] * NUM_SLOTS for _ in range(NUM_SLOTS)]
+    for ps, pef in p_eff.items():
+        for es, eef in e_eff.items():
+            p_mult[ps][es] = damage_multiplier(pef, eef)
+            e_mult[es][ps] = damage_multiplier(eef, pef)
+
+    ticks = 0
+    sim_time = 0.0
+    for tick in range(1, max_ticks + 1):
+        if not any(h > 0.0 for h in p_hp) or not any(h > 0.0 for h in e_hp):
+            break
+        ticks = tick
+        sim_time += dt
+        dmg_to_e = [0.0] * NUM_SLOTS
+        dmg_to_p = [0.0] * NUM_SLOTS
+        any_damage = False
+
+        # Player attacks
+        for s, ef in p_eff.items():
+            hp_now = p_hp[s]
+            if hp_now <= 0.0 or sim_time <= p_delay[s]:
+                continue
+            target = _pick_target(s, ef.squad.troop, e_hp)
+            if target < 0:
+                continue
+            mult = p_mult[s][target]
+            if mult <= 0.0:
+                continue
+            daze_f = _daze_factor(s, ef, e_eff, e_hp, hp_now)
+            if daze_f <= 0.0:
+                continue
+            alive_units = math.ceil(hp_now / ef.unit_hp)
+            dealt = alive_units * ef.unit_dps * mult * daze_f * dt
+            if dealt > 0.0:
+                dmg_to_e[target] += dealt
+                p_dmg_done[s] += dealt
+                any_damage = True
+
+        # Enemy attacks
+        for s, ef in e_eff.items():
+            hp_now = e_hp[s]
+            if hp_now <= 0.0 or sim_time <= e_delay[s]:
+                continue
+            target = _pick_target(s, ef.squad.troop, p_hp)
+            if target < 0:
+                continue
+            mult = e_mult[s][target]
+            if mult <= 0.0:
+                continue
+            daze_f = _daze_factor(s, ef, p_eff, p_hp, hp_now)
+            if daze_f <= 0.0:
+                continue
+            alive_units = math.ceil(hp_now / ef.unit_hp)
+            dealt = alive_units * ef.unit_dps * mult * daze_f * dt
+            if dealt > 0.0:
+                dmg_to_p[target] += dealt
+                e_dmg_done[s] += dealt
+                any_damage = True
+
+        # Apply simultaneous round damage
+        for i in range(NUM_SLOTS):
+            if dmg_to_e[i] > 0.0:
+                e_hp[i] = max(0.0, e_hp[i] - dmg_to_e[i])
+            if dmg_to_p[i] > 0.0:
+                p_hp[i] = max(0.0, p_hp[i] - dmg_to_p[i])
+
+        if not any_damage and sim_time > 2.5:
+            break
+
+    # Tally outcomes
+    p_init_pow = p_surv_pow = p_lost_pow = p_lost_gold = 0
+    p_init_cnt = p_surv_cnt = p_perm_loss = 0
+    p_outcomes: dict[int, SlotOutcome] = {}
+    for s, ef in p_eff.items():
+        sq = ef.squad
+        tr = sq.troop
+        surv = int(math.ceil(p_hp[s] / ef.unit_hp)) if p_hp[s] > 1e-6 else 0
+        surv = min(sq.count, max(0, surv))
+        if tr.never_removed:
+            perm_loss = 0
+        elif tr.always_removed:
+            perm_loss = sq.count
+        else:
+            perm_loss = sq.count - surv
+        lost_p = perm_loss * tr.power
+        lost_g = perm_loss * tr.effective_gold_cost
+        p_init_pow += sq.total_power
+        p_surv_pow += (sq.count - perm_loss) * tr.power
+        p_lost_pow += lost_p
+        p_lost_gold += lost_g
+        p_init_cnt += sq.count
+        p_surv_cnt += surv
+        p_perm_loss += perm_loss
+        if build_details:
+            p_outcomes[s] = SlotOutcome(
+                slot=s,
+                squad=sq,
+                initial_count=sq.count,
+                surviving_count=surv,
+                permanent_losses=perm_loss,
+                lost_power=lost_p,
+                lost_gold=lost_g,
+                damage_dealt=p_dmg_done[s],
+                buff_notes=tuple(ef.buff_notes),
+                debuff_notes=tuple(ef.debuff_notes),
+                matchup_notes=_matchup_summary_for_slot(s, ef, e_eff),
+            )
+
+    e_init_pow = e_surv_pow = 0
+    e_outcomes: dict[int, SlotOutcome] = {}
+    for s, ef in e_eff.items():
+        sq = ef.squad
+        tr = sq.troop
+        surv = int(math.ceil(e_hp[s] / ef.unit_hp)) if e_hp[s] > 1e-6 else 0
+        surv = min(sq.count, max(0, surv))
+        e_init_pow += sq.total_power
+        e_surv_pow += surv * tr.power
+        if build_details:
+            e_outcomes[s] = SlotOutcome(
+                slot=s,
+                squad=sq,
+                initial_count=sq.count,
+                surviving_count=surv,
+                permanent_losses=sq.count - surv,
+                lost_power=(sq.count - surv) * tr.power,
+                lost_gold=(sq.count - surv) * tr.effective_gold_cost,
+                damage_dealt=e_dmg_done[s],
+                buff_notes=tuple(ef.buff_notes),
+                debuff_notes=tuple(ef.debuff_notes),
+                matchup_notes=_matchup_summary_for_slot(s, ef, p_eff),
+            )
+
+    p_hp_tot = sum(p_max_hp)
+    e_hp_tot = sum(e_max_hp)
+    p_hp_ratio = (sum(p_hp) / p_hp_tot) if p_hp_tot > 0 else 0.0
+    e_hp_ratio = (sum(e_hp) / e_hp_tot) if e_hp_tot > 0 else 0.0
+    victory = e_surv_pow == 0 and (p_surv_cnt > 0 or e_init_pow == 0)
+
+    score = _objective_score(
+        victory=victory,
+        player_initial_power=p_init_pow,
+        player_surviving_power=p_surv_pow,
+        player_lost_power=p_lost_pow,
+        player_lost_gold=p_lost_gold,
+        enemy_initial_power=e_init_pow,
+        enemy_surviving_power=e_surv_pow,
+        player_hp_ratio=p_hp_ratio,
+        enemy_hp_ratio=e_hp_ratio,
+        ticks=ticks,
+        objective=objective,
+    )
+
+    return BattleResult(
+        player_grid=p_grid,
+        enemy_grid=e_grid,
+        victory=victory,
+        ticks=ticks,
+        player_initial_power=p_init_pow,
+        player_surviving_power=p_surv_pow,
+        player_lost_power=p_lost_pow,
+        player_lost_gold=p_lost_gold,
+        player_initial_count=p_init_cnt,
+        player_surviving_count=p_surv_cnt,
+        player_permanent_losses=p_perm_loss,
+        enemy_initial_power=e_init_pow,
+        enemy_surviving_power=e_surv_pow,
+        enemy_killed_power=e_init_pow - e_surv_pow,
+        player_hp_ratio=p_hp_ratio,
+        enemy_hp_ratio=e_hp_ratio,
+        player_outcomes=p_outcomes,
+        enemy_outcomes=e_outcomes,
+        score=score,
+    )
+
+
+def _fast_static_prescore(
+    p_grid: tuple[Squad | None, ...],
+    e_eff: dict[int, EffectiveSquad],
+    objective: str,
+) -> float:
+    """Fast numeric exact-buff + lane-engagement prescore for screening all <=40,320 layouts."""
+    vamp_count = 0
+    for sq in p_grid:
+        if sq is not None and sq.troop.vampiric:
+            vamp_count += 1
+    vamp_bonus = 1.0 + 0.20 * (vamp_count - 1) if vamp_count > 1 else 1.0
+
+    # Pre-check per-row and per-col Inspired auras in O(8)
+    row_inspired = [False, False]
+    col_inspired = [False, False, False, False]
+    for s, sq in enumerate(p_grid):
+        if sq is not None and sq.troop.aura_inspired:
+            row_inspired[s >> 2] = True
+            col_inspired[s & 3] = True
+
+    score = 0.0
+    max_win = objective == OBJECTIVE_MAX_WIN
+
+    for col in range(NUM_COLS):
+        ef = e_eff.get(col)
+        eb = e_eff.get(NUM_COLS + col)
+        pf_sq = p_grid[col]
+        pb_sq = p_grid[NUM_COLS + col]
+
+        e_siphon = (ef is not None and ef.squad.troop.aura_siphon) or (eb is not None and eb.squad.troop.aura_siphon)
+        e_no_block = ef is not None and ef.squad.troop.aura_no_block
+        e_daze_close = ef is not None and ef.squad.troop.daze_close
+        e_daze_dist = (ef is not None and ef.squad.troop.daze_distant) or (eb is not None and eb.squad.troop.daze_distant)
+
+        for row, sq in ((0, pf_sq), (1, pb_sq)):
+            if sq is None:
+                continue
+            slot = (row << 2) + col
+            tr = sq.troop
+            hp_mult = vamp_bonus if tr.vampiric else 1.0
+            dmg_mult = vamp_bonus if tr.vampiric else 1.0
+            buff_cnt = 1 if (tr.vampiric and vamp_count > 1) else 0
+
+            # Orthogonal neighbors
+            has_adj = False
+            adj_end = False
+            adj_fire = False
+            adj_ltng = False
+            for nb in ADJACENT_SLOTS[slot]:
+                nsq = p_grid[nb]
+                if nsq is not None:
+                    has_adj = True
+                    ntr = nsq.troop
+                    if ntr.aura_endurance:
+                        adj_end = True
+                    if ntr.empower_fire:
+                        adj_fire = True
+                    if ntr.empower_lightning:
+                        adj_ltng = True
+
+            if tr.unleashed and not has_adj:
+                hp_mult *= 2.0
+                dmg_mult *= 2.0
+                buff_cnt += 1
+            if adj_end:
+                hp_mult *= 1.5
+                buff_cnt += 1
+
+            # Aligned Inspired (check if another slot in same row or col inspires)
+            if (row_inspired[row] or col_inspired[col]) and not (
+                tr.aura_inspired
+                and sum(1 for al in ALIGNED_SLOTS[slot] if p_grid[al] is not None and p_grid[al].troop.aura_inspired) == 0
+            ):
+                dmg_mult *= 1.5
+                buff_cnt += 1
+
+            intangible = tr.intangible
+            if row == 0 and pb_sq is not None:
+                if pb_sq.troop.aura_invigorated:
+                    dmg_mult *= 2.0
+                    buff_cnt += 1
+                if pb_sq.troop.aura_intangible:
+                    intangible = True
+                    buff_cnt += 1
+
+            if e_siphon:
+                hp_mult *= 0.5
+            block_broken = (row == 0 and e_no_block and tr.blocks_ranged)
+
+            has_fire = tr.dmg_fire or (tr.is_melee and adj_fire)
+            has_cold = tr.dmg_cold
+            has_ltng = tr.dmg_lightning or (tr.is_melee and adj_ltng)
+            if tr.is_melee and adj_fire:
+                buff_cnt += 1
+            if tr.is_melee and adj_ltng:
+                buff_cnt += 1
+
+            p_hp_tot = tr.life * hp_mult * sq.count
+            p_dps_tot = tr.damage * dmg_mult * (2.0 if tr.hits_twice else 1.0) * sq.count
+            if row == 1 and not tr.can_attack_from_backline:
+                p_dps_tot *= 0.65
+            if row == 0 and tr.is_ranged and ef is not None:
+                score -= sq.total_power * 4.0
+
+            prim = (eb or ef) if tr.targets_backline else (ef or eb)
+            if prim is not None:
+                dfd = prim.squad.troop
+                # Outgoing multiplier
+                if tr.uses_unholy_magic and dfd.immune_unholy_magic:
+                    m_out = 0.0
+                else:
+                    best_em = 0.0
+                    if has_fire:
+                        best_em = max(best_em, 2.0 if dfd.vuln_fire else (0.5 if dfd.res_fire else 1.0))
+                    if has_cold:
+                        best_em = max(best_em, 2.0 if dfd.vuln_cold else (0.5 if dfd.res_cold else 1.0))
+                    if has_ltng:
+                        best_em = max(best_em, 2.0 if dfd.vuln_lightning else (0.5 if dfd.res_lightning else 1.0))
+                    if not (has_fire or has_cold or has_ltng):
+                        best_em = (0.5 if dfd.sturdy else 1.0) * (0.1 if prim.intangible else 1.0)
+                    m_out = best_em
+                    if tr.vs_beasts and dfd.is_beast:
+                        m_out *= 2.0
+                    if tr.vs_humans and dfd.is_human:
+                        m_out *= 2.0
+                    if tr.vs_undead and dfd.is_undead:
+                        m_out *= 2.0
+                    if tr.vs_gargantuan and dfd.is_gargantuan:
+                        m_out *= 2.0
+                    if tr.vs_lightweight and dfd.is_lightweight:
+                        m_out *= 2.0
+                    if tr.counts_as_ranged_attack and dfd.blocks_ranged and not (
+                        prim.slot < NUM_COLS and pf_sq is not None and pf_sq.troop.aura_no_block
+                    ):
+                        m_out *= 0.25
+
+                eff_dps = p_dps_tot * m_out
+                if not tr.unstoppable and ((row == 0 and e_daze_close) or (row == 1 and e_daze_dist)):
+                    eff_dps *= 0.15
+                score += eff_dps * 0.25
+
+                # Incoming multiplier from primary lane enemy
+                if dfd.uses_unholy_magic and tr.immune_unholy_magic:
+                    m_in = 0.0
+                else:
+                    em_in = 0.0
+                    for el in prim.elements:
+                        if el == "physical":
+                            v = (0.5 if tr.sturdy else 1.0) * (0.1 if intangible else 1.0)
+                        elif el == "fire":
+                            v = 2.0 if tr.vuln_fire else (0.5 if tr.res_fire else 1.0)
+                        elif el == "cold":
+                            v = 2.0 if tr.vuln_cold else (0.5 if tr.res_cold else 1.0)
+                        else:
+                            v = 2.0 if tr.vuln_lightning else (0.5 if tr.res_lightning else 1.0)
+                        if v > em_in:
+                            em_in = v
+                    m_in = em_in
+                    if dfd.vs_beasts and tr.is_beast:
+                        m_in *= 2.0
+                    if dfd.vs_humans and tr.is_human:
+                        m_in *= 2.0
+                    if dfd.vs_undead and tr.is_undead:
+                        m_in *= 2.0
+                    if dfd.vs_gargantuan and tr.is_gargantuan:
+                        m_in *= 2.0
+                    if dfd.vs_lightweight and tr.is_lightweight:
+                        m_in *= 2.0
+                    if dfd.counts_as_ranged_attack and tr.blocks_ranged and not block_broken:
+                        m_in *= 0.25
+
+                inc_dps = prim.unit_dps * prim.squad.count * m_in
+                if row == 1 and pf_sq is not None and not dfd.targets_backline:
+                    inc_dps *= 0.15
+                ttk_self = p_hp_tot / (inc_dps if inc_dps > 1.0 else 1.0)
+                cost_w = 1.0 if max_win else (0.15 if tr.never_removed else (tr.effective_gold_cost / 150.0))
+                score += (30.0 if ttk_self > 30.0 else ttk_self) * sq.total_power * 0.6
+                score -= inc_dps * 0.12 * cost_w
+            else:
+                score += p_dps_tot * 0.18 + p_hp_tot * 0.01
+
+            if buff_cnt:
+                score += sq.total_power * 1.2 * buff_cnt
+
+        # Value our Siphon / Daze / Block-Break against live enemies in this lane
+        p_siphon = (pf_sq is not None and pf_sq.troop.aura_siphon) or (pb_sq is not None and pb_sq.troop.aura_siphon)
+        p_daze_close = pf_sq is not None and pf_sq.troop.daze_close
+        p_daze_dist = (pf_sq is not None and pf_sq.troop.daze_distant) or (pb_sq is not None and pb_sq.troop.daze_distant)
+        for e_unit, e_row in ((ef, 0), (eb, 1)):
+            if e_unit is None:
+                continue
+            etr = e_unit.squad.troop
+            e_dps = e_unit.unit_dps * e_unit.squad.count
+            e_hp = e_unit.unit_hp * e_unit.squad.count * (0.5 if p_siphon else 1.0)
+            if not etr.unstoppable and ((e_row == 0 and p_daze_close) or (e_row == 1 and p_daze_dist)):
+                e_dps *= 0.12
+            score -= e_dps * 0.22 + e_hp * 0.015
+
+    return score
+
+
+def _unique_grid_permutations(squads: Sequence[Squad]) -> Iterable[tuple[Squad | None, ...]]:
+    """Yield every distinct placement of up to 8 squads on 8 slots (deduplicating identical squads/empties)."""
+    items: list[Squad | None] = list(squads[:NUM_SLOTS])
+    while len(items) < NUM_SLOTS:
+        items.append(None)
+
+    # Canonical key for symmetry pruning
+    keys = [
+        None if sq is None else (sq.troop.id, sq.count)
+        for sq in items
+    ]
+    seen: set[tuple] = set()
+    for perm_idx in permutations(range(NUM_SLOTS)):
+        sig = tuple(keys[i] for i in perm_idx)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        yield tuple(items[i] for i in perm_idx)
+
+
+def _local_polish(
+    start_grid: tuple[Squad | None, ...],
+    enemy_grid: tuple[Squad | None, ...],
+    objective: str,
+    sim_cache: dict[tuple, BattleResult],
+) -> BattleResult:
+    """Run full 2-opt swap + 3-cycle local search in the exact simulator until convergence."""
+
+    def eval_grid(g: tuple[Squad | None, ...]) -> BattleResult:
+        sig = tuple(None if sq is None else (sq.troop.id, sq.count) for sq in g)
+        cached = sim_cache.get(sig)
+        if cached is not None:
+            return cached
+        res = simulate_battle(g, enemy_grid, objective=objective, build_details=False)
+        sim_cache[sig] = res
+        return res
+
+    best = eval_grid(start_grid)
+    improved = True
+    while improved:
+        improved = False
+        cur = list(best.player_grid)
+        # All 28 pairwise swaps
+        for i in range(NUM_SLOTS):
+            for j in range(i + 1, NUM_SLOTS):
+                if cur[i] is None and cur[j] is None:
+                    continue
+                if cur[i] is not None and cur[j] is not None and cur[i].troop.id == cur[j].troop.id and cur[i].count == cur[j].count:
+                    continue
+                cur[i], cur[j] = cur[j], cur[i]
+                cand = eval_grid(tuple(cur))
+                cur[i], cur[j] = cur[j], cur[i]
+                if cand.score > best.score + 1e-6:
+                    best = cand
+                    improved = True
+        if improved:
+            continue
+        # 3-cycles (handles simultaneous triangle rotations like Shaman + Melee + Sniper)
+        cur = list(best.player_grid)
+        for i in range(NUM_SLOTS):
+            for j in range(i + 1, NUM_SLOTS):
+                for k in range(j + 1, NUM_SLOTS):
+                    if cur[i] is None and cur[j] is None and cur[k] is None:
+                        continue
+                    for a, b, c in ((j, k, i), (k, i, j)):
+                        cand_list = list(cur)
+                        cand_list[i], cand_list[j], cand_list[k] = cur[a], cur[b], cur[c]
+                        cand = eval_grid(tuple(cand_list))
+                        if cand.score > best.score + 1e-6:
+                            best = cand
+                            improved = True
+                            break
+                    if improved:
+                        break
+                if improved:
+                    break
+            if improved:
+                break
+    return best
+
+
+@dataclass
+class SolveReport:
+    """Solver output with best placement, baseline comparison, and search stats."""
+
+    best: BattleResult
+    alternatives: tuple[BattleResult, ...]
+    baseline: BattleResult | None
+    evaluated_total: int
+    full_sims: int
+    exhaustive: bool
+
+
+def solve_battle(
+    player_squads: Sequence[Squad],
+    enemy_grid: Sequence[Squad | None],
+    *,
+    objective: str = OBJECTIVE_PRESERVE,
+    baseline_grid: Sequence[Squad | None] | None = None,
+    allow_bench: bool = False,
+    top_k_prescreen: int = 160,
+) -> SolveReport:
+    """Find the optimal 2x4 placement of `player_squads` against `enemy_grid`.
+
+    - For <= 720 distinct placements: evaluates 100% exhaustively in the full tick simulator.
+    - For > 720 distinct placements (up to 40,320): screens ALL placements with the exact-buff
+      static model, runs full tick simulation on top candidates, and applies 2-opt + 3-cycle
+      local polish until a strict optimum is reached.
+    """
+    e_grid = tuple(enemy_grid[:NUM_SLOTS]) + (None,) * max(0, NUM_SLOTS - len(enemy_grid))
+    active_squads = [sq for sq in player_squads if sq is not None and sq.count > 0][:NUM_SLOTS]
+
+    baseline = (
+        simulate_battle(baseline_grid, e_grid, objective=objective, build_details=True)
+        if baseline_grid is not None
+        else None
+    )
+
+    if not active_squads:
+        empty = (None,) * NUM_SLOTS
+        best = simulate_battle(empty, e_grid, objective=objective, build_details=True)
+        return SolveReport(best=best, alternatives=(), baseline=baseline, evaluated_total=1, full_sims=1, exhaustive=True)
+
+    # Generate all unique full placements
+    all_grids = list(_unique_grid_permutations(active_squads))
+    total_count = len(all_grids)
+    sim_cache: dict[tuple, BattleResult] = {}
+
+    if total_count <= 720:
+        results = [simulate_battle(g, e_grid, objective=objective, build_details=False) for g in all_grids]
+        results.sort(key=lambda r: r.score, reverse=True)
+        best_raw = results[0]
+        exhaustive = True
+        full_sims = len(results)
+        top_alts = results[1:4]
+    else:
+        # Stage 1: screen ALL distinct placements (exact static buffs + lane clash)
+        e_eff_base = compute_side_effective(e_grid, (None,) * NUM_SLOTS)
+        scored = [(_fast_static_prescore(g, e_eff_base, objective), idx) for idx, g in enumerate(all_grids)]
+        scored.sort(key=lambda x: x[0], reverse=True)
+        pick_indices = [idx for _, idx in scored[:top_k_prescreen]]
+
+        # Also inject baseline if provided so we strictly dominate or match current placement
+        cand_grids: list[tuple[Squad | None, ...]] = [all_grids[i] for i in pick_indices]
+        if baseline_grid is not None:
+            cand_grids.append(tuple(baseline_grid))
+
+        # Stage 2: full tick simulation on top candidates
+        sim_results: list[BattleResult] = []
+        for g in cand_grids:
+            sig = tuple(None if sq is None else (sq.troop.id, sq.count) for sq in g)
+            if sig not in sim_cache:
+                sim_cache[sig] = simulate_battle(g, e_grid, objective=objective, build_details=False)
+            sim_results.append(sim_cache[sig])
+
+        sim_results.sort(key=lambda r: r.score, reverse=True)
+
+        # Stage 3: 2-opt + 3-cycle local polish from top 8 distinct seeds
+        polished: list[BattleResult] = []
+        seen_polished: set[tuple] = set()
+        for seed in sim_results[:8]:
+            opt = _local_polish(seed.player_grid, e_grid, objective, sim_cache)
+            sig = tuple(None if sq is None else (sq.troop.id, sq.count) for sq in opt.player_grid)
+            if sig not in seen_polished:
+                seen_polished.add(sig)
+                polished.append(opt)
+
+        # Optional benching check (e.g. Unleashed Chimera or Always-Removed unit in Preserve mode)
+        if allow_bench and len(active_squads) >= 2:
+            cur_best_grid = max(polished, key=lambda r: r.score).player_grid
+            for drop_slot in range(NUM_SLOTS):
+                if cur_best_grid[drop_slot] is None:
+                    continue
+                benched = list(cur_best_grid)
+                benched[drop_slot] = None
+                opt_b = _local_polish(tuple(benched), e_grid, objective, sim_cache)
+                sig = tuple(None if sq is None else (sq.troop.id, sq.count) for sq in opt_b.player_grid)
+                if sig not in seen_polished:
+                    seen_polished.add(sig)
+                    polished.append(opt_b)
+
+        polished.sort(key=lambda r: r.score, reverse=True)
+        best_raw = polished[0]
+        top_alts = polished[1:4]
+        exhaustive = False
+        full_sims = len(sim_cache)
+
+    # Re-simulate best & alternatives with full human-readable tactical details
+    best_detailed = simulate_battle(best_raw.player_grid, e_grid, objective=objective, build_details=True)
+    alts_detailed = tuple(
+        simulate_battle(alt.player_grid, e_grid, objective=objective, build_details=True)
+        for alt in top_alts
+    )
+    return SolveReport(
+        best=best_detailed,
+        alternatives=alts_detailed,
+        baseline=baseline,
+        evaluated_total=total_count,
+        full_sims=full_sims,
+        exhaustive=exhaustive,
+    )

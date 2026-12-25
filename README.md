@@ -1,0 +1,51 @@
+# VaalBattles
+
+VaalBattles is a free, open-source battle placement solver and companion overlay for Path of Exile 2's **Conquerors of Wraeclast** league mechanic, built as a sister app to [VaalAuras](https://github.com/MayuzumiSayaka/VaalAuras). When you press the scan hotkey on the Battlefield screen, it reads the enemy formation and your available troops to show the best 2×4 placement for your army. All gameplay inputs are performed by the player — VaalBattles sends no keystrokes, mouse clicks, or gameplay commands to the game, and does not read game memory or modify the game client. VaalBattles is not affiliated with or endorsed by Grinding Gear Games.
+
+[![Discord](https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/GQVy8uUBW)
+[![Twitch](https://img.shields.io/badge/Twitch-Follow-9146FF?style=for-the-badge&logo=twitch&logoColor=white)](https://twitch.tv/icddsayaka)
+[![Patreon](https://img.shields.io/badge/Patreon-Support-F96854?style=for-the-badge&logo=patreon&logoColor=white)](https://patreon.com/SayakaNyokota)
+
+## Features
+
+- **Instant Battlefield Scanning (`F7`):** Reads enemy squads on the battlefield, your bottom-left Roster (`I` & `II`), unit counts, and total Army Power — including inferring hidden Enemy Back 1 units covered by the `BATTLEFIELD` banner.
+- **Full Conquerors of Wraeclast Troop Mechanics:** Includes all 77 troops and every positional interaction — Adjacent Fire/Lightning empowerment, Endurance, Armour Breaking, Close & Distant Daze, Aligned Inspired & Siphoning Shot, Front Invigorated & Intangible, Unleashed isolation, Vampiric scaling, Ranged Block, Unholy Magic immunity, Backline targeting, Thrown Melee, and Undying / Consumable rules.
+- **Optimize for Your Goal:** Defaults to **Minimize Losses** (win while preserving the most Army Power and Gold value), with quick toggles for **Max Win Margin** and **Allow Benching**.
+- **Visual Click-Through Overlay (`F8`):** Tags every Roster card (`→ F1..B4`) and draws color-coded target portraits, buff synergy lines, counter callouts, and estimated casualties right over the Battlefield screen. Auto-hides when you alt-tab out of Path of Exile 2.
+- **Interactive Battle Planner (`F9`):** Click any Enemy or Roster slot inside the app window to edit counts, swap troops, compare your current layout against the recommended layout, or load a screenshot file.
+- **5 VaalAuras Themes:** Switch live between **Vaal**, **Divinity**, **Abyssal**, **Kalguuran**, and **Modern** — complete with the animated Vaal eye emblem and system tray controls.
+
+## Hotkeys
+
+- **`F7`** — Scan your live Battlefield screen, solve the best placement, and show the overlay
+- **`F8`** — Toggle the click-through overlay on or off
+- **`F9`** — Bring the VaalBattles window to the front
+
+## Download and Install
+
+Get the installer for your platform from the [latest release](https://github.com/MayuzumiSayaka/VaalBattles/releases/latest).
+
+### Windows (64-bit)
+
+1. Download `VaalBattlesSetup.exe`.
+2. Run the installer and follow the prompts (it reuses cached EasyOCR models automatically if you already have VaalAuras installed).
+3. Open **VaalBattles** from the Start menu or Desktop shortcut.
+
+### Linux (x86-64)
+
+1. Download `VaalBattlesSetup-linux-x86_64.sh`.
+2. Open a terminal in your download folder and run:
+
+   ```bash
+   bash ./VaalBattlesSetup-linux-x86_64.sh
+   ```
+
+3. Follow the installer prompts, then open **VaalBattles** from your application menu.
+
+## License
+
+VaalBattles is licensed under the [GNU General Public License v3.0](LICENSE) (GPL-3.0-or-later).
+
+## Disclaimer
+
+VaalBattles is an unofficial, independent fan project. Grinding Gear Games Limited owns the rights to the Path of Exile 2 name and game icons used by VaalBattles. Troop data and portraits were sourced from [PoE2DB](https://poe2db.tw/Conquerors_of_Wraeclast_league#Troops).

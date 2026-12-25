@@ -1,0 +1,1951 @@
+{
+  "source": "https://poe2db.tw/Conquerors_of_Wraeclast_league#Troops",
+  "keywords": {
+    "Adjacent": "Adjacent Adjacent Troops are directly in front of, behind, left and right of a Troop",
+    "Aligned": "Aligned Aligned Troops are in a line in front of, behind, left and right of a Troop",
+    "Beast": "Beast A Beast takes 100% more Lightning Damage.",
+    "Endurance": "Endurance 50% more Life",
+    "Fire Damage": "Fire Damage Deals 100% more Damage to Troops Vulnerable to Fire. Deals 50% less Damage to Troops Resistant to Fire",
+    "Inspired": "Inspired Deal 50% more Damage",
+    "Invigorated": "Invigorated Deal 100% more Damage",
+    "Lightning Damage": "Lightning Damage Deals 100% more Damage to Troops Vulnerable to Lightning. Deals 50% less Damage to Troops Resistant to Lightning",
+    "Siphoned": "Siphoned 50% less Life"
+  },
+  "troops": [
+    {
+      "id": "Azak_Spearfighter",
+      "name": "Azak Spearfighter",
+      "faction": "None",
+      "power": 7,
+      "life": 611,
+      "damage": 57,
+      "atlas_cost": 175,
+      "bastion_cost": 0,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconEffectiveGargantuan",
+          "text": "Deals 100% more Damage to Gargantuan"
+        }
+      ],
+      "portrait_small": "SmallPortraitSavageSpear.webp",
+      "portrait_medium": "MediumPortraitSavageSpear.webp"
+    },
+    {
+      "id": "Azak_Throatcutter",
+      "name": "Azak Throatcutter",
+      "faction": "None",
+      "power": 3,
+      "life": 336,
+      "damage": 27,
+      "atlas_cost": 75,
+      "bastion_cost": 0,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [],
+      "portrait_small": "SmallPortraitSavageDagger.webp",
+      "portrait_medium": "MediumPortraitSavageDagger.webp"
+    },
+    {
+      "id": "Azak_Mauler",
+      "name": "Azak Mauler",
+      "faction": "None",
+      "power": 11,
+      "life": 1360,
+      "damage": 95,
+      "atlas_cost": 275,
+      "bastion_cost": 0,
+      "tags": [
+        "Human",
+        "Gargantuan",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [],
+      "portrait_small": "SmallPortraitSavageGiant.webp",
+      "portrait_medium": "MediumPortraitSavageGiant.webp"
+    },
+    {
+      "id": "Azak_Shaman",
+      "name": "Azak Shaman",
+      "faction": "None",
+      "power": 7,
+      "life": 184,
+      "damage": 21,
+      "atlas_cost": 175,
+      "bastion_cost": 0,
+      "tags": [
+        "Human",
+        "Ranged"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconEmpowersMeleeWithFire",
+          "text": "Empowers Adjacent Melee Troops with Fire Damage"
+        }
+      ],
+      "portrait_small": "SmallPortraitSavageShaman.webp",
+      "portrait_medium": "MediumPortraitSavageShaman.webp"
+    },
+    {
+      "id": "Elephant_Tortoise",
+      "name": "Elephant Tortoise",
+      "faction": "None",
+      "power": 32,
+      "life": 3392,
+      "damage": 120,
+      "atlas_cost": 800,
+      "bastion_cost": 0,
+      "tags": [
+        "Beast",
+        "Gargantuan",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to lightning"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconEffectiveLightweight",
+          "text": "Deals 100% more Damage to Lightweight"
+        }
+      ],
+      "portrait_small": "SmallPortraitRhino.webp",
+      "portrait_medium": "MediumPortraitRhino.webp"
+    },
+    {
+      "id": "Quadrilla",
+      "name": "Quadrilla",
+      "faction": "None",
+      "power": 10,
+      "life": 816,
+      "damage": 87,
+      "atlas_cost": 250,
+      "bastion_cost": 0,
+      "tags": [
+        "Beast",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to lightning"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconArmourBreaking",
+          "text": "Adjacent Enemy Troops cannot Block Damage"
+        }
+      ],
+      "portrait_small": "SmallPortraitQuadrilla.webp",
+      "portrait_medium": "MediumPortraitQuadrilla.webp"
+    },
+    {
+      "id": "Lost_Men_Brute",
+      "name": "Lost Men Brute",
+      "faction": "None",
+      "power": 6,
+      "life": 789,
+      "damage": 38,
+      "atlas_cost": 150,
+      "bastion_cost": 0,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconBlocksRangedAttacks",
+          "text": "75% less Damage taken from Enemy Ranged Damage"
+        }
+      ],
+      "portrait_small": "SmallPortraitBoneCultistShield.webp",
+      "portrait_medium": "MediumPortraitBoneCultistShield.webp"
+    },
+    {
+      "id": "Lost_Men_Zealot",
+      "name": "Lost Men Zealot",
+      "faction": "None",
+      "power": 7,
+      "life": 184,
+      "damage": 14,
+      "atlas_cost": 175,
+      "bastion_cost": 0,
+      "tags": [
+        "Human",
+        "Ranged"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconUnholyMagic",
+          "text": "Uses Unholy Magic"
+        },
+        {
+          "icon": "FeatureIconEmpowersMeleeWithLightning",
+          "text": "Empowers Adjacent Melee Troops with Lightning Damage"
+        },
+        {
+          "icon": "FeatureIconDamageLightning",
+          "text": "Deals 100% more Damage to Troops Vulnerable to Lightning. Deals 50% less Damage to Troops Resistant to Lightning"
+        }
+      ],
+      "portrait_small": "SmallPortraitBoneCultistZealot.webp",
+      "portrait_medium": "MediumPortraitBoneCultistZealot.webp"
+    },
+    {
+      "id": "Drudge_Osseodon",
+      "name": "Drudge Osseodon",
+      "faction": "None",
+      "power": 12,
+      "life": 2368,
+      "damage": 76,
+      "atlas_cost": 300,
+      "bastion_cost": 0,
+      "tags": [
+        "Beast",
+        "Gargantuan",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to lightning"
+      ],
+      "mods": [],
+      "portrait_small": "SmallPortraitBoneCultistBeast.webp",
+      "portrait_medium": "MediumPortraitBoneCultistBeast.webp"
+    },
+    {
+      "id": "Wardrum_Kin",
+      "name": "Wardrum Kin",
+      "faction": "None",
+      "power": 9,
+      "life": 144,
+      "damage": 8,
+      "atlas_cost": 225,
+      "bastion_cost": 0,
+      "tags": [
+        "Lightweight",
+        "Melee"
+      ],
+      "resistances": [],
+      "mods": [
+        {
+          "icon": "FeatureIconMotivatingPercent",
+          "text": "Aligned Allied Troops are Inspired"
+        }
+      ],
+      "portrait_small": "SmallPortraitGoblinDrummer.webp",
+      "portrait_medium": "MediumPortraitGoblinDrummer.webp"
+    },
+    {
+      "id": "Shaman_Kin",
+      "name": "Shaman Kin",
+      "faction": "None",
+      "power": 5,
+      "life": 128,
+      "damage": 13,
+      "atlas_cost": 125,
+      "bastion_cost": 0,
+      "tags": [
+        "Lightweight",
+        "Ranged"
+      ],
+      "resistances": [],
+      "mods": [
+        {
+          "icon": "FeatureIconDamageLightning",
+          "text": "Deals 100% more Damage to Troops Vulnerable to Lightning. Deals 50% less Damage to Troops Resistant to Lightning"
+        }
+      ],
+      "portrait_small": "SmallPortraitGoblinShaman.webp",
+      "portrait_medium": "MediumPortraitGoblinShaman.webp"
+    },
+    {
+      "id": "Feral_Kin",
+      "name": "Feral Kin",
+      "faction": "None",
+      "power": 2,
+      "life": 288,
+      "damage": 8,
+      "atlas_cost": 50,
+      "bastion_cost": 0,
+      "tags": [
+        "Lightweight",
+        "Melee"
+      ],
+      "resistances": [],
+      "mods": [
+        {
+          "icon": "FeatureIconHitsTwice",
+          "text": "Deals Damage twice"
+        }
+      ],
+      "portrait_small": "SmallPortraitGoblinStabber3.webp",
+      "portrait_medium": "MediumPortraitGoblinStabber3.webp"
+    },
+    {
+      "id": "Subdued_Behemoth",
+      "name": "Subdued Behemoth",
+      "faction": "None",
+      "power": 18,
+      "life": 1216,
+      "damage": 37,
+      "atlas_cost": 450,
+      "bastion_cost": 0,
+      "tags": [
+        "Beast",
+        "Gargantuan",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to lightning"
+      ],
+      "mods": [],
+      "portrait_small": "SmallPortraitGoblinBeast.webp",
+      "portrait_medium": "MediumPortraitGoblinBeast.webp"
+    },
+    {
+      "id": "Gargoyle_Demon",
+      "name": "Gargoyle Demon",
+      "faction": "None",
+      "power": 8,
+      "life": 825,
+      "damage": 42,
+      "atlas_cost": 200,
+      "bastion_cost": 0,
+      "tags": [
+        "Melee"
+      ],
+      "resistances": [
+        "Resistance to physical attacks"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconSturdy",
+          "text": "50% less Physical Damage Taken"
+        },
+        {
+          "icon": "FeatureIconBlocksRangedAttacks",
+          "text": "75% less Damage taken from Enemy Ranged Damage"
+        }
+      ],
+      "portrait_small": "SmallPortraitGargoyle.webp",
+      "portrait_medium": "MediumPortraitGargoyle.webp"
+    },
+    {
+      "id": "Spined_Necromancer",
+      "name": "Spined Necromancer",
+      "faction": "None",
+      "power": 6,
+      "life": 672,
+      "damage": 54,
+      "atlas_cost": 150,
+      "bastion_cost": 78,
+      "tags": [
+        "Melee"
+      ],
+      "resistances": [],
+      "mods": [
+        {
+          "icon": "FeatureIconUnholyMagic",
+          "text": "Uses Unholy Magic"
+        }
+      ],
+      "portrait_small": "SmallPortraitSpinedNecromancer.webp",
+      "portrait_medium": "MediumPortraitSpinedNecromancer.webp"
+    },
+    {
+      "id": "Gemling_Sniper",
+      "name": "Gemling Sniper",
+      "faction": "None",
+      "power": 9,
+      "life": 144,
+      "damage": 18,
+      "atlas_cost": 225,
+      "bastion_cost": 0,
+      "tags": [
+        "Human",
+        "Ranged"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [],
+      "portrait_small": "SmallPortraitGemlingArcher.webp",
+      "portrait_medium": "MediumPortraitGemlingArcher.webp"
+    },
+    {
+      "id": "Gemling_Shieldbearer",
+      "name": "Gemling Shieldbearer",
+      "faction": "None",
+      "power": 11,
+      "life": 2038,
+      "damage": 42,
+      "atlas_cost": 275,
+      "bastion_cost": 0,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconBlocksRangedAttacks",
+          "text": "75% less Damage taken from Enemy Ranged Damage"
+        }
+      ],
+      "portrait_small": "SmallPortraitGemlingShield.webp",
+      "portrait_medium": "MediumPortraitGemlingShield.webp"
+    },
+    {
+      "id": "Faithful_Archer",
+      "name": "Faithful Archer",
+      "faction": "None",
+      "power": 9,
+      "life": 144,
+      "damage": 24,
+      "atlas_cost": 0,
+      "bastion_cost": 0,
+      "tags": [
+        "Human",
+        "Ranged"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconDamageFire",
+          "text": "Deals 100% more Damage to Troops Vulnerable to Fire. Deals 50% less Damage to Troops Resistant to Fire"
+        }
+      ],
+      "portrait_small": "SmallPortraitArcher.webp",
+      "portrait_medium": "MediumPortraitArcher.webp"
+    },
+    {
+      "id": "Righteous_Axewielder",
+      "name": "Righteous Axewielder",
+      "faction": "None",
+      "power": 9,
+      "life": 672,
+      "damage": 61,
+      "atlas_cost": 0,
+      "bastion_cost": 0,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconDamageFire",
+          "text": "Deals 100% more Damage to Troops Vulnerable to Fire. Deals 50% less Damage to Troops Resistant to Fire"
+        }
+      ],
+      "portrait_small": "SmallPortraitAxe.webp",
+      "portrait_medium": "MediumPortraitAxe.webp"
+    },
+    {
+      "id": "Twilight_Order_Priest",
+      "name": "Twilight Order Priest",
+      "faction": "None",
+      "power": 7,
+      "life": 1168,
+      "damage": 17,
+      "atlas_cost": 0,
+      "bastion_cost": 0,
+      "tags": [
+        "Human",
+        "Ranged"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [],
+      "portrait_small": "SmallPortraitCleric.webp",
+      "portrait_medium": "MediumPortraitCleric.webp"
+    },
+    {
+      "id": "Twilight_Order_Officer",
+      "name": "Twilight Order Officer",
+      "faction": "None",
+      "power": 8,
+      "life": 736,
+      "damage": 52,
+      "atlas_cost": 0,
+      "bastion_cost": 0,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconBuffAlliedLife",
+          "text": "Adjacent Allied Troops have Endurance"
+        }
+      ],
+      "portrait_small": "SmallPortraitOfficer.webp",
+      "portrait_medium": "MediumPortraitOfficer.webp"
+    },
+    {
+      "id": "Twilight_Order_Soldier",
+      "name": "Twilight Order Soldier",
+      "faction": "None",
+      "power": 6,
+      "life": 533,
+      "damage": 50,
+      "atlas_cost": 0,
+      "bastion_cost": 0,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconBlocksRangedAttacks",
+          "text": "75% less Damage taken from Enemy Ranged Damage"
+        }
+      ],
+      "portrait_small": "SmallPortraitSoldier.webp",
+      "portrait_medium": "MediumPortraitSoldier.webp"
+    },
+    {
+      "id": "Ezomyte_Soldier",
+      "name": "Ezomyte Soldier",
+      "faction": "Ezomyte",
+      "power": 4,
+      "life": 512,
+      "damage": 26,
+      "atlas_cost": 100,
+      "bastion_cost": 38,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconBlocksRangedAttacks",
+          "text": "75% less Damage taken from Enemy Ranged Damage"
+        }
+      ],
+      "portrait_small": "SmallPortraitGuardSword.webp",
+      "portrait_medium": "MediumPortraitGuardSword.webp"
+    },
+    {
+      "id": "Ezomyte_Champion",
+      "name": "Ezomyte Champion",
+      "faction": "Ezomyte",
+      "power": 8,
+      "life": 1024,
+      "damage": 52,
+      "atlas_cost": 0,
+      "bastion_cost": 44,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconBlocksRangedAttacks",
+          "text": "75% less Damage taken from Enemy Ranged Damage"
+        }
+      ],
+      "portrait_small": "SmallPortraitGuardSwordUpgrade.webp",
+      "portrait_medium": "MediumPortraitGuardSwordUpgrade.webp"
+    },
+    {
+      "id": "Ezomyte_Sharpshooter",
+      "name": "Ezomyte Sharpshooter",
+      "faction": "Ezomyte",
+      "power": 4,
+      "life": 160,
+      "damage": 10,
+      "atlas_cost": 100,
+      "bastion_cost": 41,
+      "tags": [
+        "Human",
+        "Ranged"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconDamageFire",
+          "text": "Deals 100% more Damage to Troops Vulnerable to Fire. Deals 50% less Damage to Troops Resistant to Fire"
+        }
+      ],
+      "portrait_small": "SmallPortraitGuardArcher.webp",
+      "portrait_medium": "MediumPortraitGuardArcher.webp"
+    },
+    {
+      "id": "Hedge_Knight",
+      "name": "Hedge Knight",
+      "faction": "Ezomyte",
+      "power": 8,
+      "life": 608,
+      "damage": 54,
+      "atlas_cost": 200,
+      "bastion_cost": 78,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconEffectiveAgainstUndead",
+          "text": "Deals 100% more Damage to Undead"
+        }
+      ],
+      "portrait_small": "SmallPortraitKnight.webp",
+      "portrait_medium": "MediumPortraitKnight.webp"
+    },
+    {
+      "id": "Royal_Knight",
+      "name": "Royal Knight",
+      "faction": "Ezomyte",
+      "power": 12,
+      "life": 912,
+      "damage": 73,
+      "atlas_cost": 0,
+      "bastion_cost": 45,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconEffectiveAgainstUndead",
+          "text": "Deals 100% more Damage to Undead"
+        },
+        {
+          "icon": "FeatureIconImmunityUndeadMagic",
+          "text": "Takes no damage from Unholy Magic"
+        }
+      ],
+      "portrait_small": "SmallPortraitKnightUpgrade.webp",
+      "portrait_medium": "MediumPortraitKnightUpgrade.webp"
+    },
+    {
+      "id": "Ezomyte_Longbowman",
+      "name": "Ezomyte Longbowman",
+      "faction": "Ezomyte",
+      "power": 9,
+      "life": 144,
+      "damage": 12,
+      "atlas_cost": 0,
+      "bastion_cost": 50,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconDamageFire",
+          "text": "Deals 100% more Damage to Troops Vulnerable to Fire. Deals 50% less Damage to Troops Resistant to Fire"
+        },
+        {
+          "icon": "FeatureIconTargetsBackLine",
+          "text": "Targets distant Enemy Troops"
+        }
+      ],
+      "portrait_small": "SmallPortraitGuardArcherUpgrade.webp",
+      "portrait_medium": "MediumPortraitGuardArcherUpgrade.webp"
+    },
+    {
+      "id": "Cultist_Archer",
+      "name": "Cultist Archer",
+      "faction": "Ezomyte",
+      "power": 7,
+      "life": 64,
+      "damage": 19,
+      "atlas_cost": 175,
+      "bastion_cost": 67,
+      "tags": [
+        "Human",
+        "Lightweight",
+        "Ranged"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconEffectiveAgainstBeasts",
+          "text": "Deals 100% more Damage to Beasts"
+        }
+      ],
+      "portrait_small": "SmallPortraitPictBow.webp",
+      "portrait_medium": "MediumPortraitPictBow.webp"
+    },
+    {
+      "id": "Ezomyte_Cleaver",
+      "name": "Ezomyte Cleaver",
+      "faction": "Ezomyte",
+      "power": 6,
+      "life": 736,
+      "damage": 52,
+      "atlas_cost": 150,
+      "bastion_cost": 57,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [],
+      "portrait_small": "SmallPortraitMercenaryAxe.webp",
+      "portrait_medium": "MediumPortraitMercenaryAxe.webp"
+    },
+    {
+      "id": "Adventurer",
+      "name": "Adventurer",
+      "faction": "Ezomyte",
+      "power": 9,
+      "life": 1208,
+      "damage": 56,
+      "atlas_cost": 0,
+      "bastion_cost": 34,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconBuffAlliedLife",
+          "text": "Adjacent Allied Troops have Endurance"
+        }
+      ],
+      "portrait_small": "SmallPortraitMercenaryAxeUpgrade.webp",
+      "portrait_medium": "MediumPortraitMercenaryAxeUpgrade.webp"
+    },
+    {
+      "id": "Iron_Thaumaturgist",
+      "name": "Iron Thaumaturgist",
+      "faction": "Ezomyte",
+      "power": 8,
+      "life": 176,
+      "damage": 21,
+      "atlas_cost": 200,
+      "bastion_cost": 83,
+      "tags": [
+        "Human",
+        "Ranged"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconDamageFire",
+          "text": "Deals 100% more Damage to Troops Vulnerable to Fire. Deals 50% less Damage to Troops Resistant to Fire"
+        }
+      ],
+      "portrait_small": "SmallPortraitFireMage.webp",
+      "portrait_medium": "MediumPortraitFireMage.webp"
+    },
+    {
+      "id": "Iron_Pyromancer",
+      "name": "Iron Pyromancer",
+      "faction": "Ezomyte",
+      "power": 13,
+      "life": 298,
+      "damage": 33,
+      "atlas_cost": 0,
+      "bastion_cost": 46,
+      "tags": [
+        "Human",
+        "Ranged"
+      ],
+      "resistances": [
+        "Resistance to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconDamageFire",
+          "text": "Deals 100% more Damage to Troops Vulnerable to Fire. Deals 50% less Damage to Troops Resistant to Fire"
+        }
+      ],
+      "portrait_small": "SmallPortraitFireMageUpgrade.webp",
+      "portrait_medium": "MediumPortraitFireMageUpgrade.webp"
+    },
+    {
+      "id": "Seraph_of_Blind_Devotion",
+      "name": "Seraph of Blind Devotion",
+      "faction": "Ezomyte",
+      "power": 40,
+      "life": 9000,
+      "damage": 200,
+      "atlas_cost": 1000,
+      "bastion_cost": 389,
+      "tags": [
+        "Melee"
+      ],
+      "resistances": [],
+      "mods": [
+        {
+          "icon": "FeatureIconBuffAlliedLife",
+          "text": "Adjacent Allied Troops have Endurance"
+        }
+      ],
+      "portrait_small": "SmallPortraitAngel.webp",
+      "portrait_medium": "MediumPortraitAngel.webp"
+    },
+    {
+      "id": "Skeleton_Spriggan",
+      "name": "Skeleton Spriggan",
+      "faction": "Ezomyte",
+      "power": 6,
+      "life": 192,
+      "damage": 23,
+      "atlas_cost": 150,
+      "bastion_cost": 62,
+      "tags": [
+        "Ranged"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [],
+      "portrait_small": "SmallPortraitTwigMonster.webp",
+      "portrait_medium": "MediumPortraitTwigMonster.webp"
+    },
+    {
+      "id": "Druidic_Spriggan",
+      "name": "Druidic Spriggan",
+      "faction": "Ezomyte",
+      "power": 9,
+      "life": 192,
+      "damage": 35,
+      "atlas_cost": 0,
+      "bastion_cost": 29,
+      "tags": [
+        "Ranged"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [],
+      "portrait_small": "SmallPortraitSeidrOracle.webp",
+      "portrait_medium": "MediumPortraitSeidrOracle.webp"
+    },
+    {
+      "id": "Cultist_Witch",
+      "name": "Cultist Witch",
+      "faction": "Ezomyte",
+      "power": 6,
+      "life": 96,
+      "damage": 24,
+      "atlas_cost": 150,
+      "bastion_cost": 63,
+      "tags": [
+        "Human",
+        "Ranged"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [],
+      "portrait_small": "SmallPortraitPictShaman.webp",
+      "portrait_medium": "MediumPortraitPictShaman.webp"
+    },
+    {
+      "id": "Cultist_Soothsayer",
+      "name": "Cultist Soothsayer",
+      "faction": "Ezomyte",
+      "power": 10,
+      "life": 128,
+      "damage": 32,
+      "atlas_cost": 0,
+      "bastion_cost": 37,
+      "tags": [
+        "Human",
+        "Ranged"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconBuffsAllies",
+          "text": "Allied Troops in front are Invigorated"
+        }
+      ],
+      "portrait_small": "SmallPortraitPictShamanUpgrade.webp",
+      "portrait_medium": "MediumPortraitPictShamanUpgrade.webp"
+    },
+    {
+      "id": "Faridun_Spearwoman",
+      "name": "Faridun Spearwoman",
+      "faction": "Maraketh",
+      "power": 5,
+      "life": 464,
+      "damage": 32,
+      "atlas_cost": 125,
+      "bastion_cost": 49,
+      "tags": [
+        "Human",
+        "Lightweight",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconEffectiveAgainstBeasts",
+          "text": "Deals 100% more Damage to Beasts"
+        }
+      ],
+      "portrait_small": "SmallPortraitFaridunSpearwoman.webp",
+      "portrait_medium": "MediumPortraitFaridunSpearwoman.webp"
+    },
+    {
+      "id": "Faridun_Javelineer",
+      "name": "Faridun Javelineer",
+      "faction": "Maraketh",
+      "power": 5,
+      "life": 464,
+      "damage": 24,
+      "atlas_cost": 125,
+      "bastion_cost": 54,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconThrownWeapon",
+          "text": "Limited range but counts as Melee"
+        }
+      ],
+      "portrait_small": "SmallPortraitFaridunJavelineer.webp",
+      "portrait_medium": "MediumPortraitFaridunJavelineer.webp"
+    },
+    {
+      "id": "Faridun_Impaler",
+      "name": "Faridun Impaler",
+      "faction": "Maraketh",
+      "power": 11,
+      "life": 752,
+      "damage": 76,
+      "atlas_cost": 0,
+      "bastion_cost": 62,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconDamageLightning",
+          "text": "Deals 100% more Damage to Troops Vulnerable to Lightning. Deals 50% less Damage to Troops Resistant to Lightning"
+        }
+      ],
+      "portrait_small": "SmallPortraitFaridunImpaler.webp",
+      "portrait_medium": "MediumPortraitFaridunImpaler.webp"
+    },
+    {
+      "id": "Faridun_Heavy_Infantry",
+      "name": "Faridun Heavy Infantry",
+      "faction": "Maraketh",
+      "power": 7,
+      "life": 1163,
+      "damage": 33,
+      "atlas_cost": 0,
+      "bastion_cost": 22,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconBlocksRangedAttacks",
+          "text": "75% less Damage taken from Enemy Ranged Damage"
+        }
+      ],
+      "portrait_small": "SmallPortraitFaridunHeavyInfantry.webp",
+      "portrait_medium": "MediumPortraitFaridunHeavyInfantry.webp"
+    },
+    {
+      "id": "Faridun_Swordsman",
+      "name": "Faridun Swordsman",
+      "faction": "Maraketh",
+      "power": 6,
+      "life": 352,
+      "damage": 32,
+      "atlas_cost": 150,
+      "bastion_cost": 61,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconHitsTwice",
+          "text": "Deals Damage twice"
+        }
+      ],
+      "portrait_small": "SmallPortraitFaridunSwordsman.webp",
+      "portrait_medium": "MediumPortraitFaridunSwordsman.webp"
+    },
+    {
+      "id": "Faridun_Butcher",
+      "name": "Faridun Butcher",
+      "faction": "Maraketh",
+      "power": 13,
+      "life": 400,
+      "damage": 100,
+      "atlas_cost": 0,
+      "bastion_cost": 69,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconEffectiveAgainstHumans",
+          "text": "Deals 100% more Damage to Humans"
+        }
+      ],
+      "portrait_small": "SmallPortraitFaridunButcher.webp",
+      "portrait_medium": "MediumPortraitFaridunButcher.webp"
+    },
+    {
+      "id": "Faridun_Corpse_Strider",
+      "name": "Faridun Corpse Strider",
+      "faction": "Maraketh",
+      "power": 21,
+      "life": 2448,
+      "damage": 62,
+      "atlas_cost": 0,
+      "bastion_cost": 167,
+      "tags": [
+        "Undead",
+        "Melee"
+      ],
+      "resistances": [],
+      "mods": [
+        {
+          "icon": "FeatureIconDamageLightning",
+          "text": "Deals 100% more Damage to Troops Vulnerable to Lightning. Deals 50% less Damage to Troops Resistant to Lightning"
+        },
+        {
+          "icon": "FeatureIconThrownWeapon",
+          "text": "Limited range but counts as Melee"
+        }
+      ],
+      "portrait_small": "SmallPortraitFaridunCorpseStrider.webp",
+      "portrait_medium": "MediumPortraitFaridunCorpseStrider.webp"
+    },
+    {
+      "id": "Faridun_Tormentor",
+      "name": "Faridun Tormentor",
+      "faction": "Maraketh",
+      "power": 7,
+      "life": 80,
+      "damage": 10,
+      "atlas_cost": 175,
+      "bastion_cost": 70,
+      "tags": [
+        "Undead",
+        "Ranged"
+      ],
+      "resistances": [],
+      "mods": [
+        {
+          "icon": "FeatureIconDazesHumans",
+          "text": "Dazes distant Enemy Troops, preventing them from taking actions"
+        },
+        {
+          "icon": "FeatureIconUnholyMagic",
+          "text": "Uses Unholy Magic"
+        }
+      ],
+      "portrait_small": "SmallPortraitFaridunPlaguebringer.webp",
+      "portrait_medium": "MediumPortraitFaridunPlaguebringer.webp"
+    },
+    {
+      "id": "Faridun_Plaguebringer",
+      "name": "Faridun Plaguebringer",
+      "faction": "Maraketh",
+      "power": 11,
+      "life": 144,
+      "damage": 18,
+      "atlas_cost": 0,
+      "bastion_cost": 36,
+      "tags": [
+        "Undead",
+        "Ranged"
+      ],
+      "resistances": [],
+      "mods": [
+        {
+          "icon": "FeatureIconDazesHumans",
+          "text": "Dazes distant Enemy Troops, preventing them from taking actions"
+        },
+        {
+          "icon": "FeatureIconUnholyMagic",
+          "text": "Uses Unholy Magic"
+        }
+      ],
+      "portrait_small": "SmallPortraitFaridunPlaguebringerUpgrade.webp",
+      "portrait_medium": "MediumPortraitFaridunPlaguebringerUpgrade.webp"
+    },
+    {
+      "id": "Serpent_Clan",
+      "name": "Serpent Clan",
+      "faction": "Maraketh",
+      "power": 6,
+      "life": 704,
+      "damage": 28,
+      "atlas_cost": 150,
+      "bastion_cost": 57,
+      "tags": [
+        "Beast",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to lightning"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconDazesHumans",
+          "text": "Dazes close Enemy Troops, preventing them from taking actions"
+        }
+      ],
+      "portrait_small": "SmallPortraitSerpentClan.webp",
+      "portrait_medium": "MediumPortraitSerpentClan.webp"
+    },
+    {
+      "id": "Bewitching_Serpent",
+      "name": "Bewitching Serpent",
+      "faction": "Maraketh",
+      "power": 11,
+      "life": 1360,
+      "damage": 70,
+      "atlas_cost": 0,
+      "bastion_cost": 53,
+      "tags": [
+        "Beast",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to lightning"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconDazesHumans",
+          "text": "Dazes close Enemy Troops, preventing them from taking actions"
+        }
+      ],
+      "portrait_small": "SmallPortraitBewitchingSerpent.webp",
+      "portrait_medium": "MediumPortraitBewitchingSerpent.webp"
+    },
+    {
+      "id": "Chained_Chimera",
+      "name": "Chained Chimera",
+      "faction": "Maraketh",
+      "power": 31,
+      "life": 4912,
+      "damage": 78,
+      "atlas_cost": 775,
+      "bastion_cost": 310,
+      "tags": [
+        "Beast",
+        "Gargantuan",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to lightning"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconDamageFire",
+          "text": "Deals 100% more Damage to Troops Vulnerable to Fire. Deals 50% less Damage to Troops Resistant to Fire"
+        },
+        {
+          "icon": "FeatureIconHitsTwice",
+          "text": "Deals Damage twice"
+        }
+      ],
+      "portrait_small": "SmallPortraitChainedChimera.webp",
+      "portrait_medium": "MediumPortraitChainedChimera.webp"
+    },
+    {
+      "id": "Tasalio_Trawler",
+      "name": "Tasalio Trawler",
+      "faction": "Karui",
+      "power": 7,
+      "life": 592,
+      "damage": 46,
+      "atlas_cost": 175,
+      "bastion_cost": 69,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconDamageCold",
+          "text": "Deals 100% more Damage to Troops Vulnerable to Cold. Deals 50% less Damage to Troops Resistant to Cold"
+        },
+        {
+          "icon": "FeatureIconEffectiveAgainstBeasts",
+          "text": "Deals 100% more Damage to Beasts"
+        }
+      ],
+      "portrait_small": "SmallPortraitTasalioTrawler.webp",
+      "portrait_medium": "MediumPortraitTasalioTrawler.webp"
+    },
+    {
+      "id": "Honoured_Warmaster",
+      "name": "Honoured Warmaster",
+      "faction": "Karui",
+      "power": 13,
+      "life": 1568,
+      "damage": 89,
+      "atlas_cost": 0,
+      "bastion_cost": 0,
+      "tags": [
+        "Melee"
+      ],
+      "resistances": [
+        "Resistance to lightning"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconGrounded",
+          "text": "Resistant to Lightning"
+        }
+      ],
+      "portrait_small": "SmallPortraitHonouredWarmaster.webp",
+      "portrait_medium": "MediumPortraitHonouredWarmaster.webp"
+    },
+    {
+      "id": "Spearfisher",
+      "name": "Spearfisher",
+      "faction": "Karui",
+      "power": 7,
+      "life": 304,
+      "damage": 26,
+      "atlas_cost": 175,
+      "bastion_cost": 71,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconEffectiveAgainstBeasts",
+          "text": "Deals 100% more Damage to Beasts"
+        },
+        {
+          "icon": "FeatureIconThrownWeapon",
+          "text": "Limited range but counts as Melee"
+        }
+      ],
+      "portrait_small": "SmallPortraitSpearfisher.webp",
+      "portrait_medium": "MediumPortraitSpearfisher.webp"
+    },
+    {
+      "id": "Jade_Spearwoman",
+      "name": "Jade Spearwoman",
+      "faction": "Karui",
+      "power": 15,
+      "life": 587,
+      "damage": 80,
+      "atlas_cost": 0,
+      "bastion_cost": 0,
+      "tags": [
+        "Melee"
+      ],
+      "resistances": [
+        "Resistance to lightning"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconGrounded",
+          "text": "Resistant to Lightning"
+        },
+        {
+          "icon": "FeatureIconThrownWeapon",
+          "text": "Limited range but counts as Melee"
+        }
+      ],
+      "portrait_small": "SmallPortraitJadeSpearwoman.webp",
+      "portrait_medium": "MediumPortraitJadeSpearwoman.webp"
+    },
+    {
+      "id": "Karui_Warrior",
+      "name": "Karui Warrior",
+      "faction": "Karui",
+      "power": 6,
+      "life": 1376,
+      "damage": 32,
+      "atlas_cost": 150,
+      "bastion_cost": 60,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [],
+      "portrait_small": "SmallPortraitKaruiWarrior.webp",
+      "portrait_medium": "MediumPortraitKaruiWarrior.webp"
+    },
+    {
+      "id": "Jade_Warrior",
+      "name": "Jade Warrior",
+      "faction": "Karui",
+      "power": 11,
+      "life": 1995,
+      "damage": 44,
+      "atlas_cost": 0,
+      "bastion_cost": 0,
+      "tags": [
+        "Melee"
+      ],
+      "resistances": [
+        "Resistance to lightning"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconGrounded",
+          "text": "Resistant to Lightning"
+        }
+      ],
+      "portrait_small": "SmallPortraitJadeSpearman.webp",
+      "portrait_medium": "MediumPortraitJadeSpearman.webp"
+    },
+    {
+      "id": "Ancestral_Hornbearer",
+      "name": "Ancestral Hornbearer",
+      "faction": "Karui",
+      "power": 7,
+      "life": 720,
+      "damage": 40,
+      "atlas_cost": 175,
+      "bastion_cost": 72,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconMotivatingPercent",
+          "text": "Aligned Allied Troops are Inspired"
+        }
+      ],
+      "portrait_small": "SmallPortraitAncestralHornbearer.webp",
+      "portrait_medium": "MediumPortraitAncestralHornbearer.webp"
+    },
+    {
+      "id": "Ancestral_Warrior",
+      "name": "Ancestral Warrior",
+      "faction": "Karui",
+      "power": 9,
+      "life": 1760,
+      "damage": 45,
+      "atlas_cost": 225,
+      "bastion_cost": 91,
+      "tags": [
+        "Human",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconArmourBreaking",
+          "text": "Adjacent Enemy Troops cannot Block Damage"
+        }
+      ],
+      "portrait_small": "SmallPortraitAncestralWarrior.webp",
+      "portrait_medium": "MediumPortraitAncestralWarrior.webp"
+    },
+    {
+      "id": "Blackbark_Demolisher",
+      "name": "Blackbark Demolisher",
+      "faction": "Karui",
+      "power": 16,
+      "life": 2928,
+      "damage": 64,
+      "atlas_cost": 0,
+      "bastion_cost": 0,
+      "tags": [
+        "Melee"
+      ],
+      "resistances": [],
+      "mods": [
+        {
+          "icon": "FeatureIconArmourBreaking",
+          "text": "Adjacent Enemy Troops cannot Block Damage"
+        },
+        {
+          "icon": "FeatureIconDamageFire",
+          "text": "Deals 100% more Damage to Troops Vulnerable to Fire. Deals 50% less Damage to Troops Resistant to Fire"
+        }
+      ],
+      "portrait_small": "SmallPortraitBlackbarkDemolisher.webp",
+      "portrait_medium": "MediumPortraitBlackbarkDemolisher.webp"
+    },
+    {
+      "id": "Ancestral_Channeler",
+      "name": "Ancestral Channeler",
+      "faction": "Karui",
+      "power": 8,
+      "life": 224,
+      "damage": 31,
+      "atlas_cost": 200,
+      "bastion_cost": 82,
+      "tags": [
+        "Ranged"
+      ],
+      "resistances": [
+        "Vulnerable to fire",
+        "Vulnerable to cold",
+        "Vulnerable to lightning"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconIntangible",
+          "text": "90% less Physical Damage Taken"
+        },
+        {
+          "icon": "FeatureIconDamageCold",
+          "text": "Deals 100% more Damage to Troops Vulnerable to Cold. Deals 50% less Damage to Troops Resistant to Cold"
+        }
+      ],
+      "portrait_small": "SmallPortraitAncestralChanneler.webp",
+      "portrait_medium": "MediumPortraitAncestralChanneler.webp"
+    },
+    {
+      "id": "Ancestral_Guide",
+      "name": "Ancestral Guide",
+      "faction": "Karui",
+      "power": 14,
+      "life": 480,
+      "damage": 45,
+      "atlas_cost": 0,
+      "bastion_cost": 0,
+      "tags": [
+        "Ranged"
+      ],
+      "resistances": [
+        "Vulnerable to fire",
+        "Vulnerable to cold",
+        "Vulnerable to lightning"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconIntangible",
+          "text": "90% less Physical Damage Taken"
+        },
+        {
+          "icon": "FeatureIconDamageCold",
+          "text": "Deals 100% more Damage to Troops Vulnerable to Cold. Deals 50% less Damage to Troops Resistant to Cold"
+        },
+        {
+          "icon": "FeatureIconAlliesIntangible",
+          "text": "Allied Troops in front are Intangible"
+        }
+      ],
+      "portrait_small": "SmallPortraitAncestralChannelerUpgrade.webp",
+      "portrait_medium": "MediumPortraitAncestralChannelerUpgrade.webp"
+    },
+    {
+      "id": "Primal_Spirit",
+      "name": "Primal Spirit",
+      "faction": "Karui",
+      "power": 10,
+      "life": 1560,
+      "damage": 70,
+      "atlas_cost": 250,
+      "bastion_cost": 99,
+      "tags": [
+        "Beast",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to lightning"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconUnstoppable",
+          "text": "Cannot be Dazed"
+        }
+      ],
+      "portrait_small": "SmallPortraitPrimalSpirit.webp",
+      "portrait_medium": "MediumPortraitPrimalSpirit.webp"
+    },
+    {
+      "id": "Ngamahu_Ravager",
+      "name": "Ngamahu Ravager",
+      "faction": "Karui",
+      "power": 16,
+      "life": 1880,
+      "damage": 90,
+      "atlas_cost": 0,
+      "bastion_cost": 0,
+      "tags": [
+        "Beast",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to lightning"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconUnstoppable",
+          "text": "Cannot be Dazed"
+        },
+        {
+          "icon": "FeatureIconDamageFire",
+          "text": "Deals 100% more Damage to Troops Vulnerable to Fire. Deals 50% less Damage to Troops Resistant to Fire"
+        }
+      ],
+      "portrait_small": "SmallPortraitNgamahuRavager.webp",
+      "portrait_medium": "MediumPortraitNgamahuRavager.webp"
+    },
+    {
+      "id": "Ngamahu_Devastator",
+      "name": "Ngamahu Devastator",
+      "faction": "Karui",
+      "power": 26,
+      "life": 1936,
+      "damage": 152,
+      "atlas_cost": 0,
+      "bastion_cost": 0,
+      "tags": [
+        "Beast",
+        "Melee"
+      ],
+      "resistances": [
+        "Vulnerable to lightning",
+        "Resistance to fire"
+      ],
+      "mods": [
+        {
+          "icon": "FeatureIconUnstoppable",
+          "text": "Cannot be Dazed"
+        },
+        {
+          "icon": "FeatureIconDamageFire",
+          "text": "Deals 100% more Damage to Troops Vulnerable to Fire. Deals 50% less Damage to Troops Resistant to Fire"
+        }
+      ],
+      "portrait_small": "SmallPortraitNgamahuRavagerUpgrade.webp",
+      "portrait_medium": "MediumPortraitNgamahuRavagerUpgrade.webp"
+    },
+    {
+      "id": "Skulking_Ghoul",
+      "name": "Skulking Ghoul",
+      "faction": "None",
+      "power": 1,
+      "life": 144,
+      "damage": 8,
+      "atlas_cost": 25,
+      "bastion_cost": 0,
+      "tags": [
+        "Undead",
+        "Melee"
+      ],
+      "resistances": [],
+      "mods": [
+        {
+          "icon": "FeatureIconVampiric",
+          "text": "20% more Damage and Life for each other Vampiric army placement"
+        }
+      ],
+      "portrait_small": "SmallPortraitGhoul.webp",
+      "portrait_medium": "MediumPortraitGhoul.webp"
+    },
+    {
+      "id": "Winged_Horror",
+      "name": "Winged Horror",
+      "faction": "Sanguar",
+      "power": 4,
+      "life": 64,
+      "damage": 16,
+      "atlas_cost": 100,
+      "bastion_cost": 0,
+      "tags": [
+        "Undead",
+        "Ranged"
+      ],
+      "resistances": [],
+      "mods": [
+        {
+          "icon": "FeatureIconVampiric",
+          "text": "20% more Damage and Life for each other Vampiric army placement"
+        },
+        {
+          "icon": "FeatureIconDamageLightning",
+          "text": "Deals 100% more Damage to Troops Vulnerable to Lightning. Deals 50% less Damage to Troops Resistant to Lightning"
+        }
+      ],
+      "portrait_small": "SmallPortraitWinged.webp",
+      "portrait_medium": "MediumPortraitWinged.webp"
+    },
+    {
+      "id": "Blood_Horde",
+      "name": "Blood Horde",
+      "faction": "Sanguar",
+      "power": 7,
+      "life": 1392,
+      "damage": 44,
+      "atlas_cost": 175,
+      "bastion_cost": 0,
+      "tags": [
+        "Undead",
+        "Melee"
+      ],
+      "resistances": [],
+      "mods": [
+        {
+          "icon": "FeatureIconVampiric",
+          "text": "20% more Damage and Life for each other Vampiric army placement"
+        }
+      ],
+      "portrait_small": "SmallPortraitCretin.webp",
+      "portrait_medium": "MediumPortraitCretin.webp"
+    },
+    {
+      "id": "Blood_Army",
+      "name": "Blood Army",
+      "faction": "Sanguar",
+      "power": 14,
+      "life": 2304,
+      "damage": 103,
+      "atlas_cost": 350,
+      "bastion_cost": 0,
+      "tags": [
+        "Undead",
+        "Melee"
+      ],
+      "resistances": [],
+      "mods": [
+        {
+          "icon": "FeatureIconVampiric",
+          "text": "20% more Damage and Life for each other Vampiric army placement"
+        }
+      ],
+      "portrait_small": "SmallPortraitCourtesanUpgrade.webp",
+      "portrait_medium": "MediumPortraitCourtesanUpgrade.webp"
+    },
+    {
+      "id": "Sanguar_Chimera",
+      "name": "Sanguar Chimera",
+      "faction": "Sanguar",
+      "power": 36,
+      "life": 3600,
+      "damage": 125,
+      "atlas_cost": 900,
+      "bastion_cost": 0,
+      "tags": [
+        "Undead",
+        "Melee"
+      ],
+      "resistances": [],
+      "mods": [
+        {
+          "icon": "FeatureIconVampiric",
+          "text": "20% more Damage and Life for each other Vampiric army placement"
+        },
+        {
+          "icon": "FeatureIconUnleashed",
+          "text": "100% more Damage and Life if there are no Adjacent Allied Troops"
+        }
+      ],
+      "portrait_small": "SmallPortraitChimera.webp",
+      "portrait_medium": "MediumPortraitChimera.webp"
+    },
+    {
+      "id": "Bloodbound_Archer",
+      "name": "Bloodbound Archer",
+      "faction": "Sanguar",
+      "power": 13,
+      "life": 160,
+      "damage": 40,
+      "atlas_cost": 325,
+      "bastion_cost": 0,
+      "tags": [
+        "Undead",
+        "Ranged"
+      ],
+      "resistances": [],
+      "mods": [
+        {
+          "icon": "FeatureIconVampiric",
+          "text": "20% more Damage and Life for each other Vampiric army placement"
+        },
+        {
+          "icon": "FeatureIconSiphoningShot",
+          "text": "Aligned Enemy Troops are Siphoned"
+        }
+      ],
+      "portrait_small": "SmallPortraitArcher.webp",
+      "portrait_medium": "MediumPortraitArcher.webp"
+    },
+    {
+      "id": "Execratus_Poleaxe",
+      "name": "Execratus Poleaxe",
+      "faction": "Sanguar",
+      "power": 7,
+      "life": 328,
+      "damage": 21,
+      "atlas_cost": 175,
+      "bastion_cost": 0,
+      "tags": [
+        "Undead",
+        "Melee"
+      ],
+      "resistances": [],
+      "mods": [
+        {
+          "icon": "FeatureIconVampiric",
+          "text": "20% more Damage and Life for each other Vampiric army placement"
+        },
+        {
+          "icon": "FeatureIconNeverRemoved",
+          "text": "Not removed from army on death"
+        }
+      ],
+      "portrait_small": "SmallPortraitSpearwoman.webp",
+      "portrait_medium": "MediumPortraitSpearwoman.webp"
+    },
+    {
+      "id": "Bloodbound_Axewielder",
+      "name": "Bloodbound Axewielder",
+      "faction": "Sanguar",
+      "power": 13,
+      "life": 1616,
+      "damage": 280,
+      "atlas_cost": 325,
+      "bastion_cost": 0,
+      "tags": [
+        "Undead",
+        "Melee"
+      ],
+      "resistances": [],
+      "mods": [
+        {
+          "icon": "FeatureIconVampiric",
+          "text": "20% more Damage and Life for each other Vampiric army placement"
+        },
+        {
+          "icon": "FeatureIconAlwaysRemoved",
+          "text": "Dies at the end of battle"
+        }
+      ],
+      "portrait_small": "SmallPortraitAxe.webp",
+      "portrait_medium": "MediumPortraitAxe.webp"
+    },
+    {
+      "id": "Bloodbound_Priest",
+      "name": "Bloodbound Priest",
+      "faction": "Sanguar",
+      "power": 15,
+      "life": 2160,
+      "damage": 40,
+      "atlas_cost": 375,
+      "bastion_cost": 0,
+      "tags": [
+        "Undead",
+        "Ranged"
+      ],
+      "resistances": [],
+      "mods": [
+        {
+          "icon": "FeatureIconVampiric",
+          "text": "20% more Damage and Life for each other Vampiric army placement"
+        }
+      ],
+      "portrait_small": "SmallPortraitCleric.webp",
+      "portrait_medium": "MediumPortraitCleric.webp"
+    },
+    {
+      "id": "Bloodbound_Officer",
+      "name": "Bloodbound Officer",
+      "faction": "Sanguar",
+      "power": 10,
+      "life": 1664,
+      "damage": 48,
+      "atlas_cost": 250,
+      "bastion_cost": 0,
+      "tags": [
+        "Undead",
+        "Melee"
+      ],
+      "resistances": [],
+      "mods": [
+        {
+          "icon": "FeatureIconVampiric",
+          "text": "20% more Damage and Life for each other Vampiric army placement"
+        },
+        {
+          "icon": "FeatureIconBuffAlliedLife",
+          "text": "Adjacent Allied Troops have Endurance"
+        }
+      ],
+      "portrait_small": "SmallPortraitOfficer.webp",
+      "portrait_medium": "MediumPortraitOfficer.webp"
+    },
+    {
+      "id": "Bloodbound_Retinue",
+      "name": "Bloodbound Retinue",
+      "faction": "Sanguar",
+      "power": 15,
+      "life": 2800,
+      "damage": 100,
+      "atlas_cost": 375,
+      "bastion_cost": 0,
+      "tags": [
+        "Undead",
+        "Melee"
+      ],
+      "resistances": [],
+      "mods": [
+        {
+          "icon": "FeatureIconVampiric",
+          "text": "20% more Damage and Life for each other Vampiric army placement"
+        },
+        {
+          "icon": "FeatureIconBuffAlliedLife",
+          "text": "Adjacent Allied Troops have Endurance"
+        }
+      ],
+      "portrait_small": "SmallPortraitKnightUpgrade.webp",
+      "portrait_medium": "MediumPortraitKnightUpgrade.webp"
+    },
+    {
+      "id": "Bloodbound_Soldier",
+      "name": "Bloodbound Soldier",
+      "faction": "Sanguar",
+      "power": 6,
+      "life": 918,
+      "damage": 32,
+      "atlas_cost": 150,
+      "bastion_cost": 0,
+      "tags": [
+        "Undead",
+        "Melee"
+      ],
+      "resistances": [],
+      "mods": [
+        {
+          "icon": "FeatureIconVampiric",
+          "text": "20% more Damage and Life for each other Vampiric army placement"
+        },
+        {
+          "icon": "FeatureIconBlocksRangedAttacks",
+          "text": "75% less Damage taken from Enemy Ranged Damage"
+        }
+      ],
+      "portrait_small": "SmallPortraitSoldier.webp",
+      "portrait_medium": "MediumPortraitSoldier.webp"
+    },
+    {
+      "id": "Wyvern_Bat",
+      "name": "Wyvern Bat",
+      "faction": "Sanguar",
+      "power": 25,
+      "life": 2816,
+      "damage": 87,
+      "atlas_cost": 625,
+      "bastion_cost": 0,
+      "tags": [
+        "Undead",
+        "Melee"
+      ],
+      "resistances": [],
+      "mods": [
+        {
+          "icon": "FeatureIconVampiric",
+          "text": "20% more Damage and Life for each other Vampiric army placement"
+        },
+        {
+          "icon": "FeatureIconDazesHumans",
+          "text": "Dazes close Enemy Troops, preventing them from taking actions"
+        }
+      ],
+      "portrait_small": "SmallPortraitBat.webp",
+      "portrait_medium": "MediumPortraitBat.webp"
+    }
+  ]
+}
