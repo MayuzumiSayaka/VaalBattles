@@ -28,7 +28,7 @@ Get the installer for your platform from the [latest release](https://github.com
 ### Windows (64-bit)
 
 1. Download `VaalBattlesSetup.exe`.
-2. Run the installer and follow the prompts (it reuses cached EasyOCR models automatically if you already have VaalAuras installed).
+2. Run the installer and follow the prompts. If you already have **VaalAuras** installed with a matching engine (CUDA, ROCm, DirectML, or CPU), VaalBattles automatically shares its Python 3.12, GPU libraries, and OCR models with zero extra gigabyte downloads.
 3. Open **VaalBattles** from the Start menu or Desktop shortcut.
 
 ### Linux (x86-64)
