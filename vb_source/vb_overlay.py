@@ -63,6 +63,12 @@ _KEEP_TEAL = "#58d4a2"
 _SWAP_AMBER = "#ff824d"
 _SIEGE_GOLD = "#f5c249"
 
+
+def _fmt_sims_short(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M".replace(".0M", "M")
+    return f"{n // 1000}k" if n >= 1000 else str(n)
+
 _IS_WIN = sys.platform == "win32"
 
 
@@ -643,8 +649,18 @@ class BattlefieldOverlay:
                     )
 
         # 4. Top-left compact summary HUD pill
-        status_col = self.theme.green if best.victory else self.theme.red
-        outcome_word = "VICTORY" if best.victory else "DEFEAT"
+        mc = report.monte_carlo
+        if mc is not None:
+            pct = mc.win_rate * 100.0
+            status_col = self.theme.green if pct >= 95.0 else (self.theme.gold if pct >= 70.0 else self.theme.red)
+            outcome_word = f"{pct:.1f}% WIN"
+            loss_summary = (
+                f"Losses: {mc.losses_p10:,}\u2013{mc.losses_p90:,} troops (med -{mc.lost_power_p50:,} Pwr) \u2022 {_fmt_sims_short(mc.simulations)} sims"
+            )
+        else:
+            status_col = self.theme.green if best.victory else self.theme.red
+            outcome_word = "VICTORY" if best.victory else "DEFEAT"
+            loss_summary = f"Losses: {best.player_permanent_losses} troops / -{best.player_lost_power:,} Pwr / -{best.player_lost_gold:,}g"
         siege_txt = f"  \u2022  Siege \u2192 {SHORT_SLOT_LABELS[best.siege_slot]}" if 0 <= best.siege_slot < NUM_SLOTS else ""
         delta_txt = ""
         if report.baseline is not None and report.baseline.player_initial_power > 0:
@@ -652,7 +668,7 @@ class BattlefieldOverlay:
             if saved_p > 0:
                 delta_txt = f"  \u2022  Saved +{saved_p:,} Pwr"
 
-        title_line = f"VAALBATTLES  \u2022  {outcome_word}{siege_txt}  (Losses: {best.player_permanent_losses} troops / -{best.player_lost_power:,} Pwr / -{best.player_lost_gold:,}g){delta_txt}"
+        title_line = f"VAALBATTLES  \u2022  {outcome_word}{siege_txt}  ({loss_summary}){delta_txt}"
         hk_scan = self._last_hotkeys.get("scan", "F7")
         hk_hide = self._last_hotkeys.get("toggle_overlay", "F8")
         sub_line = f"Match each Roster card (\u2192 F1..B4) to its matching Battlefield slot   |   [{hk_scan}] Rescan   [{hk_hide}] Hide"
@@ -732,10 +748,16 @@ class BattlefieldOverlay:
 
         # 3. Top-left floating summary HUD
         best = loadout.report.best
+        mc = loadout.report.monte_carlo
         take_n = len(loadout.take_reserves)
         swap_n = len(loadout.swap_out_army)
-        outcome_word = "VICTORY" if best.victory else "DEFEAT"
-        accent = _TAKE_GREEN if best.victory else self.theme.red
+        if mc is not None:
+            pct = mc.win_rate * 100.0
+            outcome_word = f"{pct:.1f}% WIN ({_fmt_sims_short(mc.simulations)} sims)"
+            accent = _TAKE_GREEN if pct >= 95.0 else (self.theme.gold if pct >= 70.0 else self.theme.red)
+        else:
+            outcome_word = "VICTORY" if best.victory else "DEFEAT"
+            accent = _TAKE_GREEN if best.victory else self.theme.red
         siege_txt = f"  \u2022  7+1 Siege ({SHORT_SLOT_LABELS[loadout.siege_slot]})" if loadout.has_siege_weapon and 0 <= loadout.siege_slot < NUM_SLOTS else ""
 
         save_txt = ""
@@ -810,6 +832,7 @@ class BattlefieldOverlay:
             s_lbl = SHORT_SLOT_LABELS[loadout.siege_slot] if 0 <= loadout.siege_slot < NUM_SLOTS else "Backline"
             lines.append((f"\u2694 Siege Weapon Required  (7 Troops + Siege \u2192 {s_lbl})", _SIEGE_GOLD, True))
 
+        mc = loadout.report.monte_carlo
         req_str = ""
         if loadout.required_power > 0:
             chk = "\u2713" if loadout.meets_required_power else "\u2717 BELOW REQ"
@@ -819,11 +842,23 @@ class BattlefieldOverlay:
             _TAKE_GREEN if loadout.meets_required_power else t.red,
             True,
         ))
-        lines.append((
-            f"Est. Losses: {best.player_permanent_losses} troops (-{best.player_lost_power:,} Pwr / -{best.player_lost_gold:,}g)",
-            t.text,
-            False,
-        ))
+        if mc is not None:
+            lines.append((
+                f"Win Chance: {mc.win_rate * 100.0:.1f}% (\u00b1{mc.ci99_half_width * 100.0:.1f}% \u2022 {_fmt_sims_short(mc.simulations)} sims)",
+                _TAKE_GREEN if mc.win_rate >= 0.95 else (t.gold if mc.win_rate >= 0.70 else t.red),
+                True,
+            ))
+            lines.append((
+                f"Blue/Yellow Losses: {mc.losses_p10:,}\u2013{mc.losses_p90:,} troops (med -{mc.lost_power_p50:,} Pwr)",
+                t.text,
+                False,
+            ))
+        else:
+            lines.append((
+                f"Est. Losses: {best.player_permanent_losses} troops (-{best.player_lost_power:,} Pwr / -{best.player_lost_gold:,}g)",
+                t.text,
+                False,
+            ))
 
         if loadout.current_army_report is not None:
             saved_p = loadout.current_army_report.best.player_lost_power - best.player_lost_power
@@ -892,8 +927,13 @@ class BattlefieldOverlay:
                 card_x = max(16, w - card_w - 16)
             card_y = int(round(max(80 * scale, min(h - card_h - 40 * scale, 390 * scale))))
 
-        status_col = _TAKE_GREEN if best.victory else t.red
-        outcome_word = "VICTORY" if best.victory else "DEFEAT"
+        if mc is not None:
+            pct = mc.win_rate * 100.0
+            status_col = _TAKE_GREEN if pct >= 95.0 else (t.gold if pct >= 70.0 else t.red)
+            outcome_word = f"{pct:.1f}% WIN"
+        else:
+            status_col = _TAKE_GREEN if best.victory else t.red
+            outcome_word = "VICTORY" if best.victory else "DEFEAT"
 
         c.create_rectangle(
             card_x, card_y, card_x + card_w, card_y + card_h,

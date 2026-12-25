@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -24,7 +25,10 @@ from vb_solver import (
     ADJACENT_SLOTS,
     ALIGNED_SLOTS,
     BattleResult,
+    DEFAULT_MC_SIMULATIONS,
     LoadoutRecommendation,
+    MAX_MC_SIMULATIONS,
+    MIN_MC_SIMULATIONS,
     NUM_COLS,
     NUM_SLOTS,
     OBJECTIVE_MAX_WIN,
@@ -79,6 +83,33 @@ def _settings_path() -> Path:
     return path
 
 
+def _slider_pos_to_sims(pos: float) -> int:
+    """Map slider [0..100] logarithmically onto [10,000 .. 1,000,000] with clean human-friendly snap steps."""
+    t = max(0.0, min(100.0, float(pos))) / 100.0
+    raw = MIN_MC_SIMULATIONS * ((MAX_MC_SIMULATIONS / MIN_MC_SIMULATIONS) ** t)
+    if raw <= 50_000:
+        step = 5_000
+    elif raw <= 200_000:
+        step = 10_000
+    elif raw <= 500_000:
+        step = 25_000
+    else:
+        step = 50_000
+    val = int(round(raw / step) * step)
+    return max(MIN_MC_SIMULATIONS, min(MAX_MC_SIMULATIONS, val))
+
+
+def _sims_to_slider_pos(sims: int) -> float:
+    clamped = max(MIN_MC_SIMULATIONS, min(MAX_MC_SIMULATIONS, int(sims)))
+    return 100.0 * math.log(clamped / MIN_MC_SIMULATIONS) / math.log(MAX_MC_SIMULATIONS / MIN_MC_SIMULATIONS)
+
+
+def _format_sims_short(sims: int) -> str:
+    if sims >= 1_000_000:
+        return f"{sims / 1_000_000:.1f}M".replace(".0M", "M")
+    return f"{sims // 1000}k"
+
+
 def _load_settings() -> dict:
     path = _settings_path()
     defaults = {
@@ -87,6 +118,7 @@ def _load_settings() -> dict:
         "allow_bench": False,
         "auto_show_overlay_on_scan": True,
         "minimize_to_tray": False,
+        "mc_simulations": DEFAULT_MC_SIMULATIONS,
         "hotkeys": dict(DEFAULT_HOTKEYS),
         "saved_pool": [],
     }
@@ -261,6 +293,7 @@ class HowToUseDialog(tk.Toplevel):
         tk.Label(
             tips,
             text="Tips:  • Use 'Minimize Losses' to save Gold & Power, or 'Max Win Margin' for tight fights.\n"
+                 "         • Drag the Simulations slider (10k–1M) to adjust Magic/Rare enemy modifier simulation accuracy.\n"
                  "         • If you have more than 32 reserve stacks, scroll to show the troops you want before pressing F7.",
             bg=theme.panel_2, fg=theme.muted, font=("Segoe UI", 8), justify="left", anchor="w",
         ).pack(fill="x", pady=(4, 0))
@@ -500,6 +533,12 @@ class VaalBattlesApp:
         self.allow_bench_var = tk.BooleanVar(value=bool(self.settings.get("allow_bench", False)))
         self.siege_weapon_var = tk.BooleanVar(value=False)
         self.auto_overlay_var = tk.BooleanVar(value=bool(self.settings.get("auto_show_overlay_on_scan", True)))
+        try:
+            init_sims = max(MIN_MC_SIMULATIONS, min(MAX_MC_SIMULATIONS, int(self.settings.get("mc_simulations", DEFAULT_MC_SIMULATIONS))))
+        except (TypeError, ValueError):
+            init_sims = DEFAULT_MC_SIMULATIONS
+        self.mc_simulations_var = tk.IntVar(value=init_sims)
+        self.mc_slider_var = tk.DoubleVar(value=_sims_to_slider_pos(init_sims))
         self.minimize_to_tray_var = tk.BooleanVar(value=bool(self.settings.get("minimize_to_tray", False)))
         res_n = sum(1 for s in self.saved_pool if s.source == "reserve")
         init_hint = (
@@ -732,10 +771,13 @@ class VaalBattlesApp:
         build_ornament_rail(self.root, t, height=6).pack(fill="x")
 
         # ── 2. Solver Controls & Outcome Summary Strip ───────────────────────
-        ctrl_strip = tk.Frame(self.root, bg=t.panel, padx=14, pady=8, highlightthickness=1, highlightbackground=t.line)
+        ctrl_strip = tk.Frame(self.root, bg=t.panel, padx=14, pady=7, highlightthickness=1, highlightbackground=t.line)
         ctrl_strip.pack(fill="x", padx=10, pady=(8, 6))
 
-        left_ctrl = tk.Frame(ctrl_strip, bg=t.panel)
+        ctrl_row1 = tk.Frame(ctrl_strip, bg=t.panel)
+        ctrl_row1.pack(fill="x")
+
+        left_ctrl = tk.Frame(ctrl_row1, bg=t.panel)
         left_ctrl.pack(side="left")
 
         tk.Label(left_ctrl, text="Goal:", bg=t.panel, fg=t.muted, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
@@ -748,28 +790,28 @@ class VaalBattlesApp:
             left_ctrl, "Max Win Margin", lambda: self._set_objective(OBJECTIVE_MAX_WIN), t,
             primary=(self.objective_var.get() == OBJECTIVE_MAX_WIN), padx=10, pady=3, font_size=8,
         )
-        self.btn_maxwin.pack(side="left", padx=(0, 12))
+        self.btn_maxwin.pack(side="left", padx=(0, 10))
 
         tk.Checkbutton(
             left_ctrl, text="Allow Benching", variable=self.allow_bench_var,
             command=self._on_option_change,
             bg=t.panel, fg=t.text, selectcolor=t.panel_3, activebackground=t.panel,
             activeforeground=t.text, font=("Segoe UI", 8),
-        ).pack(side="left", padx=(0, 8))
+        ).pack(side="left", padx=(0, 6))
 
         tk.Checkbutton(
             left_ctrl, text="Siege Weapon (7+1)", variable=self.siege_weapon_var,
             command=self._on_option_change,
             bg=t.panel, fg="#f5c249", selectcolor=t.panel_3, activebackground=t.panel,
             activeforeground="#f5c249", font=("Segoe UI", 8, "bold"),
-        ).pack(side="left", padx=(0, 8))
+        ).pack(side="left", padx=(0, 6))
 
         tk.Checkbutton(
             left_ctrl, text="Auto-Overlay on Scan", variable=self.auto_overlay_var,
             command=self._save_prefs,
             bg=t.panel, fg=t.text, selectcolor=t.panel_3, activebackground=t.panel,
             activeforeground=t.text, font=("Segoe UI", 8),
-        ).pack(side="left", padx=(0, 8))
+        ).pack(side="left", padx=(0, 6))
 
         if tray_supported():
             tk.Checkbutton(
@@ -777,22 +819,45 @@ class VaalBattlesApp:
                 command=self._save_prefs,
                 bg=t.panel, fg=t.text, selectcolor=t.panel_3, activebackground=t.panel,
                 activeforeground=t.text, font=("Segoe UI", 8),
-            ).pack(side="left", padx=(0, 10))
+            ).pack(side="left", padx=(0, 8))
 
         self.btn_view_toggle = styled_button(
             left_ctrl, "Viewing: Optimal", self._toggle_view_mode, t, padx=9, pady=3, font_size=8,
         )
         self.btn_view_toggle.pack(side="left")
 
-        # Right side: outcome badge
-        self.outcome_frame = tk.Frame(ctrl_strip, bg=t.panel_2, padx=12, pady=4, highlightthickness=1, highlightbackground=t.panel_border)
-        self.outcome_frame.pack(side="right")
+        # Right side of row 1: Simulations slider (10,000 -> 1,000,000)
+        sim_box = tk.Frame(ctrl_row1, bg=t.panel)
+        sim_box.pack(side="right")
+        self.sims_lbl = tk.Label(
+            sim_box,
+            text=f"Simulations: {self.mc_simulations_var.get():,}",
+            bg=t.panel, fg=t.accent_hi, font=("Segoe UI", 8, "bold"), width=20, anchor="e",
+        )
+        self.sims_lbl.pack(side="left", padx=(0, 6))
+        self.sims_scale = tk.Scale(
+            sim_box,
+            from_=0.0, to=100.0, resolution=1.0, orient="horizontal", showvalue=False,
+            variable=self.mc_slider_var,
+            command=self._on_sims_slide,
+            length=150, sliderlength=14, width=10,
+            bg=t.panel, fg=t.accent_hi, troughcolor=t.panel_3,
+            activebackground=t.accent, highlightthickness=0, bd=0,
+        )
+        self.sims_scale.pack(side="left")
+        self.sims_scale.bind("<ButtonRelease-1>", self._on_sims_commit)
+
+        # Row 2: Full-width outcome & Monte Carlo confidence strip
+        self.outcome_frame = tk.Frame(
+            ctrl_strip, bg=t.panel_2, padx=12, pady=4, highlightthickness=1, highlightbackground=t.panel_border
+        )
+        self.outcome_frame.pack(fill="x", pady=(6, 0))
         self.outcome_verdict_lbl = tk.Label(
             self.outcome_frame, text="READY", bg=t.panel_2, fg=t.accent_hi, font=("Segoe UI", 10, "bold"),
         )
         self.outcome_verdict_lbl.pack(side="left", padx=(0, 10))
         self.outcome_stats_lbl = tk.Label(
-            self.outcome_frame, text="Click any slot or press F7 on Battlefield",
+            self.outcome_frame, text="Click any slot or press F7 on Reserves, Atlas Map, or Battlefield",
             bg=t.panel_2, fg=t.text, font=("Segoe UI", 9),
         )
         self.outcome_stats_lbl.pack(side="left")
@@ -905,8 +970,27 @@ class VaalBattlesApp:
         self.settings["allow_bench"] = bool(self.allow_bench_var.get())
         self.settings["auto_show_overlay_on_scan"] = bool(self.auto_overlay_var.get())
         self.settings["minimize_to_tray"] = bool(self.minimize_to_tray_var.get())
+        self.settings["mc_simulations"] = int(self.mc_simulations_var.get())
         self.settings["saved_pool"] = _serialize_pool(self.saved_pool)
         _save_settings(self.settings)
+
+    def _on_sims_slide(self, raw_val: str):
+        try:
+            sims = _slider_pos_to_sims(float(raw_val))
+        except (TypeError, ValueError):
+            return
+        self.mc_simulations_var.set(sims)
+        if hasattr(self, "sims_lbl") and self.sims_lbl.winfo_exists():
+            self.sims_lbl.configure(text=f"Simulations: {sims:,}")
+
+    def _on_sims_commit(self, _event=None):
+        sims = _slider_pos_to_sims(self.mc_slider_var.get())
+        self.mc_simulations_var.set(sims)
+        if hasattr(self, "sims_lbl") and self.sims_lbl.winfo_exists():
+            self.sims_lbl.configure(text=f"Simulations: {sims:,}")
+        self._save_prefs()
+        if any(self.enemy_grid) and (any(self.roster) or self.saved_pool):
+            self.run_solver()
 
     def _on_theme_change(self, name: str):
         self.theme = get_theme(name)
@@ -1167,11 +1251,12 @@ class VaalBattlesApp:
         objective = self.objective_var.get()
         allow_bench = bool(self.allow_bench_var.get())
         has_siege = bool(self.siege_weapon_var.get())
+        mc_sims = int(self.mc_simulations_var.get())
         req_power = int(self.last_required_power)
 
         self._busy = True
         siege_note = " (7+1 Siege)" if has_siege else ""
-        self.status_var.set(f"Selecting best army{siege_note} from {len(pool)} saved troops...")
+        self.status_var.set(f"Selecting best army{siege_note} from {len(pool)} troops + {mc_sims:,} simulations...")
 
         def _worker():
             t0 = time.perf_counter()
@@ -1183,6 +1268,7 @@ class VaalBattlesApp:
                     required_power=req_power,
                     allow_bench=allow_bench,
                     has_siege_weapon=has_siege,
+                    mc_simulations=mc_sims,
                 )
                 solve_ms = (time.perf_counter() - t0) * 1000.0
                 self._ui_queue.put(
@@ -1279,9 +1365,11 @@ class VaalBattlesApp:
         objective = self.objective_var.get()
         allow_bench = bool(self.allow_bench_var.get())
         has_siege = bool(self.siege_weapon_var.get())
+        mc_sims = int(self.mc_simulations_var.get())
 
         self._busy = True
-        self.status_var.set("Computing optimal 7+1 Siege deployment..." if has_siege else "Computing optimal 2x4 deployment...")
+        mode_lbl = "7+1 Siege" if has_siege else "2x4"
+        self.status_var.set(f"Solving {mode_lbl} placement + running {mc_sims:,} Monte Carlo simulations...")
 
         def _worker():
             t0 = time.perf_counter()
@@ -1293,6 +1381,7 @@ class VaalBattlesApp:
                     baseline_grid=baseline,
                     allow_bench=allow_bench,
                     has_siege_weapon=has_siege,
+                    mc_simulations=mc_sims,
                 )
                 solve_ms = (time.perf_counter() - t0) * 1000.0
                 self._ui_queue.put(lambda: self._on_solve_complete(report, solve_ms, show_overlay=show_overlay, scan_time_s=scan_time_s))
@@ -1308,7 +1397,12 @@ class VaalBattlesApp:
         self.last_solve_ms = solve_ms
         scan_note = f"Scanned in {scan_time_s:.2f}s  \u2022  " if scan_time_s is not None else ""
         mode_note = "Exact exhaustive" if report.exhaustive else f"{report.evaluated_total:,} layouts screened + {report.full_sims} full sims"
-        self.status_var.set(f"{scan_note}Solved ({mode_note}) in {solve_ms:.0f} ms.")
+        mc_note = (
+            f"  \u2022  {report.monte_carlo.simulations:,} MC sims ({report.monte_carlo.elapsed_ms:.0f} ms)"
+            if report.monte_carlo is not None
+            else ""
+        )
+        self.status_var.set(f"{scan_note}Solved ({mode_note}) in {solve_ms:.0f} ms{mc_note}.")
         self._render_all()
 
         if show_overlay or self.overlay.visible:
@@ -1373,9 +1467,19 @@ class VaalBattlesApp:
         res = self._displayed_battle()
         if res is None:
             self.outcome_verdict_lbl.configure(text="NO BATTLE", fg=t.muted)
-            self.outcome_stats_lbl.configure(text="Add troops or scan a Battlefield screen")
+            self.outcome_stats_lbl.configure(text="Add troops or scan a Reserves / Atlas Map / Battlefield screen")
             return
-        if res.victory:
+
+        mc = (
+            self.last_report.monte_carlo
+            if (self.view_mode == "optimal" and self.last_report is not None)
+            else None
+        )
+        if mc is not None:
+            pct = mc.win_rate * 100.0
+            v_col = t.green if pct >= 95.0 else (t.gold if pct >= 70.0 else t.red)
+            self.outcome_verdict_lbl.configure(text=f"{pct:.1f}% WIN", fg=v_col)
+        elif res.victory:
             self.outcome_verdict_lbl.configure(text="VICTORY", fg=t.green)
         else:
             self.outcome_verdict_lbl.configure(text="DEFEAT", fg=t.red)
@@ -1394,10 +1498,17 @@ class VaalBattlesApp:
             elif saved_p == 0 and res.victory:
                 delta = "   \u2022   Already optimal!"
 
-        txt = (
-            f"Power {res.player_initial_power:,} vs {res.enemy_initial_power:,}   \u2022   "
-            f"Losses: {res.player_permanent_losses} troops (-{res.player_lost_power:,} Pwr / -{res.player_lost_gold:,}g){delta}"
-        )
+        if mc is not None:
+            txt = (
+                f"Power {res.player_initial_power:,} vs {res.enemy_initial_power:,}   \u2022   "
+                f"Blue/Yellow Losses: {mc.losses_p10:,}\u2013{mc.losses_p90:,} troops (med {mc.losses_p50:,}, -{mc.lost_power_p50:,} Pwr)   \u2022   "
+                f"{_format_sims_short(mc.simulations)} sims (\u00b1{mc.ci99_half_width * 100.0:.2f}%){delta}"
+            )
+        else:
+            txt = (
+                f"Power {res.player_initial_power:,} vs {res.enemy_initial_power:,}   \u2022   "
+                f"Losses: {res.player_permanent_losses} troops (-{res.player_lost_power:,} Pwr / -{res.player_lost_gold:,}g){delta}"
+            )
         self.outcome_stats_lbl.configure(text=txt, fg=t.text)
 
     def _make_circle_icon(self, filename: str, size: int, ring_hex: str) -> ImageTk.PhotoImage:
@@ -1815,6 +1926,31 @@ class VaalBattlesApp:
                             box, text=f"  • {_ROSTER_CODES[a_idx]}: {sq.display_name} x{sq.count:,}",
                             bg="#102119", fg="#ffd8c4", font=("Segoe UI", 8),
                         ).pack(anchor="w")
+
+        # Show Monte Carlo Blue/Yellow enemy modifier simulation summary card
+        if self.view_mode == "optimal" and self.last_report is not None and self.last_report.monte_carlo is not None:
+            mc = self.last_report.monte_carlo
+            pct = mc.win_rate * 100.0
+            mc_col = t.green if pct >= 95.0 else (t.gold if pct >= 70.0 else t.red)
+            mcard = tk.Frame(self.guide_inner, bg=t.panel_2, highlightthickness=1, highlightbackground=mc_col, padx=8, pady=5)
+            mcard.pack(fill="x", pady=(0, 6))
+            tk.Label(
+                mcard,
+                text=f"MONTE CARLO ({mc.simulations:,} sims \u2022 {mc.elapsed_ms:.0f} ms)  \u2014  {pct:.1f}% WIN (\u00b1{mc.ci99_half_width * 100.0:.2f}%)",
+                bg=t.panel_2, fg=mc_col, font=("Segoe UI", 8, "bold"), anchor="w",
+            ).pack(fill="x")
+            tk.Label(
+                mcard,
+                text=f"Blue/Yellow enemy rolls: {mc.losses_p10:,}\u2013{mc.losses_p90:,} losses (med {mc.losses_p50:,})  \u2022  "
+                     f"Power: -{mc.lost_power_p50:,} to -{mc.lost_power_p90:,}  \u2022  Gold: -{mc.lost_gold_p50:,}g to -{mc.lost_gold_p90:,}g",
+                bg=t.panel_2, fg=t.muted, font=("Segoe UI", 8), wraplength=330, justify="left", anchor="w",
+            ).pack(fill="x", pady=(2, 0))
+            if self.last_report.best.siege_slot >= 0:
+                tk.Label(
+                    mcard,
+                    text=f"Siege Weapon Survival Rate: {mc.siege_safe_rate * 100.0:.1f}% (frontline shields Siege)",
+                    bg=t.panel_2, fg="#f5c249", font=("Segoe UI", 8, "bold"), anchor="w",
+                ).pack(fill="x", pady=(2, 0))
 
         # Show any scan warnings prominently at top of guide
         if self.last_scan and self.last_scan.warnings:

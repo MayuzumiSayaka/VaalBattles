@@ -7,10 +7,15 @@ Grid indexing (same for both Player and Enemy):
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from itertools import permutations
 import math
+import os
+import time
 from typing import Iterable, Sequence
+
+import numpy as np
 
 from vb_troops import Troop
 
@@ -50,6 +55,10 @@ COL_DISTANCE_ORDER: tuple[tuple[int, ...], ...] = tuple(
 
 OBJECTIVE_PRESERVE = "preserve"
 OBJECTIVE_MAX_WIN = "max_win"
+
+MIN_MC_SIMULATIONS = 10_000
+MAX_MC_SIMULATIONS = 1_000_000
+DEFAULT_MC_SIMULATIONS = 50_000
 
 TIER_NAMES: tuple[str, ...] = ("Regular", "Veteran", "Elite")
 TIER_MULTIPLIERS: tuple[float, ...] = (1.0, 1.5, 2.0)
@@ -990,8 +999,421 @@ def _local_polish(
 
 
 @dataclass
+class MonteCarloSummary:
+    """Distribution of outcomes across N randomized Magic (blue) / Rare (yellow) enemy modifier battles."""
+
+    simulations: int
+    win_rate: float          # 0.0 .. 1.0
+    siege_safe_rate: float   # 0.0 .. 1.0 (1.0 when no siege weapon)
+    ci99_half_width: float   # 99% confidence half-width on win_rate
+    expected_losses: float
+    losses_p10: int
+    losses_p50: int
+    losses_p90: int
+    lost_power_p50: int
+    lost_power_p90: int
+    lost_gold_p50: int
+    lost_gold_p90: int
+    elapsed_ms: float
+
+
+# Precomputed target priority orders for vectorized NumPy Monte Carlo simulation
+_MC_STD_ORDERS = np.array(
+    [
+        [c, NUM_COLS + c]
+        + [oc for oc in COL_DISTANCE_ORDER[c][1:]]
+        + [NUM_COLS + oc for oc in COL_DISTANCE_ORDER[c][1:]]
+        for c in range(NUM_COLS)
+    ] * 2,
+    dtype=np.int64,
+)
+_MC_BACK_ORDERS = np.array(
+    [
+        [NUM_COLS + oc for oc in COL_DISTANCE_ORDER[c]]
+        + [oc for oc in COL_DISTANCE_ORDER[c]]
+        for c in range(NUM_COLS)
+    ] * 2,
+    dtype=np.int64,
+)
+
+
+def _mc_chunk_worker(
+    m: int,
+    seed: int,
+    p_cnt: np.ndarray,
+    p_uhp: np.ndarray,
+    p_udps: np.ndarray,
+    p_pwr: np.ndarray,
+    p_gold: np.ndarray,
+    p_delay: np.ndarray,
+    p_orders: np.ndarray,
+    p_mult: np.ndarray,
+    p_unstop: np.ndarray,
+    p_daze_close: np.ndarray,
+    p_daze_dist: np.ndarray,
+    p_never_rem: np.ndarray,
+    p_always_rem: np.ndarray,
+    e_cnt: np.ndarray,
+    e_uhp: np.ndarray,
+    e_udps: np.ndarray,
+    e_pwr: np.ndarray,
+    e_delay: np.ndarray,
+    e_orders: np.ndarray,
+    e_mult: np.ndarray,
+    e_unstop: np.ndarray,
+    e_daze_close: np.ndarray,
+    e_daze_dist: np.ndarray,
+    siege_slot: int,
+    p_active_slots: tuple[int, ...],
+    e_active_slots: tuple[int, ...],
+) -> tuple[int, int, np.ndarray, np.ndarray, np.ndarray]:
+    """Run one vectorized chunk of `m` randomized PoE2 battles (Magic blue / Rare yellow enemy modifiers)."""
+    rng = np.random.default_rng(seed)
+    rows = np.arange(m, dtype=np.int64)
+
+    # Roll enemy rarity per slot: ~55% Normal, ~30% Magic (blue: 1 mod), ~15% Rare (yellow: 2-4 mods)
+    rarity = rng.random((m, NUM_SLOTS), dtype=np.float32)
+    is_magic = ((rarity >= 0.55) & (rarity < 0.85)).astype(np.float32)
+    is_rare = (rarity >= 0.85).astype(np.float32)
+
+    u_hp = rng.random((m, NUM_SLOTS), dtype=np.float32)
+    u_dps = rng.random((m, NUM_SLOTS), dtype=np.float32)
+    u_def = rng.random((m, NUM_SLOTS), dtype=np.float32)
+    u_unstop = rng.random((m, NUM_SLOTS), dtype=np.float32)
+
+    # Magic (blue): +12..38% HP or DPS / light resist; Rare (yellow): +32..82% HP, +22..62% DPS, resist, ~20% Unstoppable
+    e_hp_scale = 1.0 + is_magic * (0.10 + 0.28 * u_hp) + is_rare * (0.32 + 0.50 * u_hp)
+    e_dps_scale = 1.0 + is_magic * (0.08 + 0.26 * u_dps) + is_rare * (0.22 + 0.40 * u_dps)
+    # Defensive/Armored/Resistant roll on ~25% of Magic and ~40% of Rare enemy stacks
+    e_dr = np.ones((m, NUM_SLOTS), dtype=np.float32)
+    e_dr -= is_magic * (u_def < 0.25) * (0.10 + 0.14 * rng.random((m, NUM_SLOTS), dtype=np.float32))
+    e_dr -= is_rare * (u_def < 0.40) * (0.14 + 0.16 * rng.random((m, NUM_SLOTS), dtype=np.float32))
+    # ~20% of Rare (yellow) stacks roll Unstoppable / Stun-Immune
+    e_unstop_run = e_unstop[None, :] | ((is_rare > 0.5) & (u_unstop < 0.20))
+
+    # Mild battlefield focus/crit variance on player attacks (+-7%)
+    p_jit = 0.93 + 0.14 * rng.random((m, NUM_SLOTS), dtype=np.float32)
+
+    p_init_hp = (p_cnt * p_uhp).astype(np.float32)
+    e_init_hp = (e_cnt * e_uhp)[None, :] * e_hp_scale
+
+    p_hp = np.broadcast_to(p_init_hp, (m, NUM_SLOTS)).copy()
+    e_hp = e_init_hp.copy()
+
+    # Pre-scale DPS per HP so alive_units * unit_dps ≈ hp * (unit_dps / unit_hp) cleanly in float32
+    p_dps_rate = (p_udps / np.maximum(1.0, p_uhp))[None, :] * p_jit
+    e_dps_rate = (e_udps / np.maximum(1.0, e_uhp))[None, :] * (e_dps_scale / np.maximum(0.5, e_hp_scale))
+
+    p_init_pwr = (p_cnt * p_pwr).astype(np.float32)
+    e_init_pwr = (e_cnt * e_pwr).astype(np.float32)
+    has_any_daze = bool(p_daze_close.any() or p_daze_dist.any() or e_daze_close.any() or e_daze_dist.any())
+
+    dt = np.float32(1.0)
+    max_ticks = 52
+    for tick in range(1, max_ticks + 1):
+        sim_t = float(tick)
+        p_alive = p_hp > 0.0
+        e_alive = e_hp > 0.0
+        if not (p_alive.any(axis=1) & e_alive.any(axis=1)).any():
+            break
+
+        dmg_e = np.zeros((m, NUM_SLOTS), dtype=np.float32)
+        dmg_p = np.zeros((m, NUM_SLOTS), dtype=np.float32)
+
+        # Player attacks
+        for s in p_active_slots:
+            if sim_t <= p_delay[s]:
+                continue
+            order = p_orders[s]
+            e_ord = e_alive[:, order]
+            has_t = p_alive[:, s] & e_ord.any(axis=1)
+            if not has_t.any():
+                continue
+            t_slot = order[np.argmax(e_ord, axis=1)]
+            d_factor = np.float32(1.0)
+            if has_any_daze and not p_unstop[s]:
+                col = s & 3
+                dazer_p = np.zeros(m, dtype=np.float32)
+                if s < NUM_COLS:
+                    if e_daze_close[col]:
+                        dazer_p += np.where(e_alive[:, col], (e_hp[:, col] / np.maximum(1.0, e_init_hp[:, col])) * e_init_pwr[col], 0.0)
+                else:
+                    for os_i in (col, NUM_COLS + col):
+                        if e_daze_dist[os_i]:
+                            dazer_p += np.where(e_alive[:, os_i], (e_hp[:, os_i] / np.maximum(1.0, e_init_hp[:, os_i])) * e_init_pwr[os_i], 0.0)
+                if dazer_p.any():
+                    own_p = np.maximum(1.0, (p_hp[:, s] / max(1.0, float(p_init_hp[s]))) * p_init_pwr[s])
+                    d_factor = np.maximum(0.0, 1.0 - np.minimum(1.0, (dazer_p / own_p) / 0.25))
+            dealt = np.where(has_t, p_hp[:, s] * p_dps_rate[:, s] * p_mult[s, t_slot] * e_dr[rows, t_slot] * d_factor * dt, 0.0)
+            dmg_e[rows, t_slot] += dealt
+
+        # Enemy attacks
+        for s in e_active_slots:
+            if sim_t <= e_delay[s]:
+                continue
+            order = e_orders[s]
+            p_ord = p_alive[:, order]
+            has_t = e_alive[:, s] & p_ord.any(axis=1)
+            if not has_t.any():
+                continue
+            t_slot = order[np.argmax(p_ord, axis=1)]
+            d_factor = np.float32(1.0)
+            if has_any_daze:
+                col = s & 3
+                dazer_p = np.zeros(m, dtype=np.float32)
+                if s < NUM_COLS:
+                    if p_daze_close[col]:
+                        dazer_p += np.where(p_alive[:, col], (p_hp[:, col] / max(1.0, float(p_init_hp[col]))) * p_init_pwr[col], 0.0)
+                else:
+                    for os_i in (col, NUM_COLS + col):
+                        if p_daze_dist[os_i]:
+                            dazer_p += np.where(p_alive[:, os_i], (p_hp[:, os_i] / max(1.0, float(p_init_hp[os_i]))) * p_init_pwr[os_i], 0.0)
+                if dazer_p.any():
+                    own_p = np.maximum(1.0, (e_hp[:, s] / np.maximum(1.0, e_init_hp[:, s])) * e_init_pwr[s])
+                    raw_df = np.maximum(0.0, 1.0 - np.minimum(1.0, (dazer_p / own_p) / 0.25))
+                    d_factor = np.where(e_unstop_run[:, s], 1.0, raw_df)
+            dealt = np.where(has_t, e_hp[:, s] * e_dps_rate[:, s] * e_mult[s, t_slot] * d_factor * dt, 0.0)
+            dmg_p[rows, t_slot] += dealt
+
+        np.maximum(0.0, e_hp - dmg_e, out=e_hp)
+        np.maximum(0.0, p_hp - dmg_p, out=p_hp)
+
+    # Victory & Siege Weapon safety tally
+    e_dead = (e_hp <= 0.0).all(axis=1)
+    p_any = (p_hp > 0.0).any(axis=1)
+    if NUM_COLS <= siege_slot < NUM_SLOTS:
+        front_col = siege_slot - NUM_COLS
+        siege_safe = p_hp[:, front_col] > 0.0
+    else:
+        siege_safe = np.ones(m, dtype=bool)
+    wins = int((e_dead & p_any & siege_safe).sum())
+    siege_ok = int(siege_safe.sum())
+
+    # Permanent losses (honoring Undying never_removed & Consumable always_removed!)
+    surv = np.ceil(p_hp / np.maximum(1.0, p_uhp)[None, :]).clip(0.0, p_cnt[None, :])
+    perm = p_cnt[None, :] - surv
+    if p_never_rem.any():
+        perm[:, p_never_rem] = 0.0
+    if p_always_rem.any():
+        perm[:, p_always_rem] = p_cnt[p_always_rem]
+
+    lost_troops = perm.sum(axis=1).astype(np.float32)
+    lost_power = (perm * p_pwr[None, :]).sum(axis=1).astype(np.float32)
+    lost_gold = (perm * p_gold[None, :]).sum(axis=1).astype(np.float32)
+    return wins, siege_ok, lost_troops, lost_power, lost_gold
+
+
+def simulate_battle_monte_carlo(
+    player_grid: Sequence[Squad | None],
+    enemy_grid: Sequence[Squad | None],
+    *,
+    n_simulations: int = DEFAULT_MC_SIMULATIONS,
+    siege_slot: int = -1,
+    seed: int = 1337,
+) -> MonteCarloSummary:
+    """Run N vectorized Monte Carlo simulations (10k..1M) modeling Magic (blue) & Rare (yellow) enemy modifiers."""
+    t0 = time.perf_counter()
+    n_sims = max(1_000, min(MAX_MC_SIMULATIONS, int(n_simulations)))
+    p_grid = tuple(player_grid[:NUM_SLOTS]) + (None,) * max(0, NUM_SLOTS - len(player_grid))
+    e_grid = tuple(enemy_grid[:NUM_SLOTS]) + (None,) * max(0, NUM_SLOTS - len(enemy_grid))
+
+    p_eff = compute_side_effective(p_grid, e_grid)
+    e_eff = compute_side_effective(e_grid, p_grid)
+
+    if not e_eff:
+        return MonteCarloSummary(
+            simulations=n_sims, win_rate=(1.0 if p_eff else 0.0), siege_safe_rate=1.0,
+            ci99_half_width=0.0, expected_losses=0.0,
+            losses_p10=0, losses_p50=0, losses_p90=0,
+            lost_power_p50=0, lost_power_p90=0, lost_gold_p50=0, lost_gold_p90=0,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+    if not p_eff:
+        return MonteCarloSummary(
+            simulations=n_sims, win_rate=0.0, siege_safe_rate=0.0,
+            ci99_half_width=0.0, expected_losses=0.0,
+            losses_p10=0, losses_p50=0, losses_p90=0,
+            lost_power_p50=0, lost_power_p90=0, lost_gold_p50=0, lost_gold_p90=0,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+
+    p_cnt = np.zeros(NUM_SLOTS, dtype=np.float32)
+    p_uhp = np.ones(NUM_SLOTS, dtype=np.float32)
+    p_udps = np.zeros(NUM_SLOTS, dtype=np.float32)
+    p_pwr = np.zeros(NUM_SLOTS, dtype=np.float32)
+    p_gold = np.zeros(NUM_SLOTS, dtype=np.float32)
+    p_delay = np.zeros(NUM_SLOTS, dtype=np.float32)
+    p_orders = _MC_STD_ORDERS.copy()
+    p_unstop = np.zeros(NUM_SLOTS, dtype=bool)
+    p_daze_close = np.zeros(NUM_SLOTS, dtype=bool)
+    p_daze_dist = np.zeros(NUM_SLOTS, dtype=bool)
+    p_never_rem = np.zeros(NUM_SLOTS, dtype=bool)
+    p_always_rem = np.zeros(NUM_SLOTS, dtype=bool)
+
+    for s, ef in p_eff.items():
+        tr = ef.squad.troop
+        p_cnt[s] = float(ef.squad.count)
+        p_uhp[s] = float(ef.unit_hp)
+        p_udps[s] = float(ef.unit_dps)
+        p_pwr[s] = float(ef.squad.unit_power)
+        p_gold[s] = float(tr.effective_gold_cost)
+        if s >= NUM_COLS and not tr.can_attack_from_backline:
+            p_delay[s] = 2.0 if p_grid[s - NUM_COLS] is not None else 1.0
+        if tr.targets_backline:
+            p_orders[s] = _MC_BACK_ORDERS[s]
+        p_unstop[s] = tr.unstoppable
+        p_daze_close[s] = tr.daze_close
+        p_daze_dist[s] = tr.daze_distant
+        p_never_rem[s] = tr.never_removed
+        p_always_rem[s] = tr.always_removed
+
+    e_cnt = np.zeros(NUM_SLOTS, dtype=np.float32)
+    e_uhp = np.ones(NUM_SLOTS, dtype=np.float32)
+    e_udps = np.zeros(NUM_SLOTS, dtype=np.float32)
+    e_pwr = np.zeros(NUM_SLOTS, dtype=np.float32)
+    e_delay = np.zeros(NUM_SLOTS, dtype=np.float32)
+    e_orders = _MC_STD_ORDERS.copy()
+    e_unstop = np.zeros(NUM_SLOTS, dtype=bool)
+    e_daze_close = np.zeros(NUM_SLOTS, dtype=bool)
+    e_daze_dist = np.zeros(NUM_SLOTS, dtype=bool)
+
+    for s, ef in e_eff.items():
+        tr = ef.squad.troop
+        e_cnt[s] = float(ef.squad.count)
+        e_uhp[s] = float(ef.unit_hp)
+        e_udps[s] = float(ef.unit_dps)
+        e_pwr[s] = float(ef.squad.unit_power)
+        if s >= NUM_COLS and not tr.can_attack_from_backline:
+            e_delay[s] = 2.0 if e_grid[s - NUM_COLS] is not None else 1.0
+        if tr.targets_backline:
+            e_orders[s] = _MC_BACK_ORDERS[s]
+        e_unstop[s] = tr.unstoppable
+        e_daze_close[s] = tr.daze_close
+        e_daze_dist[s] = tr.daze_distant
+
+    p_mult = np.zeros((NUM_SLOTS, NUM_SLOTS), dtype=np.float32)
+    e_mult = np.zeros((NUM_SLOTS, NUM_SLOTS), dtype=np.float32)
+    for ps, pef in p_eff.items():
+        for es, eef in e_eff.items():
+            p_mult[ps, es] = float(damage_multiplier(pef, eef))
+            e_mult[es, ps] = float(damage_multiplier(eef, pef))
+
+    p_active_slots = tuple(sorted(p_eff.keys()))
+    e_active_slots = tuple(sorted(e_eff.keys()))
+
+    # Split across L3-cache-friendly 25k chunks (multi-threaded across CPU cores for large N >= 50k!)
+    chunk_sz = 25_000
+    chunk_sizes: list[int] = []
+    rem = n_sims
+    while rem > 0:
+        c = min(chunk_sz, rem)
+        chunk_sizes.append(c)
+        rem -= c
+
+    shared_args = (
+        p_cnt, p_uhp, p_udps, p_pwr, p_gold, p_delay, p_orders, p_mult,
+        p_unstop, p_daze_close, p_daze_dist, p_never_rem, p_always_rem,
+        e_cnt, e_uhp, e_udps, e_pwr, e_delay, e_orders, e_mult,
+        e_unstop, e_daze_close, e_daze_dist,
+        siege_slot, p_active_slots, e_active_slots,
+    )
+
+    if len(chunk_sizes) >= 2:
+        n_workers = min(len(chunk_sizes), max(2, min(8, (os.cpu_count() or 4))))
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            futs = [
+                pool.submit(_mc_chunk_worker, sz, seed + i * 7919, *shared_args)
+                for i, sz in enumerate(chunk_sizes)
+            ]
+            chunk_out = [f.result() for f in futs]
+    else:
+        chunk_out = [_mc_chunk_worker(chunk_sizes[0], seed, *shared_args)]
+
+    tot_wins = sum(r[0] for r in chunk_out)
+    tot_siege_ok = sum(r[1] for r in chunk_out)
+    all_troops = np.concatenate([r[2] for r in chunk_out])
+    all_pwr = np.concatenate([r[3] for r in chunk_out])
+    all_gold = np.concatenate([r[4] for r in chunk_out])
+
+    win_rate = tot_wins / float(n_sims)
+    siege_rate = tot_siege_ok / float(n_sims)
+    # 99% confidence half-width (Wilson / normal conservative bound)
+    ci99 = 2.576 * math.sqrt(max(0.0, win_rate * (1.0 - win_rate)) / float(n_sims))
+    if win_rate in (0.0, 1.0):
+        # Rule of three / 99% bound when 0 failures observed: ~4.6 / N
+        ci99 = min(0.05, 4.605 / float(n_sims))
+
+    t10, t50, t90 = np.percentile(all_troops, (10, 50, 90))
+    p50, p90 = np.percentile(all_pwr, (50, 90))
+    g50, g90 = np.percentile(all_gold, (50, 90))
+
+    return MonteCarloSummary(
+        simulations=n_sims,
+        win_rate=win_rate,
+        siege_safe_rate=siege_rate,
+        ci99_half_width=ci99,
+        expected_losses=float(all_troops.mean()),
+        losses_p10=int(round(float(t10))),
+        losses_p50=int(round(float(t50))),
+        losses_p90=int(round(float(t90))),
+        lost_power_p50=int(round(float(p50))),
+        lost_power_p90=int(round(float(p90))),
+        lost_gold_p50=int(round(float(g50))),
+        lost_gold_p90=int(round(float(g90))),
+        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+    )
+
+
+def _mc_rerank_score(mc: MonteCarloSummary, objective: str) -> float:
+    """Rank finalist placements by Monte Carlo robustness against Magic (blue) & Rare (yellow) enemy rolls."""
+    if objective == OBJECTIVE_MAX_WIN:
+        return mc.win_rate * 10_000_000.0 + mc.siege_safe_rate * 1_000_000.0 - mc.lost_power_p90 * 25.0 - mc.lost_power_p50 * 40.0
+    # OBJECTIVE_PRESERVE: prioritize winning + keeping Siege safe, then minimize median + worst-case 90% losses!
+    return (
+        mc.win_rate * 10_000_000.0
+        + mc.siege_safe_rate * 1_500_000.0
+        - mc.lost_gold_p50 * 6.0
+        - mc.lost_gold_p90 * 4.0
+        - mc.lost_power_p50 * 80.0
+        - mc.lost_power_p90 * 50.0
+    )
+
+
+def _apply_monte_carlo_validation(
+    best: BattleResult,
+    alternatives: tuple[BattleResult, ...],
+    e_grid: tuple[Squad | None, ...],
+    *,
+    objective: str,
+    mc_simulations: int,
+) -> tuple[BattleResult, tuple[BattleResult, ...], MonteCarloSummary | None]:
+    """Re-rank top finalist placements under randomized Magic/Rare rolls, then run full N-sim MC on the winner."""
+    if mc_simulations <= 0:
+        return best, alternatives, None
+    finalists = [best] + list(alternatives)
+    # Stage 2: screen all finalists with fast MC (up to 10k each) so the most Rare-proof layout wins!
+    if len(finalists) > 1:
+        screen_n = min(10_000, max(4_000, mc_simulations // 5))
+        scored: list[tuple[float, BattleResult]] = []
+        for cand in finalists:
+            mc_c = simulate_battle_monte_carlo(
+                cand.player_grid, e_grid, n_simulations=screen_n, siege_slot=cand.siege_slot, seed=1337
+            )
+            scored.append((_mc_rerank_score(mc_c, objective), cand))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        best = scored[0][1]
+        alternatives = tuple(c for _, c in scored[1:4])
+
+    # Stage 3: run the FULL user-configured N simulations (10,000 .. 1,000,000) on the winning placement!
+    mc_final = simulate_battle_monte_carlo(
+        best.player_grid, e_grid, n_simulations=mc_simulations, siege_slot=best.siege_slot, seed=1337
+    )
+    return best, alternatives, mc_final
+
+
+@dataclass
 class SolveReport:
-    """Solver output with best placement, baseline comparison, and search stats."""
+    """Solver output with best placement, baseline comparison, Monte Carlo stats, and search stats."""
 
     best: BattleResult
     alternatives: tuple[BattleResult, ...]
@@ -999,6 +1421,7 @@ class SolveReport:
     evaluated_total: int
     full_sims: int
     exhaustive: bool
+    monte_carlo: MonteCarloSummary | None = None
 
 
 def _best_siege_slot_for_result(res: BattleResult) -> tuple[int, float]:
@@ -1064,6 +1487,7 @@ def solve_battle(
     baseline_grid: Sequence[Squad | None] | None = None,
     allow_bench: bool = False,
     has_siege_weapon: bool = False,
+    mc_simulations: int = 0,
     top_k_prescreen: int = 160,
 ) -> SolveReport:
     """Find the optimal 2x4 placement of `player_squads` against `enemy_grid`.
@@ -1155,13 +1579,17 @@ def solve_battle(
             if sig not in seen_s:
                 seen_s.add(sig)
                 uniq.append(res)
+        best_s, alts_s, mc_s = _apply_monte_carlo_validation(
+            uniq[0], tuple(uniq[1:4]), e_grid, objective=objective, mc_simulations=mc_simulations
+        )
         return SolveReport(
-            best=uniq[0],
-            alternatives=tuple(uniq[1:4]),
+            best=best_s,
+            alternatives=alts_s,
             baseline=baseline,
             evaluated_total=eval_tot,
             full_sims=len(sim_cache),
             exhaustive=(len(subsets) == 1 and eval_tot <= 180),
+            monte_carlo=mc_s,
         )
 
     baseline = (
@@ -1245,13 +1673,17 @@ def solve_battle(
         simulate_battle(alt.player_grid, e_grid, objective=objective, build_details=True)
         for alt in top_alts
     )
+    best_final, alts_final, mc_final = _apply_monte_carlo_validation(
+        best_detailed, alts_detailed, e_grid, objective=objective, mc_simulations=mc_simulations
+    )
     return SolveReport(
-        best=best_detailed,
-        alternatives=alts_detailed,
+        best=best_final,
+        alternatives=alts_final,
         baseline=baseline,
         evaluated_total=total_count,
         full_sims=full_sims,
         exhaustive=exhaustive,
+        monte_carlo=mc_final,
     )
 
 
@@ -1388,6 +1820,7 @@ def select_best_army_from_pool(
     required_power: int = 0,
     allow_bench: bool = False,
     has_siege_weapon: bool = False,
+    mc_simulations: int = 0,
     max_squads: int = NUM_SLOTS,
 ) -> LoadoutRecommendation:
     """Choose the optimal army from Active Army + Reserves against an enemy formation.
@@ -1417,6 +1850,7 @@ def select_best_army_from_pool(
             baseline_grid=(current_army_report.best.player_grid if current_army_report else None),
             allow_bench=allow_bench,
             has_siege_weapon=has_siege_weapon,
+            mc_simulations=mc_simulations,
         )
     else:
         e_eff = compute_side_effective(e_grid, (None,) * NUM_SLOTS)
@@ -1575,7 +2009,7 @@ def select_best_army_from_pool(
             if not improved:
                 break
 
-        # Final thorough solve of the winning team (including safest Backline Siege slot!)
+        # Final thorough solve of the winning team (including safest Backline Siege slot & full N-sim MC!)
         report = solve_battle(
             best_team,
             e_grid,
@@ -1583,6 +2017,7 @@ def select_best_army_from_pool(
             baseline_grid=(current_army_report.best.player_grid if current_army_report else None),
             allow_bench=allow_bench,
             has_siege_weapon=has_siege_weapon,
+            mc_simulations=mc_simulations,
             top_k_prescreen=120,
         )
 
