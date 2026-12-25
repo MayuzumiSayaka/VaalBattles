@@ -53,12 +53,14 @@ from vb_theme import (
     hex_to_rgba,
     load_artwork,
     render_header_backdrop,
+    render_uniform_wordmark,
     styled_button,
 )
 from vb_tray import SystemTrayIcon, tray_supported
 from vb_troops import ARTWORK_REL, Troop, TroopCatalog, load_catalog, load_portrait_pil
 from vb_win32 import (
     DEFAULT_HOTKEYS,
+    DigitKeyWatcher,
     GlobalHotkeyManager,
     activate_main_window,
     capture_game_frame,
@@ -203,8 +205,8 @@ class HowToUseDialog(tk.Toplevel):
 
         self.title("How to Use VaalBattles")
         self.configure(bg=theme.bg)
-        self.geometry("620x610")
-        self.minsize(540, 520)
+        self.geometry("640x650")
+        self.minsize(560, 560)
         self.transient(parent)
         self.grab_set()
         apply_dark_titlebar(self, theme)
@@ -251,13 +253,14 @@ class HowToUseDialog(tk.Toplevel):
             ),
             (
                 "4",
-                f"Position Your Army on the Battlefield  [{hk_scan}]",
+                f"Position Your Army & Catapult on the Battlefield  [{hk_scan} / 1\u20134]",
                 "#f5c249",
                 f"Enter the battle and press [{hk_scan}] once on the Battlefield screen. VaalBattles overlays exact "
                 "2×4 positions (F1–F4 Frontline, B1–B4 Backline), buff synergy lines, a crimson \u2316 FOCUS FIRST crosshair "
-                "on the deadliest enemy squad, and automatically detects the CHECKPOINT gate lane to lock your Siege "
-                "Weapon (Catapult / Trebuchet) facing the gate while shielding it with a surviving defender. Once combat "
-                "starts, the overlay switches to a compact live Win Probability gauge as troops deplete.",
+                "on the deadliest enemy squad, and auto-detects the CHECKPOINT gate lane for your Siege Weapon. "
+                "Press [1], [2], [3], or [4] anytime during Battlefield setup to move the Catapult straight to B1, B2, "
+                "B3, or B4 and instantly re-solve your 7 troops around it. Once combat starts, the overlay switches to "
+                "a compact live Win Probability gauge as troops deplete.",
             ),
         )
 
@@ -292,7 +295,10 @@ class HowToUseDialog(tk.Toplevel):
         tips.pack(fill="x", pady=(6, 0))
         tk.Label(
             tips,
-            text=f"Hotkeys:   [{hk_scan}] Smart Scan (Reserves / Atlas Map / Battlefield)     [{hk_ov}] Hide or Show Overlay     [{hk_win}] Focus Window",
+            text=(
+                f"Hotkeys:   [{hk_scan}] Smart Scan   |   [1\u20134] Catapult to B1\u2013B4 (Battlefield)   |   "
+                f"[{hk_ov}] Hide/Show Overlay   |   [{hk_win}] Focus Window"
+            ),
             bg=theme.panel_2, fg=theme.accent_hi, font=("Segoe UI", 8, "bold"), anchor="w",
         ).pack(fill="x")
         tk.Label(
@@ -583,6 +589,7 @@ class VaalBattlesApp:
         self.hotkeys = hotkeys
         self.hotkey_mgr = GlobalHotkeyManager(self.hotkeys)
         self.hotkey_mgr.start()
+        self._digit_watcher = DigitKeyWatcher()
 
         # Build UI + load sample demo battle so the visual board is immediately alive on launch!
         self._build_ui()
@@ -592,6 +599,9 @@ class VaalBattlesApp:
         self.root.bind("<Motion>", self._on_window_motion, add="+")
         self.root.bind("<Leave>", self._on_window_leave, add="+")
         self.root.bind("<Unmap>", self._on_root_unmap, add="+")
+        for d in (1, 2, 3, 4):
+            self.root.bind(f"<Key-{d}>", lambda e, _d=d: self._on_app_digit_key(e, _d), add="+")
+            self.root.bind(f"<KP_{d}>", lambda e, _d=d: self._on_app_digit_key(e, _d), add="+")
 
         # Start native Windows system tray icon
         if tray_supported():
@@ -656,7 +666,7 @@ class VaalBattlesApp:
             return
         if self._logo_item_id is None:
             return
-        rendered = logo_with_gaze(self._logo_master, dx, dy, blink).resize((50, 50), Image.Resampling.LANCZOS)
+        rendered = logo_with_gaze(self._logo_master, dx, dy, blink).resize((54, 54), Image.Resampling.LANCZOS)
         photo = ImageTk.PhotoImage(rendered, master=self.root)
         self._logo_photo = photo
         self.header_canvas.itemconfigure(self._logo_item_id, image=photo)
@@ -665,8 +675,8 @@ class VaalBattlesApp:
         if self._eye_controller is None:
             return
         try:
-            eye_x = self.root.winfo_rootx() + 36
-            eye_y = self.root.winfo_rooty() + 33
+            eye_x = self.root.winfo_rootx() + 38
+            eye_y = self.root.winfo_rooty() + 37
             dx = event.x_root - eye_x
             dy = event.y_root - eye_y
             dist = max(120.0, (dx * dx + dy * dy) ** 0.5)
@@ -707,7 +717,7 @@ class VaalBattlesApp:
         self._logo_item_id = None
 
         # ── 1. Ornate VaalAuras-Style Header ─────────────────────────────────
-        header_h = 68
+        header_h = 74
         self.header_canvas = tk.Canvas(self.root, height=header_h, bg=t.panel, bd=0, highlightthickness=0)
         self.header_canvas.pack(fill="x")
 
@@ -727,26 +737,22 @@ class VaalBattlesApp:
 
             x_text = 18
             if self._logo_master is not None:
-                emblem = self._logo_master.resize((50, 50), Image.Resampling.LANCZOS)
+                emblem = self._logo_master.resize((54, 54), Image.Resampling.LANCZOS)
                 self._logo_photo = ImageTk.PhotoImage(emblem, master=self.root)
-                self._logo_item_id = self.header_canvas.create_image(36, header_h // 2, image=self._logo_photo)
-                x_text = 70
+                self._logo_item_id = self.header_canvas.create_image(38, header_h // 2, image=self._logo_photo)
+                x_text = 74
 
-            wm = load_artwork(t.wordmark_file)
+            wm = render_uniform_wordmark(t.wordmark_file, target_letter_h=28)
             if wm is not None:
-                wm_h = 38
-                wm_w = max(1, int(round(wm.width * wm_h / max(1, wm.height))))
-                self._wordmark_photo = ImageTk.PhotoImage(
-                    wm.resize((wm_w, wm_h), Image.Resampling.LANCZOS), master=self.root
-                )
-                self.header_canvas.create_image(x_text - 2, 23, anchor="w", image=self._wordmark_photo)
+                self._wordmark_photo = ImageTk.PhotoImage(wm, master=self.root)
+                self.header_canvas.create_image(x_text, 25, anchor="w", image=self._wordmark_photo)
             else:
                 self.header_canvas.create_text(
-                    x_text, 24, anchor="w", text="VAALBATTLES",
-                    fill=t.accent_hi, font=(t.title_font, 17, "bold"),
+                    x_text, 25, anchor="w", text="VAALBATTLES",
+                    fill=t.accent_hi, font=(t.title_font, 22, "bold"),
                 )
             self.header_canvas.create_text(
-                x_text + 2, 51, anchor="w", text="Conquerors of Wraeclast Battle Solver",
+                x_text + 2, 57, anchor="w", text="Conquerors of Wraeclast Battle Solver",
                 fill=t.muted, font=("Segoe UI", 9),
             )
 
@@ -1087,6 +1093,39 @@ class VaalBattlesApp:
         if self._locked_siege_slot() is not None and not bool(self.siege_weapon_var.get()):
             self.siege_weapon_var.set(True)
         self.run_solver()
+
+    def _set_catapult_lane(self, digit: int):
+        """Map keys 1..4 straight to Siege Weapon slot B1..B4 and immediately re-solve."""
+        if digit not in (1, 2, 3, 4) or self._busy:
+            return
+        target_label = f"B{digit}"
+        target_slot = NUM_COLS + (digit - 1)
+        if (
+            bool(self.siege_weapon_var.get())
+            and self.siege_slot_var.get() == target_label
+            and self.last_report is not None
+            and self.last_report.best.siege_slot == target_slot
+        ):
+            return
+        self.siege_weapon_var.set(True)
+        self.siege_slot_var.set(target_label)
+        self.status_var.set(f"Catapult mapped to {target_label} — re-solving around Siege Weapon...")
+        self.run_solver(show_overlay=self.overlay.visible)
+
+    def _on_app_digit_key(self, event, digit: int):
+        # Never hijack number typing inside search boxes, spinboxes, or modal dialogs
+        w = getattr(event, "widget", None)
+        if w is not None:
+            if isinstance(w, (tk.Entry, tk.Spinbox, ttk.Entry, ttk.Spinbox, tk.Text)):
+                return
+            try:
+                if w.winfo_toplevel() is not self.root:
+                    return
+            except Exception:
+                return
+        if getattr(self, "_live_battle_active", False):
+            return
+        self._set_catapult_lane(digit)
 
     def _on_option_change(self):
         self._save_prefs()
@@ -2263,6 +2302,22 @@ class VaalBattlesApp:
                         self._ui_queue.put(self._clear_live_watch_busy)
 
                 threading.Thread(target=_poll_live, daemon=True, name="vb-live-battle").start()
+
+            # Passive 1-4 catapult lane keys during Battlefield setup (never intercepts keys or runs in live combat)
+            digit_watcher = getattr(self, "_digit_watcher", None)
+            if digit_watcher is not None:
+                if (
+                    self.overlay.visible
+                    and getattr(self.overlay, "mode", None) == "battlefield"
+                    and not getattr(self, "_live_battle_active", False)
+                    and not getattr(self, "_busy", False)
+                    and is_poe2_in_foreground()
+                ):
+                    digits = digit_watcher.poll()
+                    if digits:
+                        self._set_catapult_lane(digits[-1])
+                else:
+                    digit_watcher.reset()
 
             # Automatically hide overlay (including Win32 Glow 2 cards) when user alt-tabs away from PoE2
             if self.overlay.visible and not self._overlay_manual_pin:

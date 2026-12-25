@@ -576,8 +576,8 @@ class BattlefieldOverlay:
         if 0 <= best.siege_slot < NUM_SLOTS:
             scx, scy = p_centers[best.siege_slot]
             gate_matched = (scan is not None and scan.checkpoint_box is not None and scan.gate_slot == best.siege_slot)
-            # When CHECKPOINT gate was detected on the battlefield, draw a golden line of fire straight to it!
-            if scan is not None and scan.checkpoint_box is not None:
+            # When CHECKPOINT gate matches the chosen Siege lane, draw a golden line of fire straight to it!
+            if gate_matched and scan is not None and scan.checkpoint_box is not None:
                 gx0, gy0, gx1, gy1 = scan.checkpoint_box
                 gcx = (gx0 + gx1) * 0.5
                 gcy = (gy0 + gy1) * 0.5
@@ -737,7 +737,8 @@ class BattlefieldOverlay:
             if (mc is not None and 0 <= mc.focus_slot < NUM_SLOTS and mc.focus_troop_name)
             else ""
         )
-        sub_line = f"{focus_hint}[{hk_scan}] Rescan   [{hk_hide}] Hide"
+        cat_hint = "[1\u20134] Catapult B1\u2013B4   " if 0 <= best.siege_slot < NUM_SLOTS else "[1\u20134] Siege B1\u2013B4   "
+        sub_line = f"{focus_hint}{cat_hint}[{hk_scan}] Rescan   [{hk_hide}] Hide"
         self._draw_top_hud(c, scale, title_line, sub_line, status_col)
 
     # ── Mode 2: Reserves Highlight Overlay with VaalAuras Rotating Glow 2 ────

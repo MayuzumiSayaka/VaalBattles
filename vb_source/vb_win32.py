@@ -50,6 +50,8 @@ if sys.platform == "win32":
     _USER32.RegisterHotKey.restype = wintypes.BOOL
     _USER32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
     _USER32.UnregisterHotKey.restype = wintypes.BOOL
+    _USER32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    _USER32.GetAsyncKeyState.restype = ctypes.c_short
     _USER32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     _USER32.PostThreadMessageW.restype = wintypes.BOOL
     _KERNEL32 = ctypes.windll.kernel32
@@ -331,3 +333,40 @@ class GlobalHotkeyManager:
                 _USER32.UnregisterHotKey(None, hk_id)
             except Exception:
                 pass
+
+
+class DigitKeyWatcher:
+    """Passive, non-intercepting edge detector for keys 1-4 (top row + numpad) during Battlefield setup.
+
+    Uses Win32 GetAsyncKeyState without RegisterHotKey so keys 1-4 are never swallowed from PoE2 or other apps.
+    """
+
+    _DIGIT_VKS: tuple[tuple[int, tuple[int, int]], ...] = (
+        (1, (0x31, 0x61)),
+        (2, (0x32, 0x62)),
+        (3, (0x33, 0x63)),
+        (4, (0x34, 0x64)),
+    )
+
+    def __init__(self):
+        self._prev_down: dict[int, bool] = {1: False, 2: False, 3: False, 4: False}
+
+    def reset(self):
+        for d in (1, 2, 3, 4):
+            self._prev_down[d] = False
+
+    def poll(self) -> list[int]:
+        """Return digits in 1..4 pressed since last poll (ignoring Ctrl/Alt/Shift combinations)."""
+        if _USER32 is None:
+            return []
+        # Skip modifier chords (Ctrl+1, Alt+1, Shift+1) so normal shortcuts never trigger catapult remaps
+        if any(bool(_USER32.GetAsyncKeyState(mvk) & 0x8000) for mvk in (0x10, 0x11, 0x12)):
+            self.reset()
+            return []
+        pressed: list[int] = []
+        for digit, vks in self._DIGIT_VKS:
+            down = any(bool(_USER32.GetAsyncKeyState(vk) & 0x8000) for vk in vks)
+            if down and not self._prev_down[digit]:
+                pressed.append(digit)
+            self._prev_down[digit] = down
+        return pressed

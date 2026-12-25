@@ -9,7 +9,7 @@ VaalBattles is a free, open-source battle placement solver and companion overlay
 ## Features
 
 - **Reserves & Full-Screen Atlas Map Planner (`F7`):** Open your Reserves tab and press `F7` once so VaalBattles learns your full Active Army and Reserve Troops (including Veteran and Elite ranks). Then click any map node anywhere on the Atlas and press `F7` — VaalBattles scans the full screen to find the enemy popup wherever it appears, checks Required Power and Siege Weapon requirements, picks the best squad combination, and automatically highlights recommended Reserve cards with a constantly rotating green glow (`TAKE → slot`) the moment you open your Reserves tab again.
-- **Siege Weapon (7+1) & Gate Lane Detection:** Detects `Required: Siege Weapon` on Atlas map popups and the dedicated Siege Weapon slot (Catapult / Trebuchet) on the Battlefield, automatically locates the **`CHECKPOINT`** gate label to lock the Catapult to the exact Backline lane facing the gate (`B1–B4`, with a manual `Gate` override if needed), places a surviving defender right in front of it, and optimizes your best 7 deployed squads.
+- **Siege Weapon (7+1) & Gate Lane Detection:** Detects `Required: Siege Weapon` on Atlas map popups and the dedicated Siege Weapon slot (Catapult / Trebuchet) on the Battlefield, automatically locates the **`CHECKPOINT`** gate label to lock the Catapult to the exact Backline lane facing the gate (`B1–B4`), lets you press **`1`–`4`** anytime during Battlefield setup (`1` = `B1`, `2` = `B2`, `3` = `B3`, `4` = `B4`) to remap the Catapult on the fly, places a surviving defender right in front of it, and optimizes your best 7 deployed squads.
 - **Built-In How to Use Guide:** Click **How to Use** in the app header anytime for a quick 4-step walkthrough of the Reserves → Atlas Map → Glowing Reserves → Battlefield workflow.
 - **Instant Multi-Biome Battlefield Scanning (`F7`):** Reads enemy squads across every battlefield arena, your bottom-left Roster (`I` & `II`), 1- to 5-digit troop counts, and total Army Power — including inferring hidden Enemy Back 1 units covered by the `BATTLEFIELD` banner.
 - **Full Conquerors of Wraeclast Troop Mechanics:** Includes all 77 troops, Veteran (+50%) and Elite (+100%) rank scaling, and every positional interaction — Adjacent Fire/Lightning empowerment, Endurance, Armour Breaking, Close & Distant Daze, Aligned Inspired & Siphoning Shot, Front Invigorated & Intangible, Unleashed isolation, Vampiric scaling, Ranged Block, Unholy Magic immunity, Backline targeting, Thrown Melee, and Undying / Consumable rules.
@@ -22,6 +22,7 @@ VaalBattles is a free, open-source battle placement solver and companion overlay
 ## Hotkeys
 
 - **`F7`** — Scan whichever screen is open (Reserves tab, Atlas Map node preview, or Battlefield)
+- **`1`–`4`** — During Battlefield setup, map the Catapult / Siege Weapon to Backline `B1`, `B2`, `B3`, or `B4` and instantly re-solve
 - **`F8`** — Toggle the click-through overlay on or off
 - **`F9`** — Bring the VaalBattles window to the front
 

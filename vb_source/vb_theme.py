@@ -271,6 +271,26 @@ def load_artwork(filename: str) -> Image.Image | None:
         return None
 
 
+@lru_cache(maxsize=16)
+def render_uniform_wordmark(filename: str, target_letter_h: int = 28) -> Image.Image | None:
+    """Crop transparent margins and scale every theme's wordmark to an identical visible letter height."""
+    wm = load_artwork(filename)
+    if wm is None:
+        return None
+    rgba = wm.convert("RGBA")
+    bb_any = rgba.getbbox()
+    if bb_any is None:
+        return rgba
+    trimmed = rgba.crop(bb_any)
+    # Measure solid glyph stroke height (alpha >= 96) so soft outer glows never shrink one theme vs another
+    bb_core = rgba.getchannel("A").point(lambda p: 255 if p >= 96 else 0).getbbox()
+    core_h = (bb_core[3] - bb_core[1]) if bb_core is not None else trimmed.height
+    scale = float(target_letter_h) / max(1.0, float(core_h))
+    out_w = max(1, int(round(trimmed.width * scale)))
+    out_h = max(1, int(round(trimmed.height * scale)))
+    return trimmed.resize((out_w, out_h), Image.Resampling.LANCZOS)
+
+
 def render_header_backdrop(theme: AppTheme, width: int, height: int) -> Image.Image:
     """Render a clean themed dark header backdrop stretched smoothly to (width, height)."""
     base = Image.new("RGBA", (max(1, width), max(1, height)), hex_to_rgba(theme.panel))
