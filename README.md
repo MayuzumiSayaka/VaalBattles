@@ -8,16 +8,17 @@ VaalBattles is a free, open-source battle placement solver and companion overlay
 
 ## Features
 
-- **Instant Battlefield Scanning (`F7`):** Reads enemy squads on the battlefield, your bottom-left Roster (`I` & `II`), unit counts, and total Army Power — including inferring hidden Enemy Back 1 units covered by the `BATTLEFIELD` banner.
-- **Full Conquerors of Wraeclast Troop Mechanics:** Includes all 77 troops and every positional interaction — Adjacent Fire/Lightning empowerment, Endurance, Armour Breaking, Close & Distant Daze, Aligned Inspired & Siphoning Shot, Front Invigorated & Intangible, Unleashed isolation, Vampiric scaling, Ranged Block, Unholy Magic immunity, Backline targeting, Thrown Melee, and Undying / Consumable rules.
+- **Reserves & Atlas Map Planner (`F7`):** Open your Reserves tab and press `F7` once so VaalBattles learns your full Active Army and Reserve Troops (including Veteran and Elite ranks). Then click any map node on the Atlas and press `F7` — VaalBattles picks the best 8-squad team from all your troops and automatically highlights the exact green Reserve cards to **TAKE** (and amber cards to **SWAP OUT**) the moment you open your Reserves tab again.
+- **Instant Multi-Biome Battlefield Scanning (`F7`):** Reads enemy squads across every battlefield arena, your bottom-left Roster (`I` & `II`), 1- to 5-digit troop counts, and total Army Power — including inferring hidden Enemy Back 1 units covered by the `BATTLEFIELD` banner.
+- **Full Conquerors of Wraeclast Troop Mechanics:** Includes all 77 troops, Veteran (+50%) and Elite (+100%) rank scaling, and every positional interaction — Adjacent Fire/Lightning empowerment, Endurance, Armour Breaking, Close & Distant Daze, Aligned Inspired & Siphoning Shot, Front Invigorated & Intangible, Unleashed isolation, Vampiric scaling, Ranged Block, Unholy Magic immunity, Backline targeting, Thrown Melee, and Undying / Consumable rules.
 - **Optimize for Your Goal:** Defaults to **Minimize Losses** (win while preserving the most Army Power and Gold value), with quick toggles for **Max Win Margin** and **Allow Benching**.
-- **Visual Click-Through Overlay (`F8`):** Tags every Roster card (`→ F1..B4`) and draws color-coded target portraits, buff synergy lines, counter callouts, and estimated casualties right over the Battlefield screen. Auto-hides when you alt-tab out of Path of Exile 2.
+- **Visual Click-Through Overlay (`F8`):** Highlights recommended Reserve cards in bright green, summarizes Atlas Map loadouts beside the map popup, and tags every Battlefield Roster card (`→ F1..B4`) with color-coded target portraits, buff synergy lines, counter callouts, and estimated casualties. Auto-hides when you alt-tab out of Path of Exile 2.
 - **Interactive Battle Planner (`F9`):** Click any Enemy or Roster slot inside the app window to edit counts, swap troops, compare your current layout against the recommended layout, or load a screenshot file.
 - **5 VaalAuras Themes:** Switch live between **Vaal**, **Divinity**, **Abyssal**, **Kalguuran**, and **Modern** — complete with the animated Vaal eye emblem and system tray controls.
 
 ## Hotkeys
 
-- **`F7`** — Scan your live Battlefield screen, solve the best placement, and show the overlay
+- **`F7`** — Scan whichever screen is open (Reserves tab, Atlas Map node preview, or Battlefield)
 - **`F8`** — Toggle the click-through overlay on or off
 - **`F9`** — Bring the VaalBattles window to the front
 

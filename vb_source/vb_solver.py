@@ -51,6 +51,9 @@ COL_DISTANCE_ORDER: tuple[tuple[int, ...], ...] = tuple(
 OBJECTIVE_PRESERVE = "preserve"
 OBJECTIVE_MAX_WIN = "max_win"
 
+TIER_NAMES: tuple[str, ...] = ("Regular", "Veteran", "Elite")
+TIER_MULTIPLIERS: tuple[float, ...] = (1.0, 1.5, 2.0)
+
 
 @dataclass(frozen=True)
 class Squad:
@@ -58,15 +61,38 @@ class Squad:
 
     troop: Troop
     count: int
-    roster_index: int = -1  # Optional index into player's roster tray (0..7)
+    roster_index: int = -1   # 0..7 slot in active YOUR ARMY / Battlefield roster
+    tier: int = 0            # 0 = Regular (1.0x), 1 = Veteran (+50%), 2 = Elite (+100%)
+    source: str = "army"     # "army" or "reserve"
+    reserve_index: int = -1  # 0..31 slot index in RESERVE TROOPS grid when source == "reserve"
+
+    @property
+    def tier_mult(self) -> float:
+        return TIER_MULTIPLIERS[self.tier] if 0 <= self.tier < len(TIER_MULTIPLIERS) else 1.0
+
+    @property
+    def unit_power(self) -> float:
+        return self.troop.power * self.tier_mult
 
     @property
     def total_power(self) -> int:
-        return self.troop.power * max(0, self.count)
+        return int(round(self.troop.power * self.tier_mult * max(0, self.count)))
 
     @property
     def total_gold(self) -> int:
         return self.troop.effective_gold_cost * max(0, self.count)
+
+    @property
+    def display_name(self) -> str:
+        if self.tier == 1:
+            return f"Veteran {self.troop.name}"
+        if self.tier == 2:
+            return f"Elite {self.troop.name}"
+        return self.troop.name
+
+    @property
+    def tier_short(self) -> str:
+        return "" if self.tier <= 0 else ("V" if self.tier == 1 else "E")
 
 
 @dataclass
@@ -229,11 +255,17 @@ def compute_side_effective(
             ):
                 debuffs.append("Dazed (Distant)")
 
-        unit_dps = tr.damage * dmg_mult * (2.0 if tr.hits_twice else 1.0)
+        tier_m = sq.tier_mult
+        if sq.tier == 1:
+            buffs.append("Veteran (+50%)")
+        elif sq.tier == 2:
+            buffs.append("Elite (+100%)")
+
+        unit_dps = tr.damage * tier_m * dmg_mult * (2.0 if tr.hits_twice else 1.0)
         result[slot] = EffectiveSquad(
             slot=slot,
             squad=sq,
-            unit_hp=max(1.0, tr.life * hp_mult),
+            unit_hp=max(1.0, tr.life * tier_m * hp_mult),
             unit_dps=max(0.0, unit_dps),
             elements=tuple(elements),
             intangible=intangible,
@@ -577,10 +609,10 @@ def simulate_battle(
             perm_loss = sq.count
         else:
             perm_loss = sq.count - surv
-        lost_p = perm_loss * tr.power
+        lost_p = int(round(perm_loss * sq.unit_power))
         lost_g = perm_loss * tr.effective_gold_cost
         p_init_pow += sq.total_power
-        p_surv_pow += (sq.count - perm_loss) * tr.power
+        p_surv_pow += int(round((sq.count - perm_loss) * sq.unit_power))
         p_lost_pow += lost_p
         p_lost_gold += lost_g
         p_init_cnt += sq.count
@@ -609,7 +641,7 @@ def simulate_battle(
         surv = int(math.ceil(e_hp[s] / ef.unit_hp)) if e_hp[s] > 1e-6 else 0
         surv = min(sq.count, max(0, surv))
         e_init_pow += sq.total_power
-        e_surv_pow += surv * tr.power
+        e_surv_pow += int(round(surv * sq.unit_power))
         if build_details:
             e_outcomes[s] = SlotOutcome(
                 slot=s,
@@ -617,7 +649,7 @@ def simulate_battle(
                 initial_count=sq.count,
                 surviving_count=surv,
                 permanent_losses=sq.count - surv,
-                lost_power=(sq.count - surv) * tr.power,
+                lost_power=int(round((sq.count - surv) * sq.unit_power)),
                 lost_gold=(sq.count - surv) * tr.effective_gold_cost,
                 damage_dealt=e_dmg_done[s],
                 buff_notes=tuple(ef.buff_notes),
@@ -765,8 +797,8 @@ def _fast_static_prescore(
             if tr.is_melee and adj_ltng:
                 buff_cnt += 1
 
-            p_hp_tot = tr.life * hp_mult * sq.count
-            p_dps_tot = tr.damage * dmg_mult * (2.0 if tr.hits_twice else 1.0) * sq.count
+            p_hp_tot = tr.life * sq.tier_mult * hp_mult * sq.count
+            p_dps_tot = tr.damage * sq.tier_mult * dmg_mult * (2.0 if tr.hits_twice else 1.0) * sq.count
             if row == 1 and not tr.can_attack_from_backline:
                 p_dps_tot *= 0.65
             if row == 0 and tr.is_ranged and ef is not None:
@@ -877,7 +909,7 @@ def _unique_grid_permutations(squads: Sequence[Squad]) -> Iterable[tuple[Squad |
 
     # Canonical key for symmetry pruning
     keys = [
-        None if sq is None else (sq.troop.id, sq.count)
+        None if sq is None else (sq.troop.id, sq.count, sq.tier)
         for sq in items
     ]
     seen: set[tuple] = set()
@@ -898,7 +930,7 @@ def _local_polish(
     """Run full 2-opt swap + 3-cycle local search in the exact simulator until convergence."""
 
     def eval_grid(g: tuple[Squad | None, ...]) -> BattleResult:
-        sig = tuple(None if sq is None else (sq.troop.id, sq.count) for sq in g)
+        sig = tuple(None if sq is None else (sq.troop.id, sq.count, sq.tier) for sq in g)
         cached = sim_cache.get(sig)
         if cached is not None:
             return cached
@@ -916,7 +948,13 @@ def _local_polish(
             for j in range(i + 1, NUM_SLOTS):
                 if cur[i] is None and cur[j] is None:
                     continue
-                if cur[i] is not None and cur[j] is not None and cur[i].troop.id == cur[j].troop.id and cur[i].count == cur[j].count:
+                if (
+                    cur[i] is not None
+                    and cur[j] is not None
+                    and cur[i].troop.id == cur[j].troop.id
+                    and cur[i].count == cur[j].count
+                    and cur[i].tier == cur[j].tier
+                ):
                     continue
                 cur[i], cur[j] = cur[j], cur[i]
                 cand = eval_grid(tuple(cur))
@@ -1019,7 +1057,7 @@ def solve_battle(
         # Stage 2: full tick simulation on top candidates
         sim_results: list[BattleResult] = []
         for g in cand_grids:
-            sig = tuple(None if sq is None else (sq.troop.id, sq.count) for sq in g)
+            sig = tuple(None if sq is None else (sq.troop.id, sq.count, sq.tier) for sq in g)
             if sig not in sim_cache:
                 sim_cache[sig] = simulate_battle(g, e_grid, objective=objective, build_details=False)
             sim_results.append(sim_cache[sig])
@@ -1031,7 +1069,7 @@ def solve_battle(
         seen_polished: set[tuple] = set()
         for seed in sim_results[:8]:
             opt = _local_polish(seed.player_grid, e_grid, objective, sim_cache)
-            sig = tuple(None if sq is None else (sq.troop.id, sq.count) for sq in opt.player_grid)
+            sig = tuple(None if sq is None else (sq.troop.id, sq.count, sq.tier) for sq in opt.player_grid)
             if sig not in seen_polished:
                 seen_polished.add(sig)
                 polished.append(opt)
@@ -1045,7 +1083,7 @@ def solve_battle(
                 benched = list(cur_best_grid)
                 benched[drop_slot] = None
                 opt_b = _local_polish(tuple(benched), e_grid, objective, sim_cache)
-                sig = tuple(None if sq is None else (sq.troop.id, sq.count) for sq in opt_b.player_grid)
+                sig = tuple(None if sq is None else (sq.troop.id, sq.count, sq.tier) for sq in opt_b.player_grid)
                 if sig not in seen_polished:
                     seen_polished.add(sig)
                     polished.append(opt_b)
@@ -1069,4 +1107,355 @@ def solve_battle(
         evaluated_total=total_count,
         full_sims=full_sims,
         exhaustive=exhaustive,
+    )
+
+
+@dataclass
+class LoadoutRecommendation:
+    """Optimal 8-squad army selected from the player's full Active Army + Reserves pool."""
+
+    report: SolveReport
+    required_power: int
+    selected_power: int
+    meets_required_power: bool
+    keep_army: dict[int, int]         # active army roster_index -> target battlefield slot (0..7)
+    swap_out_army: tuple[int, ...]    # active army roster_indices to bench into Reserves
+    take_reserves: dict[int, int]     # reserve_index -> target battlefield slot (0..7)
+    reserve_to_army_slot: dict[int, int]  # reserve_index -> suggested YOUR ARMY slot to place it into
+    current_army_report: SolveReport | None = None
+    pool_size: int = 0
+
+
+def _squad_pool_score(sq: Squad, e_eff: dict[int, EffectiveSquad]) -> float:
+    """Heuristic single-squad value against an enemy formation for seeding reserve selection."""
+    tr = sq.troop
+    power = float(sq.total_power)
+    if power <= 0.0:
+        return 0.0
+    if not e_eff:
+        return power
+
+    # Average offensive & defensive efficiency across all enemies weighted by enemy power
+    e_total_p = sum(ef.squad.total_power for ef in e_eff.values()) or 1
+    dummy_eff = EffectiveSquad(
+        slot=0,
+        squad=sq,
+        unit_hp=max(1.0, tr.life * sq.tier_mult),
+        unit_dps=max(0.0, tr.damage * sq.tier_mult * (2.0 if tr.hits_twice else 1.0)),
+        elements=tuple(
+            [e for e, f in (("fire", tr.dmg_fire), ("cold", tr.dmg_cold), ("lightning", tr.dmg_lightning)) if f]
+            or ["physical"]
+        ),
+        intangible=tr.intangible,
+        block_broken=False,
+    )
+    out_w = 0.0
+    in_w = 0.0
+    for ef in e_eff.values():
+        w = ef.squad.total_power / e_total_p
+        out_w += w * damage_multiplier(dummy_eff, ef)
+        in_w += w * damage_multiplier(ef, dummy_eff)
+
+    # Reward strong counters and tankiness against this enemy army
+    matchup_factor = (0.45 + 0.55 * min(3.0, out_w)) / (0.35 + 0.65 * max(0.15, in_w))
+
+    # Bonus for high-leverage army-wide / positional support auras & disruption
+    aura_bonus = 0.0
+    if tr.aura_invigorated or tr.aura_inspired or tr.aura_endurance or tr.aura_intangible:
+        aura_bonus += 0.28
+    if tr.empower_fire and any(ef.squad.troop.vuln_fire for ef in e_eff.values()):
+        aura_bonus += 0.35
+    if tr.empower_lightning and any(ef.squad.troop.vuln_lightning for ef in e_eff.values()):
+        aura_bonus += 0.35
+    if tr.aura_no_block and any(ef.squad.troop.blocks_ranged for ef in e_eff.values()):
+        aura_bonus += 0.45
+    if tr.aura_siphon:
+        aura_bonus += 0.35
+    if (tr.daze_close or tr.daze_distant) and any(not ef.squad.troop.unstoppable for ef in e_eff.values()):
+        aura_bonus += 0.30
+    if tr.never_removed:
+        aura_bonus += 0.20
+
+    # Small scaling boost so elite support units with moderate counts still enter the candidate shortlist
+    return power * (matchup_factor + aura_bonus) + (aura_bonus * 2500.0)
+
+
+def _arrange_seed_grid(team: Sequence[Squad]) -> tuple[Squad | None, ...]:
+    """Quickly place up to 8 squads into sensible Front (melee) / Back (ranged) slots."""
+    melee = sorted([s for s in team if not s.troop.can_attack_from_backline], key=lambda s: s.total_power, reverse=True)
+    ranged = sorted([s for s in team if s.troop.can_attack_from_backline], key=lambda s: s.total_power, reverse=True)
+    grid: list[Squad | None] = [None] * NUM_SLOTS
+    # Place melee in Front 0..3 first, ranged in Back 4..7 first, then overflow cleanly
+    f_idx = 0
+    b_idx = NUM_COLS
+    for sq in melee:
+        if f_idx < NUM_COLS:
+            grid[f_idx] = sq
+            f_idx += 1
+        elif b_idx < NUM_SLOTS:
+            grid[b_idx] = sq
+            b_idx += 1
+    for sq in ranged:
+        if b_idx < NUM_SLOTS:
+            grid[b_idx] = sq
+            b_idx += 1
+        elif f_idx < NUM_COLS:
+            grid[f_idx] = sq
+            f_idx += 1
+    return tuple(grid)
+
+
+def _enforce_required_power(
+    team: list[Squad],
+    pool: Sequence[Squad],
+    required_power: int,
+    max_squads: int,
+) -> list[Squad]:
+    """Upgrade lowest-power slots with unused higher-power pool squads until required_power is met."""
+    if required_power <= 0:
+        return team
+    chosen = list(team[:max_squads])
+    used_ids = {id(s) for s in chosen}
+    unused_by_pwr = sorted([s for s in pool if id(s) not in used_ids], key=lambda s: s.total_power, reverse=True)
+
+    # First fill any empty slots if under max_squads
+    while len(chosen) < max_squads and unused_by_pwr and sum(s.total_power for s in chosen) < required_power:
+        nxt = unused_by_pwr.pop(0)
+        chosen.append(nxt)
+
+    # Then swap weakest chosen squad for strongest unused squad until power target met
+    while unused_by_pwr and sum(s.total_power for s in chosen) < required_power:
+        weakest_idx = min(range(len(chosen)), key=lambda i: chosen[i].total_power)
+        strongest = unused_by_pwr[0]
+        if strongest.total_power <= chosen[weakest_idx].total_power:
+            break
+        chosen[weakest_idx] = unused_by_pwr.pop(0)
+    return chosen
+
+
+def select_best_army_from_pool(
+    pool_squads: Sequence[Squad],
+    enemy_grid: Sequence[Squad | None],
+    *,
+    objective: str = OBJECTIVE_PRESERVE,
+    required_power: int = 0,
+    allow_bench: bool = False,
+    max_squads: int = NUM_SLOTS,
+) -> LoadoutRecommendation:
+    """Choose the optimal <=8-squad army from Active Army + Reserves against an enemy formation."""
+    e_grid = tuple(enemy_grid[:NUM_SLOTS]) + (None,) * max(0, NUM_SLOTS - len(enemy_grid))
+    pool = [sq for sq in pool_squads if sq is not None and sq.count > 0]
+    active_army = [sq for sq in pool if sq.source == "army" and 0 <= sq.roster_index < NUM_SLOTS]
+
+    # Evaluate current active army alone as baseline comparison (so user sees the gain from Reserves!)
+    current_army_report: SolveReport | None = None
+    if active_army:
+        current_army_report = solve_battle(
+            active_army, e_grid, objective=objective, allow_bench=allow_bench, top_k_prescreen=60
+        )
+
+    if len(pool) <= max_squads:
+        chosen_team = list(pool)
+        report = solve_battle(
+            chosen_team,
+            e_grid,
+            objective=objective,
+            baseline_grid=(current_army_report.best.player_grid if current_army_report else None),
+            allow_bench=allow_bench,
+        )
+    else:
+        e_eff = compute_side_effective(e_grid, (None,) * NUM_SLOTS)
+        # Check whether ANY 8-squad subset of pool can satisfy required_power
+        top_power_pool = sorted(pool, key=lambda s: s.total_power, reverse=True)
+        max_possible_power = sum(s.total_power for s in top_power_pool[:max_squads])
+        enforce_req = required_power > 0 and max_possible_power >= required_power
+
+        # Rank all pool squads by counter-adjusted score
+        scored_pool = sorted(pool, key=lambda s: _squad_pool_score(s, e_eff), reverse=True)
+
+        # Build diverse seed rosters of size <= max_squads
+        seeds: list[list[Squad]] = []
+        if active_army:
+            base_seed = list(active_army)
+            if len(base_seed) < max_squads:
+                used = {id(s) for s in base_seed}
+                for sq in scored_pool:
+                    if id(sq) not in used:
+                        base_seed.append(sq)
+                        used.add(id(sq))
+                        if len(base_seed) >= max_squads:
+                            break
+            seeds.append(base_seed)
+
+        # Seed 2: Top-8 counter-weighted score
+        seeds.append(scored_pool[:max_squads])
+        # Seed 3: Top-8 raw power
+        seeds.append(top_power_pool[:max_squads])
+        # Seed 4: Balanced 4 melee + 4 ranged/support by counter score
+        melee_c = [s for s in scored_pool if not s.troop.can_attack_from_backline]
+        ranged_c = [s for s in scored_pool if s.troop.can_attack_from_backline]
+        bal = melee_c[:4] + ranged_c[:4]
+        used_bal = {id(s) for s in bal}
+        for sq in scored_pool:
+            if len(bal) >= max_squads:
+                break
+            if id(sq) not in used_bal:
+                bal.append(sq)
+                used_bal.add(id(sq))
+        seeds.append(bal[:max_squads])
+
+        sim_cache: dict[tuple, BattleResult] = {}
+
+        def _fast_eval(g: tuple[Squad | None, ...]) -> BattleResult:
+            sig = tuple(None if sq is None else (sq.troop.id, sq.count, sq.tier) for sq in g)
+            cached = sim_cache.get(sig)
+            if cached is not None:
+                return cached
+            res = simulate_battle(g, e_grid, objective=objective, dt=1.0, max_ticks=60, build_details=False)
+            sim_cache[sig] = res
+            return res
+
+        def _fast_2opt(start_g: tuple[Squad | None, ...]) -> BattleResult:
+            """Fast pairwise 2-opt polish using dt=1.0 (10x faster than full 3-cycle polish for pool screening)."""
+            b = _fast_eval(start_g)
+            for _ in range(4):
+                imp = False
+                cur = list(b.player_grid)
+                for i in range(NUM_SLOTS):
+                    for j in range(i + 1, NUM_SLOTS):
+                        if cur[i] is None and cur[j] is None:
+                            continue
+                        cur[i], cur[j] = cur[j], cur[i]
+                        cand = _fast_eval(tuple(cur))
+                        cur[i], cur[j] = cur[j], cur[i]
+                        if cand.score > b.score + 1e-6:
+                            b = cand
+                            imp = True
+                if not imp:
+                    break
+            return b
+
+        def _team_rank_score(res: BattleResult, team: Sequence[Squad]) -> float:
+            # Tiny bonus (+0.5 per kept active-army card) avoids pointless swaps on exact ties
+            keep_n = sum(1 for sq in team if sq.source == "army")
+            pwr = sum(sq.total_power for sq in team)
+            req_pen = -1e12 if (enforce_req and pwr < required_power) else 0.0
+            return res.score + keep_n * 0.5 + req_pen
+
+        # Evaluate each seed via fast 2-opt polish
+        best_res: BattleResult | None = None
+        best_team: list[Squad] = []
+        best_rank = -1e18
+
+        for raw_seed in seeds:
+            team = _enforce_required_power(raw_seed, pool, required_power if enforce_req else 0, max_squads)
+            seed_grid = (
+                current_army_report.best.player_grid
+                if (current_army_report is not None and raw_seed is seeds[0] and len(active_army) == len(team))
+                else _arrange_seed_grid(team)
+            )
+            opt = _fast_2opt(seed_grid)
+            rk = _team_rank_score(opt, team)
+            if rk > best_rank:
+                best_rank = rk
+                best_res = opt
+                best_team = [sq for sq in opt.player_grid if sq is not None]
+
+        # Build shortlist of promising reserve/pool candidates for swap refinement
+        shortlist: list[Squad] = []
+        seen_ids: set[int] = set()
+        for src_list in (scored_pool[:16], top_power_pool[:12], active_army):
+            for sq in src_list:
+                if id(sq) not in seen_ids:
+                    seen_ids.add(id(sq))
+                    shortlist.append(sq)
+
+        # Iterative 1-swap pool improvement: direct-eval all 8 slots first, then 2-opt only on top improving slots!
+        assert best_res is not None
+        for _pass in range(3):
+            improved = False
+            cur_grid = list(best_res.player_grid)
+            cur_ids = {id(sq) for sq in cur_grid if sq is not None}
+            cur_pwr = sum(sq.total_power for sq in cur_grid if sq is not None)
+
+            for cand in shortlist:
+                if id(cand) in cur_ids:
+                    continue
+                # Quick 1-sim check across all 8 replacement slots to find best 2 candidate slots
+                slot_trials: list[tuple[float, int, tuple[Squad | None, ...]]] = []
+                for slot in range(NUM_SLOTS):
+                    old_sq = cur_grid[slot]
+                    new_pwr = cur_pwr - (old_sq.total_power if old_sq is not None else 0) + cand.total_power
+                    if enforce_req and new_pwr < required_power:
+                        continue
+                    trial_grid = list(cur_grid)
+                    trial_grid[slot] = cand
+                    tg = tuple(trial_grid)
+                    r0 = _fast_eval(tg)
+                    slot_trials.append((r0.score, slot, tg))
+                if not slot_trials:
+                    continue
+                slot_trials.sort(key=lambda x: x[0], reverse=True)
+                # Polish only top 2 slots (1 preferred-row slot + 1 best raw slot)
+                for _sc0, _slot, tg in slot_trials[:2]:
+                    opt = _fast_2opt(tg)
+                    trial_team = [sq for sq in opt.player_grid if sq is not None]
+                    rk = _team_rank_score(opt, trial_team)
+                    if rk > best_rank + 1e-6:
+                        best_rank = rk
+                        best_res = opt
+                        best_team = trial_team
+                        cur_grid = list(best_res.player_grid)
+                        cur_ids = {id(sq) for sq in cur_grid if sq is not None}
+                        cur_pwr = sum(sq.total_power for sq in cur_grid if sq is not None)
+                        improved = True
+                        break
+            if not improved:
+                break
+
+        # Final thorough solve of the winning <=8-squad team for full tactical breakdown & alternatives
+        report = solve_battle(
+            best_team,
+            e_grid,
+            objective=objective,
+            baseline_grid=(current_army_report.best.player_grid if current_army_report else None),
+            allow_bench=allow_bench,
+            top_k_prescreen=120,
+        )
+
+    # Map winning placement back to YOUR ARMY (KEEP / SWAP OUT) and RESERVE TROOPS (TAKE)
+    keep_army: dict[int, int] = {}
+    take_reserves: dict[int, int] = {}
+    selected_power = 0
+    for slot, sq in enumerate(report.best.player_grid):
+        if sq is None:
+            continue
+        selected_power += sq.total_power
+        if sq.source == "army" and 0 <= sq.roster_index < NUM_SLOTS:
+            keep_army[sq.roster_index] = slot
+        elif sq.source == "reserve" and sq.reserve_index >= 0:
+            take_reserves[sq.reserve_index] = slot
+
+    active_indices = sorted({sq.roster_index for sq in active_army})
+    swap_out_army = tuple(i for i in active_indices if i not in keep_army)
+
+    # Pair each Reserve squad to take with a free/swapped-out YOUR ARMY slot
+    free_army_slots = list(swap_out_army) + [
+        i for i in range(NUM_SLOTS) if i not in keep_army and i not in swap_out_army
+    ]
+    reserve_to_army_slot: dict[int, int] = {}
+    for res_idx, free_slot in zip(sorted(take_reserves.keys()), free_army_slots):
+        reserve_to_army_slot[res_idx] = free_slot
+
+    return LoadoutRecommendation(
+        report=report,
+        required_power=required_power,
+        selected_power=selected_power,
+        meets_required_power=(required_power <= 0 or selected_power >= required_power),
+        keep_army=keep_army,
+        swap_out_army=swap_out_army,
+        take_reserves=take_reserves,
+        reserve_to_army_slot=reserve_to_army_slot,
+        current_army_report=current_army_report,
+        pool_size=len(pool),
     )

@@ -22,6 +22,7 @@ from vb_solver import (
     ADJACENT_SLOTS,
     ALIGNED_SLOTS,
     BattleResult,
+    LoadoutRecommendation,
     NUM_COLS,
     NUM_SLOTS,
     OBJECTIVE_MAX_WIN,
@@ -31,6 +32,7 @@ from vb_solver import (
     SolveReport,
     Squad,
     damage_multiplier,
+    select_best_army_from_pool,
     solve_battle,
 )
 from vb_theme import (
@@ -82,6 +84,7 @@ def _load_settings() -> dict:
         "allow_bench": False,
         "auto_show_overlay_on_scan": True,
         "hotkeys": dict(DEFAULT_HOTKEYS),
+        "saved_pool": [],
     }
     if not path.exists():
         return defaults
@@ -92,6 +95,45 @@ def _load_settings() -> dict:
     except Exception:
         pass
     return defaults
+
+
+def _serialize_pool(pool: list[Squad]) -> list[dict]:
+    return [
+        {
+            "troop_id": sq.troop.id,
+            "count": int(sq.count),
+            "tier": int(sq.tier),
+            "source": str(sq.source),
+            "roster_index": int(sq.roster_index),
+            "reserve_index": int(sq.reserve_index),
+        }
+        for sq in pool
+        if sq is not None and sq.count > 0
+    ]
+
+
+def _deserialize_pool(raw_list, catalog: TroopCatalog) -> list[Squad]:
+    if not isinstance(raw_list, list):
+        return []
+    out: list[Squad] = []
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        tr = catalog.by_id.get(str(item.get("troop_id", "")))
+        if tr is None:
+            continue
+        try:
+            cnt = int(item.get("count", 0))
+            tier = int(item.get("tier", 0))
+            r_idx = int(item.get("roster_index", -1))
+            res_idx = int(item.get("reserve_index", -1))
+        except (TypeError, ValueError):
+            continue
+        if cnt <= 0:
+            continue
+        src = "reserve" if item.get("source") == "reserve" else "army"
+        out.append(Squad(troop=tr, count=cnt, roster_index=r_idx, tier=tier, source=src, reserve_index=res_idx))
+    return out
 
 
 def _save_settings(data: dict):
@@ -297,12 +339,20 @@ class VaalBattlesApp:
         self.roster: list[Squad | None] = [None] * NUM_SLOTS
         self.enemy_grid: list[Squad | None] = [None] * NUM_SLOTS
         self.current_player_grid: list[Squad | None] = [None] * NUM_SLOTS
+        self.saved_pool: list[Squad] = _deserialize_pool(self.settings.get("saved_pool"), self.catalog)
         self.last_scan: ScanResult | None = None
         self.last_monitor: dict[str, int] | None = None
         self.last_report: SolveReport | None = None
+        self.last_loadout: LoadoutRecommendation | None = None
+        self.last_required_power: int = 0
+        self._last_screen_was_atlas: bool = False
         self.last_solve_ms: float = 0.0
         self.view_mode: str = "optimal"  # "optimal" or "current"
         self._busy = False
+        self._watch_reserves_overlay = False
+        self._reserves_watch_busy = False
+        self._reserves_screen_open = False
+        self._last_reserves_poll_ts = 0.0
         self._ui_queue: queue.Queue = queue.Queue()
         self._canvas_photos: list[ImageTk.PhotoImage] = []
         self._roster_photos: list[ImageTk.PhotoImage] = []
@@ -320,7 +370,13 @@ class VaalBattlesApp:
         self.objective_var = tk.StringVar(value=self.settings.get("objective", OBJECTIVE_PRESERVE))
         self.allow_bench_var = tk.BooleanVar(value=bool(self.settings.get("allow_bench", False)))
         self.auto_overlay_var = tk.BooleanVar(value=bool(self.settings.get("auto_show_overlay_on_scan", True)))
-        self.status_var = tk.StringVar(value="Ready — press F7 on PoE2's Battlefield screen or click Load Sample Battle.")
+        res_n = sum(1 for s in self.saved_pool if s.source == "reserve")
+        init_hint = (
+            f"Ready ({res_n} Reserves saved) — press F7 on an Atlas Map, Reserves, or Battlefield screen."
+            if res_n > 0
+            else "Ready — press F7 on your Reserves tab to save troops, then F7 on an Atlas Map or Battlefield."
+        )
+        self.status_var = tk.StringVar(value=init_hint)
 
         # Configure main window
         self.root.title(f"VaalBattles v{APP_VERSION} — Conquerors of Wraeclast Battle Solver")
@@ -595,11 +651,23 @@ class VaalBattlesApp:
         rhdr = tk.Frame(roster_card, bg=t.panel_2, padx=10, pady=5)
         rhdr.pack(fill="x")
         tk.Label(
-            rhdr, text=f"{t.section_glyph}  YOUR ROSTER (I & II)",
+            rhdr, text=f"{t.section_glyph}  YOUR ARMY & RESERVES",
             bg=t.panel_2, fg=t.accent_hi, font=(t.title_font, 10, "bold"),
         ).pack(side="left")
         self.roster_power_lbl = tk.Label(rhdr, text="Power: 0", bg=t.panel_2, fg=t.gold, font=("Segoe UI", 9, "bold"))
         self.roster_power_lbl.pack(side="right")
+
+        res_strip = tk.Frame(roster_card, bg=t.panel_3, padx=10, pady=4)
+        res_strip.pack(fill="x")
+        self.reserves_badge_lbl = tk.Label(
+            res_strip, text="Reserves: Not scanned (F7 on Reserves tab)",
+            bg=t.panel_3, fg=t.muted, font=("Segoe UI", 8, "bold"),
+        )
+        self.reserves_badge_lbl.pack(side="left")
+        self.btn_highlight_reserves = styled_button(
+            res_strip, "Highlight Reserves", self._preview_reserves_overlay, t, padx=8, pady=2, font_size=7,
+        )
+        self.btn_highlight_reserves.pack(side="right")
 
         self.roster_grid_frame = tk.Frame(roster_card, bg=t.panel, padx=8, pady=8)
         self.roster_grid_frame.pack(fill="x")
@@ -649,6 +717,7 @@ class VaalBattlesApp:
         self.settings["objective"] = self.objective_var.get()
         self.settings["allow_bench"] = bool(self.allow_bench_var.get())
         self.settings["auto_show_overlay_on_scan"] = bool(self.auto_overlay_var.get())
+        self.settings["saved_pool"] = _serialize_pool(self.saved_pool)
         _save_settings(self.settings)
 
     def _on_theme_change(self, name: str):
@@ -695,9 +764,13 @@ class VaalBattlesApp:
         self.current_player_grid = [None] * NUM_SLOTS
         self.last_scan = None
         self.last_report = None
+        self.last_loadout = None
+        self.last_required_power = 0
+        self._last_screen_was_atlas = False
+        self._watch_reserves_overlay = False
         self.overlay.hide()
         self._update_overlay_button()
-        self.status_var.set("Board cleared — click any slot to add troops or press F7 on PoE2's Battlefield screen.")
+        self.status_var.set("Board cleared — press F7 on Reserves, Atlas Map, or Battlefield in PoE2.")
         self._render_all()
 
     def _load_sample_battle(self, *, solve_now: bool = True):
@@ -736,6 +809,10 @@ class VaalBattlesApp:
             _sq("Azak Shaman", 48, 0),
         ]
         self.last_scan = None
+        self.last_loadout = None
+        self.last_required_power = 0
+        self._last_screen_was_atlas = False
+        self._watch_reserves_overlay = False
         self.view_mode = "optimal"
         if solve_now:
             self.run_solver()
@@ -748,9 +825,8 @@ class VaalBattlesApp:
         if self._busy:
             return
         self._busy = True
-        self.status_var.set("Capturing PoE2 screen & reading Battlefield troops...")
+        self.status_var.set("Capturing PoE2 screen (Reserves, Atlas Map, or Battlefield)...")
         self.root.update_idletasks()
-        # Temporarily hide our overlay for 1 frame so we never scan our own badges!
         was_visible = self.overlay.visible
         if was_visible:
             self.overlay.hide()
@@ -772,7 +848,7 @@ class VaalBattlesApp:
         if self._busy:
             return
         path = filedialog.askopenfilename(
-            title="Select a Path of Exile 2 Battlefield Screenshot",
+            title="Select a Path of Exile 2 Battlefield, Reserves, or Atlas Map Screenshot",
             filetypes=[("Image files", "*.png *.jpg *.jpeg *.webp *.bmp"), ("All files", "*.*")],
         )
         if not path:
@@ -801,30 +877,199 @@ class VaalBattlesApp:
         if monitor is not None:
             self.last_monitor = monitor
 
-        if not scan.battlefield_detected:
+        # ── 1. Reserves / Army Management Screen ─────────────────────────────
+        if scan.screen_type == "reserves":
+            self.saved_pool = scan.full_pool_squads()
+            self._save_prefs()
+            self.roster = [None] * NUM_SLOTS
+            for idx, det in scan.roster_slots.items():
+                if 0 <= idx < NUM_SLOTS:
+                    self.roster[idx] = Squad(
+                        troop=det.troop, count=det.count, roster_index=idx, tier=det.tier, source="army"
+                    )
+            active_n = len(scan.roster_slots)
+            res_n = len(scan.reserve_slots)
+
+            # If user already scanned an Atlas Map node, immediately recompute & highlight Reserves to take!
+            if self._last_screen_was_atlas and any(self.enemy_grid):
+                self._reserves_screen_open = True
+                self._run_pool_solver(
+                    show_overlay=show_overlay,
+                    scan_time_s=scan_s,
+                    overlay_mode="reserves_highlight",
+                )
+                return
+
             self.status_var.set(
-                f"No Battlefield screen detected ({scan_s:.2f}s). Open the PoE2 Battlefield war-screen and press {self.hotkeys['scan']}."
+                f"Saved {active_n} Active + {res_n} Reserves ({scan_s:.2f}s). Click an Atlas Map node & press {self.hotkeys['scan']}!"
+            )
+            self._render_all()
+            if show_overlay:
+                mon = self.last_monitor or get_poe2_monitor_rect()
+                self.last_monitor = mon
+                self._overlay_manual_pin = not is_poe2_in_foreground()
+                self.overlay.render_reserves_saved(active_n, res_n, mon, hotkeys=self.hotkeys)
+                self._update_overlay_button()
+            return
+
+        # ── 2. Atlas Map Node Preview Screen ─────────────────────────────────
+        if scan.screen_type == "atlas_map":
+            self.enemy_grid = scan.enemy_grid()
+            self.current_player_grid = [None] * NUM_SLOTS
+            self.last_required_power = scan.required_power or 0
+            self._last_screen_was_atlas = True
+            self._reserves_screen_open = False
+            self.view_mode = "optimal"
+            self.btn_view_toggle.configure(text="Viewing: Optimal")
+            self._run_pool_solver(
+                show_overlay=show_overlay,
+                scan_time_s=scan_s,
+                overlay_mode="atlas_map",
             )
             return
 
-        # Populate enemy grid, player grid, and roster tray
+        # ── 3. Live Battlefield Screen ───────────────────────────────────────
+        if not scan.battlefield_detected:
+            self.status_var.set(
+                f"No Battlefield, Reserves, or Atlas Map screen detected ({scan_s:.2f}s). Open one in PoE2 and press {self.hotkeys['scan']}."
+            )
+            return
+
+        self._last_screen_was_atlas = False
+        self._watch_reserves_overlay = False
+        self.last_loadout = None
+        self.last_required_power = 0
+
         self.enemy_grid = scan.enemy_grid()
         self.current_player_grid = scan.player_grid()
         self.roster = [None] * NUM_SLOTS
         if scan.roster_slots:
             for idx, det in scan.roster_slots.items():
                 if 0 <= idx < NUM_SLOTS:
-                    self.roster[idx] = Squad(troop=det.troop, count=det.count, roster_index=idx)
+                    self.roster[idx] = Squad(
+                        troop=det.troop, count=det.count, roster_index=idx, tier=det.tier, source="army"
+                    )
         else:
             for idx, sq in enumerate(scan.available_player_squads()[:NUM_SLOTS]):
-                self.roster[idx] = Squad(troop=sq.troop, count=sq.count, roster_index=idx)
+                self.roster[idx] = Squad(
+                    troop=sq.troop, count=sq.count, roster_index=idx, tier=sq.tier, source="army"
+                )
 
         self.view_mode = "optimal"
         self.btn_view_toggle.configure(text="Viewing: Optimal")
         self.run_solver(show_overlay=show_overlay, scan_time_s=scan_s)
 
+    def _run_pool_solver(self, *, show_overlay: bool, scan_time_s: float | None = None, overlay_mode: str = "atlas_map"):
+        if self._busy:
+            return
+        pool = list(self.saved_pool)
+        has_reserves = any(s.source == "reserve" for s in pool)
+        if not pool:
+            pool = [sq for sq in self.roster if sq is not None and sq.count > 0]
+        e_grid = list(self.enemy_grid)
+        objective = self.objective_var.get()
+        allow_bench = bool(self.allow_bench_var.get())
+        req_power = int(self.last_required_power)
+
+        self._busy = True
+        self.status_var.set(f"Selecting best 8-squad army from {len(pool)} saved troops...")
+
+        def _worker():
+            t0 = time.perf_counter()
+            try:
+                rec = select_best_army_from_pool(
+                    pool,
+                    e_grid,
+                    objective=objective,
+                    required_power=req_power,
+                    allow_bench=allow_bench,
+                )
+                solve_ms = (time.perf_counter() - t0) * 1000.0
+                self._ui_queue.put(
+                    lambda: self._on_pool_solve_complete(
+                        rec, pool, has_reserves, solve_ms,
+                        show_overlay=show_overlay, scan_time_s=scan_time_s, overlay_mode=overlay_mode,
+                    )
+                )
+            except Exception as exc:
+                msg = f"Loadout solver error: {exc}"
+                self._ui_queue.put(lambda: self._on_worker_error(msg))
+
+        threading.Thread(target=_worker, daemon=True, name="vb-pool-solver").start()
+
+    def _on_pool_solve_complete(
+        self,
+        rec: LoadoutRecommendation,
+        pool: list[Squad],
+        has_reserves: bool,
+        solve_ms: float,
+        *,
+        show_overlay: bool,
+        scan_time_s: float | None,
+        overlay_mode: str,
+    ):
+        self._busy = False
+        self.last_loadout = rec
+        self.last_report = rec.report
+        self.last_solve_ms = solve_ms
+
+        # Keep active YOUR ARMY roster synced with pool's army slots
+        army_in_pool = [sq for sq in pool if sq.source == "army" and 0 <= sq.roster_index < NUM_SLOTS]
+        if army_in_pool:
+            self.roster = [None] * NUM_SLOTS
+            for sq in army_in_pool:
+                self.roster[sq.roster_index] = sq
+
+        scan_note = f"Scanned in {scan_time_s:.2f}s  \u2022  " if scan_time_s is not None else ""
+        take_n = len(rec.take_reserves)
+        if not has_reserves:
+            hint = f"Scan your Reserves tab with {self.hotkeys['scan']} to unlock Reserve swap recommendations."
+        elif take_n == 0:
+            hint = "Current Active Army is already optimal (0 Reserve swaps needed)!"
+        else:
+            hint = f"Take {take_n} highlighted Reserve card{'s' if take_n != 1 else ''} — open Reserves tab to see green highlights!"
+        self.status_var.set(f"{scan_note}Loadout solved ({len(pool)} troops) in {solve_ms:.0f} ms  \u2022  {hint}")
+        self._render_all()
+
+        # Arm lightweight Reserves auto-highlight watcher whenever Reserve swaps are recommended!
+        self._watch_reserves_overlay = bool(has_reserves and show_overlay and (take_n > 0 or overlay_mode == "reserves_highlight"))
+
+        if show_overlay or self.overlay.visible:
+            mon = self.last_monitor or get_poe2_monitor_rect()
+            self.last_monitor = mon
+            self._overlay_manual_pin = show_overlay and not is_poe2_in_foreground()
+            if overlay_mode == "reserves_highlight":
+                self.overlay.render_reserves_highlight(rec, pool, mon, hotkeys=self.hotkeys)
+            else:
+                self.overlay.render_atlas_summary(rec, pool, mon, has_reserves=has_reserves, hotkeys=self.hotkeys)
+            self._update_overlay_button()
+
+    def _preview_reserves_overlay(self):
+        if self.last_loadout is None:
+            messagebox.showinfo(
+                "VaalBattles — Reserves Highlight",
+                f"To highlight troops to take from your Reserves:\n\n"
+                f"1. Open your Reserves tab in Path of Exile 2 and press [{self.hotkeys['scan']}].\n"
+                f"2. Click a map node on the Atlas and press [{self.hotkeys['scan']}].\n"
+                f"3. Go back to your Reserves tab — recommended cards will glow green automatically!",
+                parent=self.root,
+            )
+            return
+        mon = self.last_monitor or get_poe2_monitor_rect()
+        self.last_monitor = mon
+        self._overlay_manual_pin = not is_poe2_in_foreground()
+        self.overlay.render_reserves_highlight(self.last_loadout, self.saved_pool, mon, hotkeys=self.hotkeys)
+        self._update_overlay_button()
+
     def run_solver(self, *, show_overlay: bool = False, scan_time_s: float | None = None):
         if self._busy:
+            return
+        if self._last_screen_was_atlas and self.saved_pool and any(self.enemy_grid):
+            self._run_pool_solver(
+                show_overlay=(show_overlay or self.overlay.visible),
+                scan_time_s=scan_time_s,
+                overlay_mode=("reserves_highlight" if self.overlay.mode == "reserves_highlight" else "atlas_map"),
+            )
             return
         squads = [sq for sq in self.roster if sq is not None and sq.count > 0]
         e_grid = list(self.enemy_grid)
@@ -873,14 +1118,28 @@ class VaalBattlesApp:
         if self.overlay.visible:
             self.overlay.hide()
             self._overlay_manual_pin = False
+            self._watch_reserves_overlay = False
         else:
-            if self.last_report is None:
+            if self.last_loadout is not None and self._last_screen_was_atlas:
+                mon = self.last_monitor or get_poe2_monitor_rect()
+                self.last_monitor = mon
+                self._overlay_manual_pin = not is_poe2_in_foreground()
+                has_res = any(s.source == "reserve" for s in self.saved_pool)
+                if self._reserves_screen_open:
+                    self.overlay.render_reserves_highlight(self.last_loadout, self.saved_pool, mon, hotkeys=self.hotkeys)
+                else:
+                    self.overlay.render_atlas_summary(
+                        self.last_loadout, self.saved_pool, mon, has_reserves=has_res, hotkeys=self.hotkeys
+                    )
+                self._watch_reserves_overlay = bool(has_res and self.last_loadout.take_reserves)
+            elif self.last_report is None:
                 self.run_solver(show_overlay=True)
                 return
-            mon = self.last_monitor or get_poe2_monitor_rect()
-            self.last_monitor = mon
-            self._overlay_manual_pin = not is_poe2_in_foreground()
-            self.overlay.render(self.last_report, self.last_scan, mon, hotkeys=self.hotkeys)
+            else:
+                mon = self.last_monitor or get_poe2_monitor_rect()
+                self.last_monitor = mon
+                self._overlay_manual_pin = not is_poe2_in_foreground()
+                self.overlay.render(self.last_report, self.last_scan, mon, hotkeys=self.hotkeys)
         self._update_overlay_button()
 
     def _update_overlay_button(self):
@@ -1071,10 +1330,14 @@ class VaalBattlesApp:
                 self._canvas_photos.append(ph)
                 c.create_image(cx, cy, image=ph)
 
-                # Top badge: Slot code + Roster source code (e.g. "F1 • I-2") or inferred "?" marker
+                # Top badge: Slot code + Roster/Reserve source code or inferred "?" marker
                 top_tag = slot_code
-                if side_name == "player" and 0 <= sq.roster_index < len(_ROSTER_CODES):
-                    top_tag = f"{slot_code}  ({_ROSTER_CODES[sq.roster_index]})"
+                if side_name == "player":
+                    if sq.source == "reserve" and sq.reserve_index >= 0:
+                        rr, cc = divmod(sq.reserve_index, 4)
+                        top_tag = f"{slot_code}  (R{rr + 1}-C{cc + 1})"
+                    elif 0 <= sq.roster_index < len(_ROSTER_CODES):
+                        top_tag = f"{slot_code}  ({_ROSTER_CODES[sq.roster_index]})"
                 elif side_name == "enemy" and self.last_scan and slot in self.last_scan.enemy_slots and self.last_scan.enemy_slots[slot].inferred:
                     top_tag = f"{slot_code} ?"
 
@@ -1085,13 +1348,14 @@ class VaalBattlesApp:
 
                 # Bottom nameplate: Troop name + count + surviving count
                 oc = outcomes.get(slot)
-                short_name = sq.troop.name if len(sq.troop.name) <= 17 else sq.troop.name[:15] + ".."
+                disp_name = sq.display_name
+                short_name = disp_name if len(disp_name) <= 17 else disp_name[:15] + ".."
                 if oc is not None:
-                    surv_str = f"{oc.surviving_count}/{oc.initial_count}"
+                    surv_str = f"{oc.surviving_count:,}/{oc.initial_count:,}"
                     name_line = f"{short_name} ({surv_str})"
                     name_col = t.green if (side_name == "player" and oc.permanent_losses == 0) else (t.red if oc.surviving_count == 0 else t.text)
                 else:
-                    name_line = f"{short_name} ({sq.count})"
+                    name_line = f"{short_name} ({sq.count:,})"
                     name_col = t.text
 
                 nw = max(46, len(name_line) * 3.3 + 10)
@@ -1177,6 +1441,20 @@ class VaalBattlesApp:
         total_power = sum(sq.total_power for sq in self.roster if sq is not None)
         self.roster_power_lbl.configure(text=f"Total Power: {total_power:,}")
 
+        res_squads = [s for s in self.saved_pool if s.source == "reserve"]
+        if hasattr(self, "reserves_badge_lbl") and self.reserves_badge_lbl.winfo_exists():
+            if res_squads:
+                res_pwr = sum(s.total_power for s in res_squads)
+                self.reserves_badge_lbl.configure(
+                    text=f"Reserves saved: {len(res_squads)} squads ({res_pwr:,} Pwr)",
+                    fg="#5ce08a",
+                )
+            else:
+                self.reserves_badge_lbl.configure(
+                    text=f"Reserves: Not scanned (press {self.hotkeys['scan']} on Reserves tab)",
+                    fg=t.muted,
+                )
+
         for col in range(4):
             self.roster_grid_frame.columnconfigure(col, weight=1)
 
@@ -1206,7 +1484,9 @@ class VaalBattlesApp:
             top = tk.Frame(cell, bg=t.panel_2)
             top.pack(fill="x")
             tk.Label(top, text=_ROSTER_CODES[idx], bg=t.panel_2, fg=t.muted, font=("Segoe UI", 7, "bold")).pack(side="left")
-            if target_slot is not None:
+            if self.last_loadout is not None and idx in self.last_loadout.swap_out_army:
+                tk.Label(top, text="SWAP OUT", bg="#2c140e", fg="#ff824d", font=("Segoe UI", 7, "bold"), padx=3).pack(side="right")
+            elif target_slot is not None:
                 tk.Label(
                     top, text=f"\u2192 {SHORT_SLOT_LABELS[target_slot]}",
                     bg=t.panel_3, fg=SLOT_COLORS[target_slot], font=("Segoe UI", 7, "bold"), padx=4,
@@ -1220,10 +1500,11 @@ class VaalBattlesApp:
             pic = tk.Label(cell, image=ph, bg=t.panel_2, cursor="hand2")
             pic.pack(pady=(2, 1))
 
-            short_n = sq.troop.name if len(sq.troop.name) <= 13 else sq.troop.name[:11] + ".."
+            disp_n = sq.display_name
+            short_n = disp_n if len(disp_n) <= 13 else disp_n[:11] + ".."
             nlbl = tk.Label(cell, text=f"{short_n}", bg=t.panel_2, fg=t.text, font=("Segoe UI", 7, "bold"))
             nlbl.pack()
-            clbl = tk.Label(cell, text=f"x{sq.count}  (P:{sq.total_power})", bg=t.panel_2, fg=t.accent_hi, font=("Segoe UI", 7))
+            clbl = tk.Label(cell, text=f"x{sq.count:,}  (P:{sq.total_power:,})", bg=t.panel_2, fg=t.accent_hi, font=("Segoe UI", 7))
             clbl.pack()
 
             for wdg in (cell, top, pic, nlbl, clbl):
@@ -1248,6 +1529,63 @@ class VaalBattlesApp:
             child.destroy()
         t = self.theme
 
+        # Show active Atlas Map Reserves Swap plan prominently at top of guide
+        if self.last_loadout is not None:
+            rec = self.last_loadout
+            pool_by_res = {s.reserve_index: s for s in self.saved_pool if s.source == "reserve" and s.reserve_index >= 0}
+            pool_by_army = {s.roster_index: s for s in self.saved_pool if s.source == "army" and s.roster_index >= 0}
+            box = tk.Frame(self.guide_inner, bg="#102119", highlightthickness=1, highlightbackground="#3df58b", padx=8, pady=6)
+            box.pack(fill="x", pady=(0, 6))
+
+            hdr_txt = f"MAP LOADOUT  •  Power {rec.selected_power:,}"
+            if rec.required_power > 0:
+                hdr_txt += f"  (Req {rec.required_power:,} {'\u2713' if rec.meets_required_power else '\u2717'})"
+            tk.Label(box, text=hdr_txt, bg="#102119", fg="#3df58b", font=("Segoe UI", 8, "bold")).pack(anchor="w")
+
+            if rec.current_army_report is not None:
+                sp = rec.current_army_report.best.player_lost_power - rec.report.best.player_lost_power
+                sg = rec.current_army_report.best.player_lost_gold - rec.report.best.player_lost_gold
+                if sp > 0:
+                    tk.Label(
+                        box, text=f"Saves +{sp:,} Power (+{sg:,}g) vs Current Active Army",
+                        bg="#102119", fg=t.gold, font=("Segoe UI", 8, "bold"),
+                    ).pack(anchor="w")
+
+            if not rec.take_reserves:
+                tk.Label(
+                    box, text="\u2713 Your current Active Army is already optimal — 0 swaps needed!",
+                    bg="#102119", fg="#b8ffda", font=("Segoe UI", 8),
+                ).pack(anchor="w", pady=(2, 0))
+            else:
+                tk.Label(
+                    box, text=f"TAKE FROM RESERVES ({len(rec.take_reserves)}):",
+                    bg="#102119", fg="#3df58b", font=("Segoe UI", 8, "bold"),
+                ).pack(anchor="w", pady=(3, 0))
+                for r_idx, t_slot in sorted(rec.take_reserves.items()):
+                    sq = pool_by_res.get(r_idx)
+                    if sq is None:
+                        continue
+                    rr, cc = divmod(r_idx, 4)
+                    dst_a = rec.reserve_to_army_slot.get(r_idx)
+                    dst_s = f"\u2192 {_ROSTER_CODES[dst_a]}" if (dst_a is not None and 0 <= dst_a < len(_ROSTER_CODES)) else f"\u2192 {SHORT_SLOT_LABELS[t_slot]}"
+                    tk.Label(
+                        box, text=f"  • Row {rr + 1}, Col {cc + 1}: {sq.display_name} x{sq.count:,} {dst_s}",
+                        bg="#102119", fg="#e6fff0", font=("Segoe UI", 8),
+                    ).pack(anchor="w")
+                if rec.swap_out_army:
+                    tk.Label(
+                        box, text=f"SWAP OUT OF YOUR ARMY ({len(rec.swap_out_army)}):",
+                        bg="#102119", fg="#ff824d", font=("Segoe UI", 8, "bold"),
+                    ).pack(anchor="w", pady=(3, 0))
+                    for a_idx in rec.swap_out_army:
+                        sq = pool_by_army.get(a_idx)
+                        if sq is None:
+                            continue
+                        tk.Label(
+                            box, text=f"  • {_ROSTER_CODES[a_idx]}: {sq.display_name} x{sq.count:,}",
+                            bg="#102119", fg="#ffd8c4", font=("Segoe UI", 8),
+                        ).pack(anchor="w")
+
         # Show any scan warnings prominently at top of guide
         if self.last_scan and self.last_scan.warnings:
             for warn in self.last_scan.warnings:
@@ -1271,17 +1609,23 @@ class VaalBattlesApp:
 
             head = tk.Frame(card, bg=t.panel_2)
             head.pack(fill="x")
-            src_txt = f" [{_ROSTER_CODES[sq.roster_index]}]" if 0 <= sq.roster_index < len(_ROSTER_CODES) else ""
+            if sq.source == "reserve" and sq.reserve_index >= 0:
+                rr, cc = divmod(sq.reserve_index, 4)
+                src_txt = f" [RES R{rr + 1}-C{cc + 1}]"
+            elif 0 <= sq.roster_index < len(_ROSTER_CODES):
+                src_txt = f" [{_ROSTER_CODES[sq.roster_index]}]"
+            else:
+                src_txt = ""
             tk.Label(
                 head, text=f"{SLOT_LABELS[slot]}{src_txt}:", bg=t.panel_2, fg=col, font=("Segoe UI", 8, "bold"),
             ).pack(side="left")
             tk.Label(
-                head, text=f" {sq.count}x {sq.troop.name}", bg=t.panel_2, fg=t.text, font=("Segoe UI", 8, "bold"),
+                head, text=f" {sq.count:,}x {sq.display_name}", bg=t.panel_2, fg=t.text, font=("Segoe UI", 8, "bold"),
             ).pack(side="left")
 
             surv_col = t.green if oc.permanent_losses == 0 else (t.red if oc.surviving_count == 0 else t.gold)
             tk.Label(
-                head, text=f"Surv: {oc.surviving_count}/{oc.initial_count}", bg=t.panel_2, fg=surv_col, font=("Segoe UI", 8, "bold"),
+                head, text=f"Surv: {oc.surviving_count:,}/{oc.initial_count:,}", bg=t.panel_2, fg=surv_col, font=("Segoe UI", 8, "bold"),
             ).pack(side="right")
 
             reasons = list(oc.buff_notes) + list(oc.matchup_notes) + [f"! {d}" for d in oc.debuff_notes]
@@ -1310,6 +1654,30 @@ class VaalBattlesApp:
                     self.root.lift()
                     self.root.focus_force()
 
+            # Lightweight auto-highlight watcher: automatically glows recommended Reserve cards
+            # the instant the player switches back to the Reserves tab after scanning an Atlas Map!
+            now_ts = time.monotonic()
+            if (
+                self._watch_reserves_overlay
+                and self.last_loadout is not None
+                and not self._busy
+                and not self._reserves_watch_busy
+                and (now_ts - self._last_reserves_poll_ts) >= 0.65
+                and is_poe2_in_foreground()
+            ):
+                self._last_reserves_poll_ts = now_ts
+                self._reserves_watch_busy = True
+
+                def _poll_reserves():
+                    try:
+                        frame, mon = capture_game_frame()
+                        is_res = self.scanner.is_reserves_screen_fast(frame)
+                        self._ui_queue.put(lambda: self._on_reserves_watch_result(is_res, mon))
+                    except Exception:
+                        self._ui_queue.put(self._clear_reserves_watch_busy)
+
+                threading.Thread(target=_poll_reserves, daemon=True, name="vb-reserves-watch").start()
+
             # Automatically hide overlay when user alt-tabs away from PoE2 (unless manually pinned for preview)
             if self.overlay.visible and not self._overlay_manual_pin:
                 if not is_app_or_poe2_in_foreground():
@@ -1321,6 +1689,25 @@ class VaalBattlesApp:
         finally:
             if self.root.winfo_exists():
                 self.root.after(100, self._tick)
+
+    def _clear_reserves_watch_busy(self):
+        self._reserves_watch_busy = False
+
+    def _on_reserves_watch_result(self, is_reserves_open: bool, mon: dict[str, int]):
+        self._reserves_watch_busy = False
+        if not self._watch_reserves_overlay or self.last_loadout is None:
+            return
+        if is_reserves_open and not self._reserves_screen_open:
+            self._reserves_screen_open = True
+            self.last_monitor = mon
+            self._overlay_manual_pin = False
+            self.overlay.render_reserves_highlight(self.last_loadout, self.saved_pool, mon, hotkeys=self.hotkeys)
+            self._update_overlay_button()
+        elif not is_reserves_open and self._reserves_screen_open:
+            self._reserves_screen_open = False
+            if self.overlay.visible and self.overlay.mode == "reserves_highlight":
+                self.overlay.hide()
+                self._update_overlay_button()
 
     def _on_close(self):
         self._save_prefs()
