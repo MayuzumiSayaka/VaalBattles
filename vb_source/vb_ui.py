@@ -15,10 +15,10 @@ from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageTk
 
-from vb_assets import resolve_asset
+from vb_assets import open_asset_image, resolve_asset
 from vb_brand import EYE_CENTER, EyeAnimationController, logo_with_gaze
 from vb_config import APP_DIR, APP_VERSION, DATA_DIR, SETTINGS_PATH
-from vb_overlay import BattlefieldOverlay, SLOT_COLORS
+from vb_overlay import BattlefieldOverlay, SLOT_COLORS, _siege_badge_photo
 from vb_scanner import BattlefieldScanner, ScanResult
 from vb_solver import (
     ADJACENT_SLOTS,
@@ -154,6 +154,122 @@ def _save_settings(data: dict):
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+class HowToUseDialog(tk.Toplevel):
+    """Clear dark Vaal-styled step-by-step walkthrough showing how to use VaalBattles in-game."""
+
+    def __init__(self, parent: tk.Misc, theme: AppTheme, hotkeys: dict[str, str]):
+        super().__init__(parent)
+        self.theme = theme
+        hk_scan = hotkeys.get("scan", "F7")
+        hk_ov = hotkeys.get("toggle_overlay", "F8")
+        hk_win = hotkeys.get("show_window", "F9")
+
+        self.title("How to Use VaalBattles")
+        self.configure(bg=theme.bg)
+        self.geometry("620x610")
+        self.minsize(540, 520)
+        self.transient(parent)
+        self.grab_set()
+        apply_dark_titlebar(self, theme)
+
+        hdr = tk.Frame(self, bg=theme.panel, padx=16, pady=12)
+        hdr.pack(fill="x")
+        tk.Label(
+            hdr, text=f"{theme.section_glyph}  HOW TO USE VAALBATTLES",
+            bg=theme.panel, fg=theme.accent_hi, font=(theme.title_font, 13, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            hdr, text="Follow this quick 4-step loop in Path of Exile 2 to pick the best reserves and troop placements.",
+            bg=theme.panel, fg=theme.muted, font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=(2, 0))
+        build_ornament_rail(self, theme, height=4).pack(fill="x")
+
+        body = tk.Frame(self, bg=theme.bg, padx=14, pady=10)
+        body.pack(fill="both", expand=True)
+
+        steps = (
+            (
+                "1",
+                f"Scan Your Reserves Tab  [{hk_scan}]",
+                "#3df58b",
+                "Open your Army & Reserves screen in Path of Exile 2 (showing Your Army and Reserve Troops) and press "
+                f"[{hk_scan}]. VaalBattles saves all of your troops — including Veteran (+50%) and Elite (+100%) ranks — "
+                "and remembers them across maps. Rescan anytime you recruit or lose troops.",
+            ),
+            (
+                "2",
+                f"Scan Any Map on the Atlas  [{hk_scan}]",
+                "#6eb5ff",
+                "Click any Conquerors map node on the Atlas so the enemy troops popup is visible, then press "
+                f"[{hk_scan}]. VaalBattles captures the full screen, finds the enemy popup anywhere on the Atlas, checks "
+                "Required Power and Siege Weapon requirements, and calculates the strongest squad lineup from your pool.",
+            ),
+            (
+                "3",
+                "Grab the Glowing Troops in Reserves",
+                "#3df58b",
+                "Open your Reserves tab again — you do not even need to press a hotkey! Recommended Reserve cards "
+                "automatically light up with a rotating green glow (TAKE → slot), while Your Army marks which cards "
+                "to KEEP and which amber cards to SWAP OUT.",
+            ),
+            (
+                "4",
+                f"Position Your Army on the Battlefield  [{hk_scan}]",
+                "#f5c249",
+                f"Enter the battle and press [{hk_scan}] once on the Battlefield screen. VaalBattles overlays exact "
+                "2×4 positions (F1–F4 Frontline, B1–B4 Backline), buff synergy lines, and — when a Siege Weapon "
+                "(Catapult / Trebuchet) is present — reserves a shielded Backline slot for it and picks your best 7 squads.",
+            ),
+        )
+
+        for num, title, accent, desc in steps:
+            card = tk.Frame(
+                body, bg=theme.panel, highlightthickness=1, highlightbackground=theme.panel_border,
+                padx=12, pady=9,
+            )
+            card.pack(fill="x", pady=4)
+
+            top = tk.Frame(card, bg=theme.panel)
+            top.pack(fill="x")
+            tk.Label(
+                top, text=f" STEP {num} ", bg=theme.panel_3, fg=accent,
+                font=("Segoe UI", 8, "bold"), padx=6, pady=1,
+            ).pack(side="left")
+            tk.Label(
+                top, text=f"  {title}", bg=theme.panel, fg=theme.text,
+                font=("Segoe UI", 10, "bold"),
+            ).pack(side="left")
+
+            tk.Label(
+                card, text=desc, bg=theme.panel, fg=theme.muted,
+                font=("Segoe UI", 9), wraplength=555, justify="left", anchor="w",
+            ).pack(fill="x", pady=(5, 0))
+
+        # Hotkeys & quick tips strip
+        tips = tk.Frame(
+            body, bg=theme.panel_2, highlightthickness=1, highlightbackground=theme.line,
+            padx=12, pady=8,
+        )
+        tips.pack(fill="x", pady=(6, 0))
+        tk.Label(
+            tips,
+            text=f"Hotkeys:   [{hk_scan}] Smart Scan (Reserves / Atlas Map / Battlefield)     [{hk_ov}] Hide or Show Overlay     [{hk_win}] Focus Window",
+            bg=theme.panel_2, fg=theme.accent_hi, font=("Segoe UI", 8, "bold"), anchor="w",
+        ).pack(fill="x")
+        tk.Label(
+            tips,
+            text="Tips:  • Use 'Minimize Losses' to save Gold & Power, or 'Max Win Margin' for tight fights.\n"
+                 "         • If you have more than 32 reserve stacks, scroll to show the troops you want before pressing F7.",
+            bg=theme.panel_2, fg=theme.muted, font=("Segoe UI", 8), justify="left", anchor="w",
+        ).pack(fill="x", pady=(4, 0))
+
+        ftr = tk.Frame(self, bg=theme.bg, padx=14, pady=10)
+        ftr.pack(fill="x")
+        styled_button(ftr, "Got It", self.destroy, theme, primary=True, padx=18, pady=5).pack(side="right")
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.bind("<Return>", lambda _e: self.destroy())
 
 
 class TroopPickerDialog(tk.Toplevel):
@@ -382,6 +498,7 @@ class VaalBattlesApp:
         self.theme_var = tk.StringVar(value=self.theme.name)
         self.objective_var = tk.StringVar(value=self.settings.get("objective", OBJECTIVE_PRESERVE))
         self.allow_bench_var = tk.BooleanVar(value=bool(self.settings.get("allow_bench", False)))
+        self.siege_weapon_var = tk.BooleanVar(value=False)
         self.auto_overlay_var = tk.BooleanVar(value=bool(self.settings.get("auto_show_overlay_on_scan", True)))
         self.minimize_to_tray_var = tk.BooleanVar(value=bool(self.settings.get("minimize_to_tray", False)))
         res_n = sum(1 for s in self.saved_pool if s.source == "reserve")
@@ -597,7 +714,10 @@ class VaalBattlesApp:
         self.overlay_btn = styled_button(
             hdr_actions, f"Overlay: OFF [{self.hotkeys['toggle_overlay']}]", self.toggle_overlay, t, padx=10, pady=5,
         )
-        self.overlay_btn.pack(side="left", padx=(0, 10))
+        self.overlay_btn.pack(side="left", padx=(0, 6))
+        styled_button(
+            hdr_actions, "How to Use", self.show_how_to_use, t, padx=10, pady=5,
+        ).pack(side="left", padx=(0, 10))
 
         tk.Label(hdr_actions, text="Theme:", bg=t.panel, fg=t.muted, font=("Segoe UI", 8)).pack(side="left")
         tmenu = tk.OptionMenu(hdr_actions, self.theme_var, *APP_THEME_NAMES, command=self._on_theme_change)
@@ -635,6 +755,13 @@ class VaalBattlesApp:
             command=self._on_option_change,
             bg=t.panel, fg=t.text, selectcolor=t.panel_3, activebackground=t.panel,
             activeforeground=t.text, font=("Segoe UI", 8),
+        ).pack(side="left", padx=(0, 8))
+
+        tk.Checkbutton(
+            left_ctrl, text="Siege Weapon (7+1)", variable=self.siege_weapon_var,
+            command=self._on_option_change,
+            bg=t.panel, fg="#f5c249", selectcolor=t.panel_3, activebackground=t.panel,
+            activeforeground="#f5c249", font=("Segoe UI", 8, "bold"),
         ).pack(side="left", padx=(0, 8))
 
         tk.Checkbutton(
@@ -821,6 +948,9 @@ class VaalBattlesApp:
             self.btn_view_toggle.configure(text="Viewing: Optimal")
         self._draw_battlefield()
 
+    def show_how_to_use(self):
+        HowToUseDialog(self.root, self.theme, self.hotkeys)
+
     def _clear_all(self):
         self.roster = [None] * NUM_SLOTS
         self.enemy_grid = [None] * NUM_SLOTS
@@ -829,6 +959,7 @@ class VaalBattlesApp:
         self.last_report = None
         self.last_loadout = None
         self.last_required_power = 0
+        self.siege_weapon_var.set(False)
         self._last_screen_was_atlas = False
         self._watch_reserves_overlay = False
         self.overlay.hide()
@@ -874,6 +1005,7 @@ class VaalBattlesApp:
         self.last_scan = None
         self.last_loadout = None
         self.last_required_power = 0
+        self.siege_weapon_var.set(False)
         self._last_screen_was_atlas = False
         self._watch_reserves_overlay = False
         self.view_mode = "optimal"
@@ -980,6 +1112,7 @@ class VaalBattlesApp:
             self.enemy_grid = scan.enemy_grid()
             self.current_player_grid = [None] * NUM_SLOTS
             self.last_required_power = scan.required_power or 0
+            self.siege_weapon_var.set(bool(scan.requires_siege or scan.has_siege_weapon))
             self._last_screen_was_atlas = True
             self._reserves_screen_open = False
             self.view_mode = "optimal"
@@ -1002,6 +1135,7 @@ class VaalBattlesApp:
         self._watch_reserves_overlay = False
         self.last_loadout = None
         self.last_required_power = 0
+        self.siege_weapon_var.set(bool(scan.has_siege_weapon))
 
         self.enemy_grid = scan.enemy_grid()
         self.current_player_grid = scan.player_grid()
@@ -1032,10 +1166,12 @@ class VaalBattlesApp:
         e_grid = list(self.enemy_grid)
         objective = self.objective_var.get()
         allow_bench = bool(self.allow_bench_var.get())
+        has_siege = bool(self.siege_weapon_var.get())
         req_power = int(self.last_required_power)
 
         self._busy = True
-        self.status_var.set(f"Selecting best 8-squad army from {len(pool)} saved troops...")
+        siege_note = " (7+1 Siege)" if has_siege else ""
+        self.status_var.set(f"Selecting best army{siege_note} from {len(pool)} saved troops...")
 
         def _worker():
             t0 = time.perf_counter()
@@ -1046,6 +1182,7 @@ class VaalBattlesApp:
                     objective=objective,
                     required_power=req_power,
                     allow_bench=allow_bench,
+                    has_siege_weapon=has_siege,
                 )
                 solve_ms = (time.perf_counter() - t0) * 1000.0
                 self._ui_queue.put(
@@ -1104,7 +1241,9 @@ class VaalBattlesApp:
             if overlay_mode == "reserves_highlight":
                 self.overlay.render_reserves_highlight(rec, pool, mon, hotkeys=self.hotkeys)
             else:
-                self.overlay.render_atlas_summary(rec, pool, mon, has_reserves=has_reserves, hotkeys=self.hotkeys)
+                self.overlay.render_atlas_summary(
+                    rec, pool, mon, scan=self.last_scan, has_reserves=has_reserves, hotkeys=self.hotkeys
+                )
             self._update_overlay_button()
 
     def _preview_reserves_overlay(self):
@@ -1139,9 +1278,10 @@ class VaalBattlesApp:
         baseline = list(self.current_player_grid) if any(self.current_player_grid) else None
         objective = self.objective_var.get()
         allow_bench = bool(self.allow_bench_var.get())
+        has_siege = bool(self.siege_weapon_var.get())
 
         self._busy = True
-        self.status_var.set("Computing optimal 2x4 deployment...")
+        self.status_var.set("Computing optimal 7+1 Siege deployment..." if has_siege else "Computing optimal 2x4 deployment...")
 
         def _worker():
             t0 = time.perf_counter()
@@ -1152,6 +1292,7 @@ class VaalBattlesApp:
                     objective=objective,
                     baseline_grid=baseline,
                     allow_bench=allow_bench,
+                    has_siege_weapon=has_siege,
                 )
                 solve_ms = (time.perf_counter() - t0) * 1000.0
                 self._ui_queue.put(lambda: self._on_solve_complete(report, solve_ms, show_overlay=show_overlay, scan_time_s=scan_time_s))
@@ -1192,7 +1333,8 @@ class VaalBattlesApp:
                     self.overlay.render_reserves_highlight(self.last_loadout, self.saved_pool, mon, hotkeys=self.hotkeys)
                 else:
                     self.overlay.render_atlas_summary(
-                        self.last_loadout, self.saved_pool, mon, has_reserves=has_res, hotkeys=self.hotkeys
+                        self.last_loadout, self.saved_pool, mon,
+                        scan=self.last_scan, has_reserves=has_res, hotkeys=self.hotkeys,
                     )
                 self._watch_reserves_overlay = bool(has_res and self.last_loadout.take_reserves)
             elif self.last_report is None:
@@ -1384,6 +1526,23 @@ class VaalBattlesApp:
                 ring = "#c95a5a" if side_name == "enemy" else SLOT_COLORS[slot]
 
                 if sq is None:
+                    # If this Backline slot is reserved for the Siege Weapon, render a golden Siege badge!
+                    if side_name == "player" and res is not None and slot == res.siege_slot:
+                        sph = _siege_badge_photo(icon_sz, "#f5c249", self.root)
+                        self._canvas_photos.append(sph)
+                        c.create_image(cx, cy, image=sph)
+                        top_tag = f"{slot_code}  (SIEGE)"
+                        tw = max(34, len(top_tag) * 3.6 + 8)
+                        ty = cy - rad - 8
+                        c.create_rectangle(cx - tw, ty - 8, cx + tw, ty + 8, fill="#1c1408", outline="#f5c249", width=2)
+                        c.create_text(cx, ty, text=top_tag, fill="#f5c249", font=("Segoe UI", 8, "bold"))
+                        ny = cy + rad + 9
+                        c.create_rectangle(cx - 58, ny - 9, cx + 58, ny + 9, fill="#18120a", outline="#f5c249", width=1)
+                        c.create_text(cx, ny, text="Siege Weapon", fill="#fff0c4", font=("Segoe UI", 8, "bold"))
+                        by = ny + 17
+                        c.create_rectangle(cx - 52, by - 7, cx + 52, by + 7, fill="#1c1510", outline="#f5c249", width=1)
+                        c.create_text(cx, by, text="Shielded Backline", fill="#f5c249", font=("Segoe UI", 7, "bold"))
+                        continue
                     # Empty dashed deployment slot rectangle/circle
                     c.create_oval(cx - rad, cy - rad, cx + rad, cy + rad, fill="#1c1c1a", outline="#4a4842", width=1, dash=(4, 3))
                     c.create_text(cx, cy, text=f"{slot_code}\n+", fill="#706d64", font=("Segoe UI", 8, "bold"), justify="center")
@@ -1606,6 +1765,13 @@ class VaalBattlesApp:
                 hdr_txt += f"  (Req {rec.required_power:,} {'\u2713' if rec.meets_required_power else '\u2717'})"
             tk.Label(box, text=hdr_txt, bg="#102119", fg="#3df58b", font=("Segoe UI", 8, "bold")).pack(anchor="w")
 
+            if rec.has_siege_weapon:
+                s_lbl = SHORT_SLOT_LABELS[rec.siege_slot] if 0 <= rec.siege_slot < NUM_SLOTS else "Backline"
+                tk.Label(
+                    box, text=f"\u2694 Siege Weapon Required  (7 Troops + Siege \u2192 {s_lbl})",
+                    bg="#102119", fg="#f5c249", font=("Segoe UI", 8, "bold"),
+                ).pack(anchor="w")
+
             if rec.current_army_report is not None:
                 sp = rec.current_army_report.best.player_lost_power - rec.report.best.player_lost_power
                 sg = rec.current_army_report.best.player_lost_gold - rec.report.best.player_lost_gold
@@ -1665,6 +1831,17 @@ class VaalBattlesApp:
         for slot in range(NUM_SLOTS):
             sq = res.player_grid[slot]
             oc = res.player_outcomes.get(slot)
+            if sq is None and slot == res.siege_slot:
+                scard = tk.Frame(self.guide_inner, bg="#1d160c", highlightthickness=1, highlightbackground="#f5c249", padx=8, pady=5)
+                scard.pack(fill="x", pady=2)
+                shead = tk.Frame(scard, bg="#1d160c")
+                shead.pack(fill="x")
+                tk.Label(shead, text=f"{SLOT_LABELS[slot]} [SIEGE]:", bg="#1d160c", fg="#f5c249", font=("Segoe UI", 8, "bold")).pack(side="left")
+                tk.Label(shead, text=" Siege Weapon (Catapult / Trebuchet)", bg="#1d160c", fg="#fff0c4", font=("Segoe UI", 8, "bold")).pack(side="left")
+                f_sq = res.player_grid[slot - NUM_COLS] if slot >= NUM_COLS else None
+                shield_txt = f"Protected by {f_sq.display_name} in {SLOT_LABELS[slot - NUM_COLS]}" if f_sq is not None else "Place a tanky defender in front!"
+                tk.Label(scard, text=shield_txt, bg="#1d160c", fg=t.muted, font=("Segoe UI", 8)).pack(anchor="w", pady=(2, 0))
+                continue
             if sq is None or oc is None:
                 continue
             col = SLOT_COLORS[slot]
@@ -1751,14 +1928,9 @@ class VaalBattlesApp:
 
                 threading.Thread(target=_poll_reserves, daemon=True, name="vb-reserves-watch").start()
 
-            # Automatically hide overlay when user alt-tabs away from PoE2 (unless manually pinned for preview)
+            # Automatically hide overlay (including Win32 Glow 2 cards) when user alt-tabs away from PoE2
             if self.overlay.visible and not self._overlay_manual_pin:
-                if not is_app_or_poe2_in_foreground():
-                    if self.overlay.win and self.overlay.win.winfo_exists():
-                        self.overlay.win.withdraw()
-                else:
-                    if self.overlay.win and self.overlay.win.winfo_exists() and self.overlay.win.state() == "withdrawn":
-                        self.overlay.win.deiconify()
+                self.overlay.set_foreground_shown(is_app_or_poe2_in_foreground())
         except Exception:
             self._report_tick_exception()
         finally:

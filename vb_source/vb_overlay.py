@@ -1,22 +1,27 @@
 """Click-through transparent visual overlay painted directly over PoE2 screens.
 
 Supports three live overlay modes:
-  1. Battlefield placement guide (2x4 glowing circles, synergy lines, roster -> slot tags)
-  2. Reserves highlight overlay (glowing green TAKE cards on RESERVE TROOPS + KEEP / SWAP OUT on YOUR ARMY)
-  3. Atlas Map preview card (recommended 8-squad loadout & Reserve swaps beside the map popup)
+  1. Battlefield placement guide (2x4 glowing circles, synergy lines, Siege Weapon badge, roster -> slot tags)
+  2. Reserves highlight overlay (constantly rotating VaalAuras 'Glow 2' aura on TAKE cards + KEEP / SWAP OUT)
+  3. Atlas Map preview card (recommended loadout & Reserve swaps anchored beside the map popup anywhere on screen)
 """
 
 from __future__ import annotations
 
+import ctypes
+import sys
+import time
 import tkinter as tk
 
 from PIL import Image, ImageDraw, ImageTk
 
+from vb_assets import open_asset_image, resolve_asset
+from vb_config import APP_DIR, DATA_DIR
+from vb_effect_glow import EFFECT_GLOW_FPS, glow2_frame_index, glow2_premultiplied_bgra, glow2_rgba_image
 from vb_scanner import (
     ENEMY_SLOT_REF_CENTERS,
     PLAYER_SLOT_REF_CENTERS,
     REFERENCE_H,
-    REFERENCE_W,
     ROSTER_COLS_REF_X,
     ROSTER_ROWS_REF_Y,
     ScanResult,
@@ -36,7 +41,7 @@ from vb_solver import (
     Squad,
 )
 from vb_theme import AppTheme, TRANSPARENT_KEY, get_theme, hex_to_rgba
-from vb_troops import load_portrait_pil
+from vb_troops import ARTWORK_REL, load_portrait_pil
 from vb_win32 import make_click_through
 
 # High-contrast distinct colors per battlefield slot so players can match Roster -> Slot at a glance!
@@ -53,8 +58,12 @@ SLOT_COLORS: tuple[str, ...] = (
 
 _ROSTER_CODES: tuple[str, ...] = ("I-1", "I-2", "I-3", "I-4", "II-1", "II-2", "II-3", "II-4")
 _TAKE_GREEN = "#3df58b"
+_TAKE_GLOW_RGB = (61, 245, 139)
 _KEEP_TEAL = "#58d4a2"
 _SWAP_AMBER = "#ff824d"
+_SIEGE_GOLD = "#f5c249"
+
+_IS_WIN = sys.platform == "win32"
 
 
 def _circular_badge_photo(filename: str, size: int, ring_color: str, master: tk.Misc) -> ImageTk.PhotoImage:
@@ -76,8 +85,147 @@ def _circular_badge_photo(filename: str, size: int, ring_color: str, master: tk.
     return ImageTk.PhotoImage(img, master=master)
 
 
+def _siege_badge_photo(size: int, ring_color: str, master: tk.Misc) -> ImageTk.PhotoImage:
+    """Create a circular Siege Weapon badge icon from packed artwork (with clean drawn fallback)."""
+    pad = 4
+    total = size + pad * 2
+    img = Image.new("RGBA", (total, total), (0, 0, 0, 0))
+    asset = resolve_asset(f"{ARTWORK_REL}/siege_trebuchet.png", APP_DIR, DATA_DIR)
+    if asset:
+        with open_asset_image(asset) as im:
+            art = im.convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
+    else:
+        art = Image.new("RGBA", (size, size), (48, 36, 24, 255))
+        d = ImageDraw.Draw(art)
+        d.line((size * 0.2, size * 0.75, size * 0.8, size * 0.75), fill=(245, 194, 73, 255), width=3)
+        d.line((size * 0.3, size * 0.75, size * 0.72, size * 0.25), fill=(245, 194, 73, 255), width=3)
+
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).ellipse((1, 1, size - 2, size - 2), fill=255)
+    img.paste(art, (pad, pad), mask)
+
+    draw = ImageDraw.Draw(img)
+    r, g, b, _ = hex_to_rgba(ring_color)
+    draw.ellipse((1, 1, total - 2, total - 2), outline=(18, 14, 10, 255), width=4)
+    draw.ellipse((2, 2, total - 3, total - 3), outline=(r, g, b, 255), width=3)
+    return ImageTk.PhotoImage(img, master=master)
+
+
+class _Win32LayeredGlowCard:
+    """Hardware-composited per-pixel alpha Win32 layered window for smooth 30 FPS VaalAuras Glow 2."""
+
+    def __init__(self, owner_hwnd: int, x: int, y: int, width: int, height: int, color: tuple[int, int, int]):
+        self.x = int(x)
+        self.y = int(y)
+        self.width = max(16, int(width))
+        self.height = max(16, int(height))
+        self.color = color
+        self._hwnd = None
+        self._dc = None
+        self._bitmap = None
+        self._old_obj = None
+        self._bits = None
+        self._shown = False
+        self._create(owner_hwnd)
+
+    def _create(self, owner_hwnd: int):
+        if not _IS_WIN:
+            return
+        user, gdi = ctypes.windll.user32, ctypes.windll.gdi32
+        ptr = ctypes.c_void_p
+        gdi.CreateCompatibleDC.restype = ptr
+        gdi.CreateDIBSection.restype = ptr
+        gdi.SelectObject.restype = ptr
+        user.CreateWindowExW.restype = ptr
+
+        dc = ptr(gdi.CreateCompatibleDC(None))
+        if not dc:
+            return
+        header = (ctypes.c_int32 * 10)(40, self.width, -self.height, (32 << 16) | 1)
+        bits = ptr()
+        bitmap = ptr(gdi.CreateDIBSection(dc, header, 0, ctypes.byref(bits), None, 0))
+        if not bitmap or not bits:
+            gdi.DeleteDC(dc)
+            return
+        old_obj = ptr(gdi.SelectObject(dc, bitmap))
+        # WS_EX_LAYERED (0x80000) | WS_EX_TRANSPARENT (0x20) | WS_EX_TOOLWINDOW (0x80) | WS_EX_TOPMOST (0x8) | WS_EX_NOACTIVATE (0x08000000)
+        ex_style = 0x080800A8
+        hwnd = ptr(user.CreateWindowExW(
+            ex_style, "STATIC", None, 0x80000000,
+            self.x, self.y, self.width, self.height,
+            ptr(owner_hwnd) if owner_hwnd else None, None, None, None,
+        ))
+        if not hwnd:
+            gdi.SelectObject(dc, old_obj)
+            gdi.DeleteObject(bitmap)
+            gdi.DeleteDC(dc)
+            return
+        self._dc = dc
+        self._bitmap = bitmap
+        self._old_obj = old_obj
+        self._bits = bits
+        self._hwnd = hwnd
+
+    @property
+    def valid(self) -> bool:
+        return self._hwnd is not None and self._bits is not None
+
+    def update_frame(self, frame: int, *, show: bool = True):
+        if not self.valid:
+            return
+        buf = glow2_premultiplied_bgra(self.width, self.height, self.color, frame)
+        ctypes.memmove(self._bits, buf, len(buf))
+        user = ctypes.windll.user32
+        pt_dst = (ctypes.c_long * 2)(self.x, self.y)
+        size = (ctypes.c_long * 2)(self.width, self.height)
+        pt_src = (ctypes.c_long * 2)(0, 0)
+        blend = (ctypes.c_ubyte * 4)(0, 0, 255, 1)  # AC_SRC_OVER, alpha=255, AC_SRC_ALPHA=1
+        user.UpdateLayeredWindow(self._hwnd, None, pt_dst, size, self._dc, pt_src, 0, blend, 2)
+        if show and not self._shown:
+            # HWND_TOPMOST=-1, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW = 0x0053
+            user.SetWindowPos(self._hwnd, -1, 0, 0, 0, 0, 0x0053)
+            self._shown = True
+
+    def set_visible(self, visible: bool):
+        if not self.valid:
+            return
+        user = ctypes.windll.user32
+        if visible:
+            user.SetWindowPos(self._hwnd, -1, 0, 0, 0, 0, 0x0053)
+            self._shown = True
+        else:
+            # SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_HIDEWINDOW = 0x0097
+            user.SetWindowPos(self._hwnd, 0, 0, 0, 0, 0, 0x0097)
+            self._shown = False
+
+    def destroy(self):
+        if not _IS_WIN:
+            return
+        user, gdi = ctypes.windll.user32, ctypes.windll.gdi32
+        if self._hwnd is not None:
+            try:
+                user.DestroyWindow(self._hwnd)
+            except Exception:
+                pass
+            self._hwnd = None
+        if self._dc is not None:
+            try:
+                if self._old_obj is not None:
+                    gdi.SelectObject(self._dc, self._old_obj)
+                if self._bitmap is not None:
+                    gdi.DeleteObject(self._bitmap)
+                gdi.DeleteDC(self._dc)
+            except Exception:
+                pass
+            self._dc = None
+            self._bitmap = None
+            self._old_obj = None
+            self._bits = None
+        self._shown = False
+
+
 class BattlefieldOverlay:
-    """Full-monitor click-through Tk overlay for Battlefield, Reserves Highlight, and Atlas Map."""
+    """Full-monitor click-through Tk overlay for Battlefield, Reserves Glow 2, and Atlas Map."""
 
     def __init__(self, root: tk.Misc, theme: AppTheme | None = None):
         self.root = root
@@ -85,6 +233,7 @@ class BattlefieldOverlay:
         self.win: tk.Toplevel | None = None
         self.canvas: tk.Canvas | None = None
         self._visible = False
+        self._fg_shown = True
         self._mode: str = "battlefield"  # "battlefield" | "reserves_highlight" | "reserves_saved" | "atlas_map"
         self._photos: list[ImageTk.PhotoImage] = []
         self._monitor: dict[str, int] | None = None
@@ -94,6 +243,12 @@ class BattlefieldOverlay:
         self._last_pool: list[Squad] = []
         self._last_saved_counts: tuple[int, int] = (0, 0)
         self._last_hotkeys: dict[str, str] = {"scan": "F7", "toggle_overlay": "F8"}
+        # Rotating Glow 2 state (Win32 layered windows + Tk fallback canvas items)
+        self._glow_cards: list[_Win32LayeredGlowCard] = []
+        self._fallback_glow_items: list[tuple[int, int, int, tuple[int, int, int]]] = []  # (item_id, w, h, rgb)
+        self._fallback_photos: dict[tuple[int, int, tuple[int, int, int], int], ImageTk.PhotoImage] = {}
+        self._glow_after_id: str | None = None
+        self._last_glow_frame: int = -1
 
     @property
     def visible(self) -> bool:
@@ -107,6 +262,51 @@ class BattlefieldOverlay:
         self.theme = theme
         if self._visible:
             self.show_existing()
+
+    def _clear_glow_cards(self):
+        if self._glow_after_id is not None and self.root.winfo_exists():
+            try:
+                self.root.after_cancel(self._glow_after_id)
+            except Exception:
+                pass
+        self._glow_after_id = None
+        for card in self._glow_cards:
+            card.destroy()
+        self._glow_cards.clear()
+        self._fallback_glow_items.clear()
+        self._fallback_photos.clear()
+        self._last_glow_frame = -1
+
+    def _start_glow_animation(self):
+        if not self._glow_cards and not self._fallback_glow_items:
+            return
+        self._last_glow_frame = -1
+        self._tick_glow_animation()
+
+    def _tick_glow_animation(self):
+        self._glow_after_id = None
+        if not self._visible or (not self._glow_cards and not self._fallback_glow_items):
+            return
+        if not self.root.winfo_exists():
+            self._clear_glow_cards()
+            return
+        if self._fg_shown:
+            frame = glow2_frame_index(time.monotonic())
+            if frame != self._last_glow_frame:
+                self._last_glow_frame = frame
+                for card in self._glow_cards:
+                    card.update_frame(frame, show=True)
+                if self._fallback_glow_items and self.canvas is not None and self.canvas.winfo_exists():
+                    for item_id, gw, gh, rgb in self._fallback_glow_items:
+                        key = (gw, gh, rgb, frame)
+                        ph = self._fallback_photos.get(key)
+                        if ph is None:
+                            img = glow2_rgba_image(gw, gh, rgb, frame)
+                            ph = ImageTk.PhotoImage(img, master=self.win)
+                            self._fallback_photos[key] = ph
+                        self.canvas.itemconfigure(item_id, image=ph)
+        interval_ms = max(25, int(round(1000.0 / EFFECT_GLOW_FPS)))
+        self._glow_after_id = self.root.after(interval_ms, self._tick_glow_animation)
 
     def _ensure_window(self, monitor: dict[str, int]):
         left = int(monitor.get("left", 0))
@@ -127,7 +327,10 @@ class BattlefieldOverlay:
         self.win.update_idletasks()
         make_click_through(self.win, no_activate=True)
 
-    def _begin_frame(self, monitor: dict[str, int] | None, hotkeys: dict[str, str] | None) -> tuple[tk.Canvas, int, int, float]:
+    def _begin_frame(
+        self, monitor: dict[str, int] | None, hotkeys: dict[str, str] | None
+    ) -> tuple[tk.Canvas, int, int, float]:
+        self._clear_glow_cards()
         if monitor is None:
             monitor = {"left": 0, "top": 0, "width": 1920, "height": 1080}
         self._monitor = dict(monitor)
@@ -138,6 +341,7 @@ class BattlefieldOverlay:
         self.win.deiconify()
         make_click_through(self.win, no_activate=True)
         self._visible = True
+        self._fg_shown = True
         c = self.canvas
         c.delete("all")
         self._photos.clear()
@@ -145,13 +349,33 @@ class BattlefieldOverlay:
         h = int(self._monitor["height"])
         return c, w, h, h / REFERENCE_H
 
+    def set_foreground_shown(self, shown: bool):
+        """Temporarily withdraw/restore both the Tk overlay and Win32 Glow 2 cards on PoE2 alt-tab."""
+        if not self._visible:
+            return
+        if shown == self._fg_shown:
+            return
+        self._fg_shown = shown
+        if self.win is not None and self.win.winfo_exists():
+            if shown:
+                self.win.deiconify()
+                make_click_through(self.win, no_activate=True)
+            else:
+                self.win.withdraw()
+        for card in self._glow_cards:
+            card.set_visible(shown)
+
     def hide(self):
         self._visible = False
+        self._fg_shown = False
+        self._clear_glow_cards()
         if self.win is not None and self.win.winfo_exists():
             self.win.withdraw()
 
     def destroy(self):
         self._visible = False
+        self._fg_shown = False
+        self._clear_glow_cards()
         if self.win is not None and self.win.winfo_exists():
             self.win.destroy()
         self.win = None
@@ -164,9 +388,13 @@ class BattlefieldOverlay:
         if self._mode == "reserves_highlight" and self._last_loadout is not None:
             self.render_reserves_highlight(self._last_loadout, self._last_pool, self._monitor, hotkeys=self._last_hotkeys)
         elif self._mode == "reserves_saved":
-            self.render_reserves_saved(self._last_saved_counts[0], self._last_saved_counts[1], self._monitor, hotkeys=self._last_hotkeys)
+            self.render_reserves_saved(
+                self._last_saved_counts[0], self._last_saved_counts[1], self._monitor, hotkeys=self._last_hotkeys
+            )
         elif self._mode == "atlas_map" and self._last_loadout is not None:
-            self.render_atlas_summary(self._last_loadout, self._last_pool, self._monitor, hotkeys=self._last_hotkeys)
+            self.render_atlas_summary(
+                self._last_loadout, self._last_pool, self._monitor, scan=self._last_scan, hotkeys=self._last_hotkeys
+            )
         elif self._last_report is not None:
             self.render(self._last_report, self._last_scan, self._monitor, hotkeys=self._last_hotkeys)
 
@@ -194,6 +422,29 @@ class BattlefieldOverlay:
             font=("Segoe UI", max(7, int(round(8 * scale)))),
         )
 
+    def _attach_glow2_card(self, c: tk.Canvas, x0: int, y0: int, x1: int, y1: int, scale: float, color: tuple[int, int, int]):
+        """Attach a constantly rotating VaalAuras 'Glow 2' border onto one card rectangle."""
+        pad = max(4, int(round(5 * scale)))
+        gw = max(24, (x1 - x0) + pad * 2)
+        gh = max(24, (y1 - y0) + pad * 2)
+        mon_left = int(self._monitor.get("left", 0)) if self._monitor else 0
+        mon_top = int(self._monitor.get("top", 0)) if self._monitor else 0
+
+        if _IS_WIN and self.win is not None and self.win.winfo_exists():
+            owner = ctypes.windll.user32.GetAncestor(self.win.winfo_id(), 2) or self.win.winfo_id()
+            card = _Win32LayeredGlowCard(owner, mon_left + x0 - pad, mon_top + y0 - pad, gw, gh, color)
+            if card.valid:
+                card.update_frame(glow2_frame_index(time.monotonic()), show=True)
+                self._glow_cards.append(card)
+                return
+
+        # Cross-platform / fallback Tk canvas glow item
+        img = glow2_rgba_image(gw, gh, color, glow2_frame_index(time.monotonic()))
+        ph = ImageTk.PhotoImage(img, master=self.win)
+        self._photos.append(ph)
+        item_id = c.create_image((x0 + x1) * 0.5, (y0 + y1) * 0.5, image=ph)
+        self._fallback_glow_items.append((item_id, gw, gh, color))
+
     # ── Mode 1: Battlefield Placement Guide ──────────────────────────────────
 
     def render(
@@ -204,7 +455,7 @@ class BattlefieldOverlay:
         *,
         hotkeys: dict[str, str] | None = None,
     ):
-        """Paint optimal placements, roster-to-slot tags, synergy links, and outcome banner."""
+        """Paint optimal placements, Siege Weapon backline slot, roster tags, synergy lines, and outcome banner."""
         self._mode = "battlefield"
         self._last_report = report
         self._last_scan = scan
@@ -308,6 +559,42 @@ class BattlefieldOverlay:
                     font=("Segoe UI", max(7, int(round(7.5 * scale))), "bold"),
                 )
 
+        # 2b. If Siege Weapon is active, draw a dedicated golden SIEGE WEAPON guide at best.siege_slot!
+        if 0 <= best.siege_slot < NUM_SLOTS:
+            scx, scy = p_centers[best.siege_slot]
+            s_photo = _siege_badge_photo(badge_sz, _SIEGE_GOLD, self.win)
+            self._photos.append(s_photo)
+            c.create_image(scx, scy, image=s_photo)
+
+            pill_y = scy - badge_sz * 0.5 - 12 * scale
+            pw = max(38, int(round(44 * scale)))
+            ph = max(10, int(round(10 * scale)))
+            c.create_rectangle(scx - pw, pill_y - ph, scx + pw, pill_y + ph, fill="#1e1508", outline=_SIEGE_GOLD, width=2)
+            c.create_text(
+                scx, pill_y, text=f"{SHORT_SLOT_LABELS[best.siege_slot]} \u2022 SIEGE", fill=_SIEGE_GOLD,
+                font=("Segoe UI", max(8, int(round(8.8 * scale))), "bold"),
+            )
+            sub_y = scy + badge_sz * 0.5 + 13 * scale
+            bw = max(68, int(round(74 * scale)))
+            bh = max(10, int(round(11 * scale)))
+            c.create_rectangle(scx - bw, sub_y - bh, scx + bw, sub_y + bh, fill="#18120a", outline=_SIEGE_GOLD, width=1)
+            c.create_text(
+                scx, sub_y, text="Siege Weapon (Protected)", fill="#fff0c4",
+                font=("Segoe UI", max(7, int(round(8.0 * scale))), "bold"),
+            )
+            # Tag the bottom-left Siege Weapon box with "-> B1" so player drags it straight there!
+            if scan is not None and scan.siege_box is not None:
+                sx0, sy0, sx1, sy1 = scan.siege_box
+                c.create_rectangle(sx0, sy0, sx1, sy1, outline=_SIEGE_GOLD, width=3)
+                spw = max(24, int(round(26 * scale)))
+                sph = max(10, int(round(10 * scale)))
+                spx, spy = sx0 + spw + 3, sy0 + sph + 3
+                c.create_rectangle(spx - spw, spy - sph, spx + spw, spy + sph, fill="#1c1408", outline=_SIEGE_GOLD, width=2)
+                c.create_text(
+                    spx, spy, text=f"\u2192 {SHORT_SLOT_LABELS[best.siege_slot]}", fill=_SIEGE_GOLD,
+                    font=("Segoe UI", max(8, int(round(9 * scale))), "bold"),
+                )
+
         # 3. Paint crisp destination pills ("-> F1", "-> B3") right onto the bottom-left Roster Tray cards
         roster_boxes = [
             ref_roster_box_to_screen(x0, y0, x1, y1, w, h)
@@ -340,22 +627,38 @@ class BattlefieldOverlay:
                 font=("Segoe UI", max(8, int(round(9 * scale))), "bold"),
             )
 
+        # If Siege Weapon (or benching) leaves 1 roster card off the field, mark it clearly as BENCH!
+        if scan is not None and scan.roster_slots:
+            for r_idx in scan.roster_slots:
+                if r_idx not in used_roster_indices and 0 <= r_idx < len(roster_boxes):
+                    x0, y0, x1, y1 = roster_boxes[r_idx]
+                    c.create_rectangle(x0 + 1, y0 + 1, x1 - 1, y1 - 1, outline="#6f665d", width=2, dash=(5, 4))
+                    pw = max(24, int(round(26 * scale)))
+                    ph = max(9, int(round(9 * scale)))
+                    px, py = x0 + pw + 3, y0 + ph + 3
+                    c.create_rectangle(px - pw, py - ph, px + pw, py + ph, fill="#181514", outline="#8c8075", width=1)
+                    c.create_text(
+                        px, py, text="BENCH", fill="#c8beb4",
+                        font=("Segoe UI", max(7, int(round(8 * scale))), "bold"),
+                    )
+
         # 4. Top-left compact summary HUD pill
         status_col = self.theme.green if best.victory else self.theme.red
         outcome_word = "VICTORY" if best.victory else "DEFEAT"
+        siege_txt = f"  \u2022  Siege \u2192 {SHORT_SLOT_LABELS[best.siege_slot]}" if 0 <= best.siege_slot < NUM_SLOTS else ""
         delta_txt = ""
         if report.baseline is not None and report.baseline.player_initial_power > 0:
             saved_p = report.baseline.player_lost_power - best.player_lost_power
             if saved_p > 0:
                 delta_txt = f"  \u2022  Saved +{saved_p:,} Pwr"
 
-        title_line = f"VAALBATTLES  \u2022  {outcome_word}  (Losses: {best.player_permanent_losses} troops / -{best.player_lost_power:,} Pwr / -{best.player_lost_gold:,}g){delta_txt}"
+        title_line = f"VAALBATTLES  \u2022  {outcome_word}{siege_txt}  (Losses: {best.player_permanent_losses} troops / -{best.player_lost_power:,} Pwr / -{best.player_lost_gold:,}g){delta_txt}"
         hk_scan = self._last_hotkeys.get("scan", "F7")
         hk_hide = self._last_hotkeys.get("toggle_overlay", "F8")
         sub_line = f"Match each Roster card (\u2192 F1..B4) to its matching Battlefield slot   |   [{hk_scan}] Rescan   [{hk_hide}] Hide"
         self._draw_top_hud(c, scale, title_line, sub_line, status_col)
 
-    # ── Mode 2: Reserves Highlight Overlay (over NEW3 Army & Reserves modal) ─
+    # ── Mode 2: Reserves Highlight Overlay with VaalAuras Rotating Glow 2 ────
 
     def render_reserves_highlight(
         self,
@@ -365,7 +668,7 @@ class BattlefieldOverlay:
         *,
         hotkeys: dict[str, str] | None = None,
     ):
-        """Highlight which Reserve cards to TAKE and which YOUR ARMY cards to KEEP or SWAP OUT."""
+        """Highlight TAKE Reserve cards with constantly rotating VaalAuras Glow 2 + KEEP/SWAP OUT on YOUR ARMY."""
         self._mode = "reserves_highlight"
         self._last_loadout = loadout
         self._last_pool = list(pool)
@@ -374,23 +677,24 @@ class BattlefieldOverlay:
         army_boxes = reserves_army_boxes_for_screen(w, h)
         res_boxes = reserves_pool_boxes_for_screen(w, h)
 
-        # 1. Highlight RESERVE TROOPS cards to TAKE (bright glowing emerald frame + crisp TAKE pill!)
+        # 1. Highlight RESERVE TROOPS cards to TAKE with constantly rotating VaalAuras Glow 2!
         for res_idx, target_slot in sorted(loadout.take_reserves.items()):
             if not (0 <= res_idx < len(res_boxes)):
                 continue
             x0, y0, x1, y1 = res_boxes[res_idx]
-            # Outer dark contrast halo + glowing emerald double border
-            c.create_rectangle(x0 - 2, y0 - 2, x1 + 2, y1 + 2, outline="#081a10", width=max(4, int(round(5 * scale))))
-            c.create_rectangle(x0 - 1, y0 - 1, x1 + 1, y1 + 1, outline=_TAKE_GREEN, width=max(3, int(round(3.5 * scale))))
-            c.create_rectangle(x0 + 3, y0 + 3, x1 - 3, y1 - 3, outline="#b8ffda", width=1)
+            self._attach_glow2_card(c, x0, y0, x1, y1, scale, _TAKE_GLOW_RGB)
 
-            # Top banner pill: "TAKE -> I-1" straddling top edge so portrait face & count stay visible
+            # Crisp top-edge TAKE pill above the rotating glow so portrait & count stay crystal clear
             dst_army = loadout.reserve_to_army_slot.get(res_idx)
-            tag_txt = f"TAKE \u2192 {_ROSTER_CODES[dst_army]}" if (dst_army is not None and 0 <= dst_army < len(_ROSTER_CODES)) else f"TAKE ({SHORT_SLOT_LABELS[target_slot]})"
+            tag_txt = (
+                f"TAKE \u2192 {_ROSTER_CODES[dst_army]}"
+                if (dst_army is not None and 0 <= dst_army < len(_ROSTER_CODES))
+                else f"TAKE ({SHORT_SLOT_LABELS[target_slot]})"
+            )
             cx = (x0 + x1) * 0.5
             ph = max(9, int(round(9 * scale)))
-            py = y0 + int(round(4 * scale))
-            c.create_rectangle(x0 + 1, py - ph, x1 - 1, py + ph, fill="#0b2416", outline=_TAKE_GREEN, width=2)
+            py = y0 + int(round(3 * scale))
+            c.create_rectangle(x0 + 2, py - ph, x1 - 2, py + ph, fill="#091f13", outline=_TAKE_GREEN, width=2)
             c.create_text(
                 cx, py, text=tag_txt, fill=_TAKE_GREEN,
                 font=("Segoe UI", max(7, int(round(8.0 * scale))), "bold"),
@@ -403,12 +707,13 @@ class BattlefieldOverlay:
             x0, y0, x1, y1 = army_boxes[army_idx]
             c.create_rectangle(x0, y0, x1, y1, outline=_KEEP_TEAL, width=max(2, int(round(2.5 * scale))))
             ph = max(8, int(round(8.5 * scale)))
-            pw = max(28, int(round(32 * scale)))
+            pw = max(30, int(round(34 * scale)))
             px = (x0 + x1) * 0.5
             py = y0 + int(round(4 * scale))
+            lbl = "\u2713 BENCH" if target_slot < 0 else "\u2713 KEEP"
             c.create_rectangle(px - pw, py - ph, px + pw, py + ph, fill="#0c1f19", outline=_KEEP_TEAL, width=1)
             c.create_text(
-                px, py, text="\u2713 KEEP", fill=_KEEP_TEAL,
+                px, py, text=lbl, fill=_KEEP_TEAL,
                 font=("Segoe UI", max(7, int(round(7.6 * scale))), "bold"),
             )
 
@@ -425,12 +730,13 @@ class BattlefieldOverlay:
                 font=("Segoe UI", max(7, int(round(7.6 * scale))), "bold"),
             )
 
-        # 3. Top-left floating summary HUD (never overlaps YOUR ARMY or RESERVE TROOPS)
+        # 3. Top-left floating summary HUD
         best = loadout.report.best
         take_n = len(loadout.take_reserves)
         swap_n = len(loadout.swap_out_army)
         outcome_word = "VICTORY" if best.victory else "DEFEAT"
         accent = _TAKE_GREEN if best.victory else self.theme.red
+        siege_txt = f"  \u2022  7+1 Siege ({SHORT_SLOT_LABELS[loadout.siege_slot]})" if loadout.has_siege_weapon and 0 <= loadout.siege_slot < NUM_SLOTS else ""
 
         save_txt = ""
         if loadout.current_army_report is not None:
@@ -442,13 +748,16 @@ class BattlefieldOverlay:
         if take_n == 0:
             action_txt = "YOUR CURRENT ARMY IS ALREADY OPTIMAL! (0 swaps needed)"
         else:
-            action_txt = f"TAKE {take_n} GREEN Reserve card{'s' if take_n != 1 else ''}  \u2022  SWAP OUT {swap_n} AMBER Army card{'s' if swap_n != 1 else ''}"
+            action_txt = f"TAKE {take_n} GLOWING Reserve card{'s' if take_n != 1 else ''}  \u2022  SWAP OUT {swap_n} AMBER Army card{'s' if swap_n != 1 else ''}"
 
         hk_scan = self._last_hotkeys.get("scan", "F7")
         hk_hide = self._last_hotkeys.get("toggle_overlay", "F8")
-        title_line = f"VAALBATTLES  \u2022  MAP LOADOUT: {outcome_word}  (Power {loadout.selected_power:,}){save_txt}"
+        title_line = f"VAALBATTLES  \u2022  MAP LOADOUT: {outcome_word}{siege_txt}  (Power {loadout.selected_power:,}){save_txt}"
         sub_line = f"{action_txt}   |   [{hk_scan}] Rescan   [{hk_hide}] Hide"
         self._draw_top_hud(c, scale, title_line, sub_line, accent)
+
+        # Kick off smooth 30 FPS constantly rotating VaalAuras Glow 2 animation!
+        self._start_glow_animation()
 
     def render_reserves_saved(
         self,
@@ -465,10 +774,10 @@ class BattlefieldOverlay:
         hk_scan = self._last_hotkeys.get("scan", "F7")
         hk_hide = self._last_hotkeys.get("toggle_overlay", "F8")
         title_line = f"VAALBATTLES  \u2022  RESERVES SAVED  ({active_count} Active + {reserve_count} Reserves = {active_count + reserve_count} Squads)"
-        sub_line = f"Next: click any Atlas Map node and press [{hk_scan}] — recommended Reserves will glow green here!   [{hk_hide}] Hide"
+        sub_line = f"Next: click any Atlas Map node and press [{hk_scan}] — recommended Reserves will glow here!   [{hk_hide}] Hide"
         self._draw_top_hud(c, scale, title_line, sub_line, _TAKE_GREEN)
 
-    # ── Mode 3: Atlas Map Node Summary Overlay (beside NEW4 popup) ───────────
+    # ── Mode 3: Atlas Map Node Summary Overlay (anchored beside popup anywhere on screen) ─
 
     def render_atlas_summary(
         self,
@@ -476,13 +785,16 @@ class BattlefieldOverlay:
         pool: list[Squad],
         monitor: dict[str, int] | None,
         *,
+        scan: ScanResult | None = None,
         has_reserves: bool = True,
         hotkeys: dict[str, str] | None = None,
     ):
-        """Paint a clean dark Vaal recommendation card right beside the Atlas Map Node popup."""
+        """Paint a clean dark Vaal recommendation card neatly beside the Atlas Map popup anywhere on screen."""
         self._mode = "atlas_map"
         self._last_loadout = loadout
         self._last_pool = list(pool)
+        if scan is not None:
+            self._last_scan = scan
         c, w, h, scale = self._begin_frame(monitor, hotkeys)
 
         best = loadout.report.best
@@ -490,11 +802,14 @@ class BattlefieldOverlay:
         hk_scan = self._last_hotkeys.get("scan", "F7")
         hk_hide = self._last_hotkeys.get("toggle_overlay", "F8")
 
-        # Index pool squads by (source, idx) for crisp display
         pool_by_res = {sq.reserve_index: sq for sq in pool if sq.source == "reserve" and sq.reserve_index >= 0}
         pool_by_army = {sq.roster_index: sq for sq in pool if sq.source == "army" and sq.roster_index >= 0}
 
-        lines: list[tuple[str, str, bool]] = []  # (text, color, is_bold)
+        lines: list[tuple[str, str, bool]] = []
+        if loadout.has_siege_weapon:
+            s_lbl = SHORT_SLOT_LABELS[loadout.siege_slot] if 0 <= loadout.siege_slot < NUM_SLOTS else "Backline"
+            lines.append((f"\u2694 Siege Weapon Required  (7 Troops + Siege \u2192 {s_lbl})", _SIEGE_GOLD, True))
+
         req_str = ""
         if loadout.required_power > 0:
             chk = "\u2713" if loadout.meets_required_power else "\u2717 BELOW REQ"
@@ -504,8 +819,11 @@ class BattlefieldOverlay:
             _TAKE_GREEN if loadout.meets_required_power else t.red,
             True,
         ))
-        loss_str = f"Est. Losses: {best.player_permanent_losses} troops (-{best.player_lost_power:,} Pwr / -{best.player_lost_gold:,}g)"
-        lines.append((loss_str, t.text, False))
+        lines.append((
+            f"Est. Losses: {best.player_permanent_losses} troops (-{best.player_lost_power:,} Pwr / -{best.player_lost_gold:,}g)",
+            t.text,
+            False,
+        ))
 
         if loadout.current_army_report is not None:
             saved_p = loadout.current_army_report.best.player_lost_power - best.player_lost_power
@@ -530,7 +848,11 @@ class BattlefieldOverlay:
                     continue
                 r_num, c_num = divmod(res_idx, 4)
                 dst_a = loadout.reserve_to_army_slot.get(res_idx)
-                dst_txt = f"\u2192 {_ROSTER_CODES[dst_a]}" if (dst_a is not None and 0 <= dst_a < len(_ROSTER_CODES)) else f"\u2192 {SHORT_SLOT_LABELS[target_slot]}"
+                dst_txt = (
+                    f"\u2192 {_ROSTER_CODES[dst_a]}"
+                    if (dst_a is not None and 0 <= dst_a < len(_ROSTER_CODES))
+                    else f"\u2192 {SHORT_SLOT_LABELS[target_slot]}"
+                )
                 lines.append((f"  Row {r_num + 1}, Col {c_num + 1}: {sq.display_name} ({sq.count:,}) {dst_txt}", "#d8ffe8", False))
 
             if loadout.swap_out_army:
@@ -543,24 +865,36 @@ class BattlefieldOverlay:
                     lines.append((f"  {_ROSTER_CODES[a_idx]}: {sq.display_name} ({sq.count:,})", "#ffd8c4", False))
 
             lines.append(("", t.muted, False))
-            lines.append(("Open Reserves tab — cards will highlight automatically!", _TAKE_GREEN, True))
+            lines.append(("Open Reserves tab — cards will glow automatically!", _TAKE_GREEN, True))
 
-        # Place card neatly to the right of the centered Atlas Map Node popup (never covers the map popup!)
-        card_w = int(round(410 * scale))
+        # Place card neatly beside the actual Atlas Map popup origin (right side if space, else left side!)
+        card_w = int(round(420 * scale))
         line_h = int(round(19 * scale))
         hdr_h = int(round(36 * scale))
         ftr_h = int(round(24 * scale))
         card_h = hdr_h + len(lines) * line_h + ftr_h + int(round(16 * scale))
 
-        card_x = int(round(w * 0.5 + 224 * scale))
-        if card_x + card_w > w - 16:
-            card_x = max(16, w - card_w - 16)
-        card_y = int(round(max(80 * scale, min(h - card_h - 40 * scale, 390 * scale))))
+        use_scan = scan or self._last_scan
+        if use_scan is not None and use_scan.atlas_origin is not None:
+            ox, oy = use_scan.atlas_origin
+            popup_right = ox + 365.0 * scale
+            popup_left = ox - 45.0 * scale
+            if popup_right + card_w + 18 <= w:
+                card_x = int(round(popup_right + 16 * scale))
+            elif popup_left - card_w - 18 >= 0:
+                card_x = int(round(popup_left - card_w - 16 * scale))
+            else:
+                card_x = max(16, w - card_w - 16)
+            card_y = int(round(max(40 * scale, min(h - card_h - 40 * scale, oy - 75 * scale))))
+        else:
+            card_x = int(round(w * 0.5 + 224 * scale))
+            if card_x + card_w > w - 16:
+                card_x = max(16, w - card_w - 16)
+            card_y = int(round(max(80 * scale, min(h - card_h - 40 * scale, 390 * scale))))
 
         status_col = _TAKE_GREEN if best.victory else t.red
         outcome_word = "VICTORY" if best.victory else "DEFEAT"
 
-        # Card body + glowing border + header strip
         c.create_rectangle(
             card_x, card_y, card_x + card_w, card_y + card_h,
             fill=t.panel, outline=t.accent, width=2,
@@ -584,7 +918,6 @@ class BattlefieldOverlay:
             font=("Segoe UI", max(9, int(round(10 * scale))), "bold"),
         )
 
-        # Body lines
         cur_y = card_y + hdr_h + int(round(12 * scale))
         for txt, col, bold in lines:
             if txt:
@@ -595,7 +928,6 @@ class BattlefieldOverlay:
                 )
             cur_y += line_h
 
-        # Footer hotkey hint
         c.create_text(
             card_x + int(round(16 * scale)), card_y + card_h - int(round(12 * scale)),
             anchor="w", text=f"[{hk_scan}] Rescan   |   [{hk_hide}] Hide Overlay",
