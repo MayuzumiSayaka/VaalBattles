@@ -263,21 +263,40 @@ def main(argv: list[str] | None = None):
         cleaned_argv.append(arg)
     sys.argv[:] = cleaned_argv
 
-    _install_crash_handlers()
-    from vb_ui import VaalBattlesApp
+    from vb_tray import SingleInstanceGuard
 
-    root = tk.Tk()
-    orig_tk_exc = root.report_callback_exception
+    instance_guard = SingleInstanceGuard("VaalBattles")
+    if not instance_guard.acquire():
+        instance_guard.notify_existing()
+        return 0
 
-    def _tk_exc(exc, val, tb):
-        _write_crash_traceback("Unhandled Tk callback exception:", exc, val, tb)
-        orig_tk_exc(exc, val, tb)
+    try:
+        _install_crash_handlers()
+        from vb_ui import VaalBattlesApp
 
-    root.report_callback_exception = _tk_exc
-    root.withdraw()
-    VaalBattlesApp(root)
-    root.deiconify()
-    root.mainloop()
+        root = tk.Tk()
+        orig_tk_exc = root.report_callback_exception
+
+        def _tk_exc(exc, val, tb):
+            _write_crash_traceback("Unhandled Tk callback exception:", exc, val, tb)
+            orig_tk_exc(exc, val, tb)
+
+        root.report_callback_exception = _tk_exc
+        root.withdraw()
+        app = VaalBattlesApp(root)
+        app._instance_guard = instance_guard
+
+        def _wake_main_window():
+            try:
+                root.after(0, app._show_main_window)
+            except Exception:
+                pass
+
+        instance_guard.listen(_wake_main_window)
+        root.deiconify()
+        root.mainloop()
+    finally:
+        instance_guard.release()
     return 0
 
 

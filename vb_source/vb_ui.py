@@ -6,12 +6,14 @@ import json
 import os
 from pathlib import Path
 import queue
+import sys
+from tempfile import NamedTemporaryFile
 import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageDraw, ImageEnhance, ImageTk
 
 from vb_assets import resolve_asset
 from vb_brand import EYE_CENTER, EyeAnimationController, logo_with_gaze
@@ -52,6 +54,7 @@ from vb_troops import ARTWORK_REL, Troop, TroopCatalog, load_catalog, load_portr
 from vb_win32 import (
     DEFAULT_HOTKEYS,
     GlobalHotkeyManager,
+    activate_main_window,
     capture_game_frame,
     get_poe2_monitor_rect,
     is_app_or_poe2_in_foreground,
@@ -83,6 +86,7 @@ def _load_settings() -> dict:
         "objective": OBJECTIVE_PRESERVE,
         "allow_bench": False,
         "auto_show_overlay_on_scan": True,
+        "minimize_to_tray": False,
         "hotkeys": dict(DEFAULT_HOTKEYS),
         "saved_pool": [],
     }
@@ -137,10 +141,19 @@ def _deserialize_pool(raw_list, catalog: TroopCatalog) -> list[Squad]:
 
 
 def _save_settings(data: dict):
+    path = _settings_path()
+    tmp_path: Path | None = None
     try:
-        _settings_path().write_text(json.dumps(data, indent=2), encoding="utf-8")
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as fh:
+            tmp_path = Path(fh.name)
+            json.dump(data, fh, indent=2)
+        tmp_path.replace(path)
     except OSError:
-        pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 class TroopPickerDialog(tk.Toplevel):
@@ -370,6 +383,7 @@ class VaalBattlesApp:
         self.objective_var = tk.StringVar(value=self.settings.get("objective", OBJECTIVE_PRESERVE))
         self.allow_bench_var = tk.BooleanVar(value=bool(self.settings.get("allow_bench", False)))
         self.auto_overlay_var = tk.BooleanVar(value=bool(self.settings.get("auto_show_overlay_on_scan", True)))
+        self.minimize_to_tray_var = tk.BooleanVar(value=bool(self.settings.get("minimize_to_tray", False)))
         res_n = sum(1 for s in self.saved_pool if s.source == "reserve")
         init_hint = (
             f"Ready ({res_n} Reserves saved) — press F7 on an Atlas Map, Reserves, or Battlefield screen."
@@ -401,10 +415,11 @@ class VaalBattlesApp:
         # Track cursor across main window for animated Vaal eye emblem (never gated on OS visual effects)
         self.root.bind("<Motion>", self._on_window_motion, add="+")
         self.root.bind("<Leave>", self._on_window_leave, add="+")
+        self.root.bind("<Unmap>", self._on_root_unmap, add="+")
 
         # Start native Windows system tray icon
         if tray_supported():
-            logo_asset = resolve_asset(f"{ARTWORK_REL}/{self.theme.logo_file}", APP_DIR, DATA_DIR)
+            logo_asset = f"{ARTWORK_REL}/{self.theme.logo_file}"
             self._tray = SystemTrayIcon(
                 icon_asset=logo_asset,
                 dispatch=self._ui_queue.put,
@@ -415,6 +430,7 @@ class VaalBattlesApp:
                 get_state=lambda: {"overlay_visible": self.overlay.visible},
             )
             self._tray.start()
+            self._update_tray_tooltip()
 
         # Warm up EasyOCR in background so first F7 live scan is fast!
         self.scanner.warmup_ocr_async()
@@ -423,10 +439,41 @@ class VaalBattlesApp:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(80, self._tick)
 
+    def _update_tray_tooltip(self):
+        if self._tray is not None and self._tray.active:
+            self._tray.set_tooltip("VaalBattles — Overlay Active" if self.overlay.visible else "VaalBattles — Ready")
+
     def _show_main_window(self):
-        self.root.deiconify()
-        self.root.lift()
-        self.root.focus_force()
+        try:
+            self.root.deiconify()
+            self.root.state("normal")
+            self.root.lift()
+            self.root.focus_force()
+            activate_main_window(self.root)
+        except tk.TclError:
+            pass
+
+    def _hide_to_tray_if_iconic(self):
+        if not bool(self.minimize_to_tray_var.get()):
+            return
+        if self._tray is None or not self._tray.active:
+            return
+        try:
+            if self.root.state() == "iconic":
+                self.root.withdraw()
+        except tk.TclError:
+            pass
+
+    def _on_root_unmap(self, event):
+        if event.widget is not self.root or not bool(self.minimize_to_tray_var.get()):
+            return
+        if self._tray is None or not self._tray.active:
+            return
+        try:
+            if self.root.state() == "iconic":
+                self.root.after(10, self._hide_to_tray_if_iconic)
+        except tk.TclError:
+            pass
 
     def _render_eye_frame(self, dx: int, dy: int, blink: float):
         if self._logo_master is None or not hasattr(self, "header_canvas") or not self.header_canvas.winfo_exists():
@@ -459,9 +506,14 @@ class VaalBattlesApp:
         logo = load_artwork(self.theme.logo_file)
         if logo is not None:
             try:
-                ico = ImageTk.PhotoImage(logo.resize((32, 32), Image.Resampling.LANCZOS), master=self.root)
-                self.root.iconphoto(True, ico)
-                self._win_ico = ico
+                artwork = ImageEnhance.Brightness(logo.convert("RGBA")).enhance(1.20)
+                icons = [
+                    ImageTk.PhotoImage(artwork.resize((size, size), Image.Resampling.LANCZOS), master=self.root)
+                    for size in (16, 24, 32, 48, 64, 128, 256)
+                ]
+                self.root.iconphoto(True, *icons)
+                self.root.iconphoto(False, *icons)
+                self._win_icos = icons
             except Exception:
                 pass
 
@@ -590,7 +642,15 @@ class VaalBattlesApp:
             command=self._save_prefs,
             bg=t.panel, fg=t.text, selectcolor=t.panel_3, activebackground=t.panel,
             activeforeground=t.text, font=("Segoe UI", 8),
-        ).pack(side="left", padx=(0, 12))
+        ).pack(side="left", padx=(0, 8))
+
+        if tray_supported():
+            tk.Checkbutton(
+                left_ctrl, text="Minimize to tray", variable=self.minimize_to_tray_var,
+                command=self._save_prefs,
+                bg=t.panel, fg=t.text, selectcolor=t.panel_3, activebackground=t.panel,
+                activeforeground=t.text, font=("Segoe UI", 8),
+            ).pack(side="left", padx=(0, 10))
 
         self.btn_view_toggle = styled_button(
             left_ctrl, "Viewing: Optimal", self._toggle_view_mode, t, padx=9, pady=3, font_size=8,
@@ -717,6 +777,7 @@ class VaalBattlesApp:
         self.settings["objective"] = self.objective_var.get()
         self.settings["allow_bench"] = bool(self.allow_bench_var.get())
         self.settings["auto_show_overlay_on_scan"] = bool(self.auto_overlay_var.get())
+        self.settings["minimize_to_tray"] = bool(self.minimize_to_tray_var.get())
         self.settings["saved_pool"] = _serialize_pool(self.saved_pool)
         _save_settings(self.settings)
 
@@ -725,6 +786,8 @@ class VaalBattlesApp:
         self._save_prefs()
         apply_dark_titlebar(self.root, self.theme)
         self._set_window_icon()
+        if self._tray is not None and self._tray.active:
+            self._tray.set_icon(f"{ARTWORK_REL}/{self.theme.logo_file}")
         self.overlay.set_theme(self.theme)
         self._build_ui()
 
@@ -1146,6 +1209,7 @@ class VaalBattlesApp:
         if hasattr(self, "overlay_btn") and self.overlay_btn.winfo_exists():
             state = "ON" if self.overlay.visible else "OFF"
             self.overlay_btn.configure(text=f"Overlay: {state} [{self.hotkeys['toggle_overlay']}]")
+        self._update_tray_tooltip()
 
     # ── Interactive Rendering ────────────────────────────────────────────────
 
@@ -1636,6 +1700,11 @@ class VaalBattlesApp:
 
     # ── Periodic Event Pump (Hotkeys + Foreground Overlay Hygiene) ───────────
 
+    def _report_tick_exception(self):
+        report_exc = getattr(getattr(self, "root", None), "report_callback_exception", None)
+        if callable(report_exc):
+            report_exc(*sys.exc_info())
+
     def _tick(self):
         try:
             while True:
@@ -1643,16 +1712,20 @@ class VaalBattlesApp:
                     cb = self._ui_queue.get_nowait()
                 except queue.Empty:
                     break
-                cb()
+                try:
+                    cb()
+                except Exception:
+                    self._report_tick_exception()
             for action in self.hotkey_mgr.poll():
-                if action == "scan":
-                    self.scan_live_game()
-                elif action == "toggle_overlay":
-                    self.toggle_overlay()
-                elif action == "show_window":
-                    self.root.deiconify()
-                    self.root.lift()
-                    self.root.focus_force()
+                try:
+                    if action == "scan":
+                        self.scan_live_game()
+                    elif action == "toggle_overlay":
+                        self.toggle_overlay()
+                    elif action == "show_window":
+                        self._show_main_window()
+                except Exception:
+                    self._report_tick_exception()
 
             # Lightweight auto-highlight watcher: automatically glows recommended Reserve cards
             # the instant the player switches back to the Reserves tab after scanning an Atlas Map!
@@ -1686,9 +1759,14 @@ class VaalBattlesApp:
                 else:
                     if self.overlay.win and self.overlay.win.winfo_exists() and self.overlay.win.state() == "withdrawn":
                         self.overlay.win.deiconify()
+        except Exception:
+            self._report_tick_exception()
         finally:
-            if self.root.winfo_exists():
-                self.root.after(100, self._tick)
+            try:
+                if self.root.winfo_exists():
+                    self.root.after(100, self._tick)
+            except tk.TclError:
+                pass
 
     def _clear_reserves_watch_busy(self):
         self._reserves_watch_busy = False
@@ -1717,6 +1795,9 @@ class VaalBattlesApp:
         if self._tray is not None:
             self._tray.stop()
             self._tray = None
+        guard = getattr(self, "_instance_guard", None)
+        if guard is not None:
+            guard.release()
         self.hotkey_mgr.stop()
         self.overlay.destroy()
         self.root.destroy()

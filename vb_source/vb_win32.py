@@ -42,6 +42,10 @@ if sys.platform == "win32":
         wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT,
     ]
     _USER32.SetWindowPos.restype = wintypes.BOOL
+    _USER32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    _USER32.ShowWindow.restype = wintypes.BOOL
+    _USER32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    _USER32.SetForegroundWindow.restype = wintypes.BOOL
     _USER32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
     _USER32.RegisterHotKey.restype = wintypes.BOOL
     _USER32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
@@ -125,21 +129,89 @@ def is_app_or_poe2_in_foreground() -> bool:
     return is_poe2_in_foreground()
 
 
+def activate_main_window(window) -> None:
+    """Restore and bring a Tk top-level window to the Win32 foreground."""
+    if _USER32 is None or window is None:
+        return
+    try:
+        window.update_idletasks()
+        hwnd = _USER32.GetAncestor(window.winfo_id(), 2) or window.winfo_id()
+        _USER32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        _USER32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+
 def get_poe2_monitor_rect() -> dict[str, int]:
     """Return the mss monitor dict covering Path of Exile 2 (or primary monitor fallback)."""
     poe_rc = find_poe2_window_rect()
     with mss.mss() as sct:
         monitors = sct.monitors[1:] or sct.monitors
         if poe_rc is not None:
-            cx = (poe_rc[0] + poe_rc[2]) * 0.5
-            cy = (poe_rc[1] + poe_rc[3]) * 0.5
+            rl, rt, rr, rb = poe_rc
+            cx = (rl + rr) * 0.5
+            cy = (rt + rb) * 0.5
+            best_mon = None
+            best_area = 0
             for mon in monitors:
-                if (
-                    mon["left"] <= cx < mon["left"] + mon["width"]
-                    and mon["top"] <= cy < mon["top"] + mon["height"]
-                ):
+                ml, mt = int(mon["left"]), int(mon["top"])
+                mr, mb = ml + int(mon["width"]), mt + int(mon["height"])
+                if ml <= cx < mr and mt <= cy < mb:
                     return dict(mon)
+                area = max(0, min(rr, mr) - max(rl, ml)) * max(0, min(rb, mb) - max(rt, mt))
+                if area > best_area:
+                    best_area = area
+                    best_mon = mon
+            if best_mon is not None:
+                return dict(best_mon)
         return dict(monitors[0])
+
+
+def _grab_dxcam_monitor_bgr(mon: dict[str, int]) -> np.ndarray | None:
+    """Fallback single-frame DXcam grab matching exact DXGI DesktopCoordinates for dual-monitor setups."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import dxcam
+    except ImportError:
+        return None
+    target_l = int(mon.get("left", 0))
+    target_t = int(mon.get("top", 0))
+    target_w = int(mon.get("width", 0))
+    target_h = int(mon.get("height", 0))
+    target_rect = (target_l, target_t, target_l + target_w, target_t + target_h)
+    candidates: list[tuple[int, int]] = []
+    try:
+        factory = getattr(dxcam, "__factory", None)
+        outputs_by_dev = getattr(factory, "outputs", ()) if factory is not None else ()
+        for dev_idx, outputs in enumerate(outputs_by_dev):
+            for out_idx, out in enumerate(outputs):
+                rc = getattr(getattr(out, "desc", None), "DesktopCoordinates", None)
+                if rc is not None and (rc.left, rc.top, rc.right, rc.bottom) == target_rect:
+                    candidates.append((dev_idx, out_idx))
+    except Exception:
+        pass
+    if not candidates:
+        candidates.append((0, 0))
+    for dev_idx, out_idx in candidates:
+        cam = None
+        try:
+            cam = dxcam.create(device_idx=dev_idx, output_idx=out_idx, output_color="BGR")
+            if cam is not None and int(cam.width) == target_w and int(cam.height) == target_h:
+                frame = cam.grab()
+                if frame is None:
+                    frame = cam.grab()
+                if frame is not None and frame.any():
+                    return np.asarray(frame, dtype=np.uint8)
+        except Exception:
+            pass
+        finally:
+            if cam is not None:
+                try:
+                    del cam
+                except Exception:
+                    pass
+    return None
 
 
 def capture_game_frame() -> tuple[np.ndarray, dict[str, int]]:
@@ -149,6 +221,11 @@ def capture_game_frame() -> tuple[np.ndarray, dict[str, int]]:
         raw = sct.grab(mon)
         bgra = np.asarray(raw, dtype=np.uint8)
         bgr = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
+    if not bgr.any():
+        # Exclusive Fullscreen / MPO can make MSS BitBlt return an all-black frame while DXcam succeeds.
+        cam_bgr = _grab_dxcam_monitor_bgr(mon)
+        if cam_bgr is not None:
+            return cam_bgr, mon
     return bgr, mon
 
 
