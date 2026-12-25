@@ -1015,6 +1015,34 @@ class MonteCarloSummary:
     lost_gold_p50: int
     lost_gold_p90: int
     elapsed_ms: float
+    # Priority player focus target: enemy squad most likely to kill your troops / threaten your Siege shield
+    focus_slot: int = -1
+    focus_troop_name: str = ""
+    focus_kill_share: float = 0.0          # Fraction (0..1) of total player Power losses caused by focus_slot
+    focus_top_killer_prob: float = 0.0     # Probability (0..1) focus_slot is the #1 killer in a battle
+    focus_expected_troops_killed: float = 0.0
+    focus_reason: str = ""
+    enemy_kill_shares: tuple[float, ...] = (0.0,) * NUM_SLOTS
+
+
+@dataclass
+class LiveBattleUpdate:
+    """Live in-battle win probability estimate as player & enemy armies deplete during combat."""
+
+    player_power_now: int
+    player_power_init: int
+    enemy_power_now: int
+    enemy_power_init: int
+    player_pct: float        # 0.0 .. 1.0
+    enemy_pct: float         # 0.0 .. 1.0
+    win_rate: float          # 0.0 .. 1.0
+    ci99_half_width: float
+    focus_slot: int = -1
+    focus_troop_name: str = ""
+    focus_kill_share: float = 0.0
+    status: str = "fighting"  # "fighting" | "victory" | "defeat"
+    simulations: int = 0
+    elapsed_ms: float = 0.0
 
 
 # Precomputed target priority orders for vectorized NumPy Monte Carlo simulation
@@ -1066,7 +1094,7 @@ def _mc_chunk_worker(
     siege_slot: int,
     p_active_slots: tuple[int, ...],
     e_active_slots: tuple[int, ...],
-) -> tuple[int, int, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Run one vectorized chunk of `m` randomized PoE2 battles (Magic blue / Rare yellow enemy modifiers)."""
     rng = np.random.default_rng(seed)
     rows = np.arange(m, dtype=np.int64)
@@ -1106,6 +1134,16 @@ def _mc_chunk_worker(
 
     p_init_pwr = (p_cnt * p_pwr).astype(np.float32)
     e_init_pwr = (e_cnt * e_pwr).astype(np.float32)
+    # Per-HP permanent Army Power & troop mortality weights (Undying units never suffer permanent loss)
+    p_pwr_per_hp = np.where(p_never_rem, 0.0, p_pwr / np.maximum(1.0, p_uhp)).astype(np.float32)
+    p_cnt_per_hp = np.where(p_never_rem, 0.0, 1.0 / np.maximum(1.0, p_uhp)).astype(np.float32)
+    # Weight damage against the Siege Weapon's frontline shield extra so Siege-breakers rank as top focus target!
+    siege_shield_slot = (siege_slot - NUM_COLS) if (NUM_COLS <= siege_slot < NUM_SLOTS) else -1
+    if 0 <= siege_shield_slot < NUM_COLS:
+        p_pwr_per_hp[siege_shield_slot] *= np.float32(1.45)
+
+    e_kill_pwr = np.zeros((m, NUM_SLOTS), dtype=np.float32)
+    e_kill_cnt = np.zeros((m, NUM_SLOTS), dtype=np.float32)
     has_any_daze = bool(p_daze_close.any() or p_daze_dist.any() or e_daze_close.any() or e_daze_dist.any())
 
     dt = np.float32(1.0)
@@ -1147,7 +1185,7 @@ def _mc_chunk_worker(
             dealt = np.where(has_t, p_hp[:, s] * p_dps_rate[:, s] * p_mult[s, t_slot] * e_dr[rows, t_slot] * d_factor * dt, 0.0)
             dmg_e[rows, t_slot] += dealt
 
-        # Enemy attacks
+        # Enemy attacks (and attribute actual player losses to each enemy slot!)
         for s in e_active_slots:
             if sim_t <= e_delay[s]:
                 continue
@@ -1173,6 +1211,10 @@ def _mc_chunk_worker(
                     raw_df = np.maximum(0.0, 1.0 - np.minimum(1.0, (dazer_p / own_p) / 0.25))
                     d_factor = np.where(e_unstop_run[:, s], 1.0, raw_df)
             dealt = np.where(has_t, e_hp[:, s] * e_dps_rate[:, s] * e_mult[s, t_slot] * d_factor * dt, 0.0)
+            # Cap effective attributed kill damage by target's remaining HP so overkill never inflates threat
+            eff_dealt = np.minimum(dealt, p_hp[rows, t_slot])
+            e_kill_pwr[:, s] += eff_dealt * p_pwr_per_hp[t_slot]
+            e_kill_cnt[:, s] += eff_dealt * p_cnt_per_hp[t_slot]
             dmg_p[rows, t_slot] += dealt
 
         np.maximum(0.0, e_hp - dmg_e, out=e_hp)
@@ -1200,7 +1242,17 @@ def _mc_chunk_worker(
     lost_troops = perm.sum(axis=1).astype(np.float32)
     lost_power = (perm * p_pwr[None, :]).sum(axis=1).astype(np.float32)
     lost_gold = (perm * p_gold[None, :]).sum(axis=1).astype(np.float32)
-    return wins, siege_ok, lost_troops, lost_power, lost_gold
+
+    # Aggregate per-enemy kill attribution across this chunk (sums + how often each slot was the #1 killer!)
+    e_kill_pwr_sum = e_kill_pwr.sum(axis=0, dtype=np.float64)
+    e_kill_cnt_sum = e_kill_cnt.sum(axis=0, dtype=np.float64)
+    any_killed = e_kill_pwr.max(axis=1) > 1e-3
+    top_killer_counts = np.zeros(NUM_SLOTS, dtype=np.int64)
+    if any_killed.any():
+        winners_k = np.argmax(e_kill_pwr[any_killed], axis=1)
+        top_killer_counts = np.bincount(winners_k, minlength=NUM_SLOTS).astype(np.int64)
+
+    return wins, siege_ok, lost_troops, lost_power, lost_gold, e_kill_pwr_sum, e_kill_cnt_sum, top_killer_counts
 
 
 def simulate_battle_monte_carlo(
@@ -1334,6 +1386,9 @@ def simulate_battle_monte_carlo(
     all_troops = np.concatenate([r[2] for r in chunk_out])
     all_pwr = np.concatenate([r[3] for r in chunk_out])
     all_gold = np.concatenate([r[4] for r in chunk_out])
+    tot_ek_pwr = sum(r[5] for r in chunk_out)
+    tot_ek_cnt = sum(r[6] for r in chunk_out)
+    tot_top_k = sum(r[7] for r in chunk_out)
 
     win_rate = tot_wins / float(n_sims)
     siege_rate = tot_siege_ok / float(n_sims)
@@ -1346,6 +1401,39 @@ def simulate_battle_monte_carlo(
     t10, t50, t90 = np.percentile(all_troops, (10, 50, 90))
     p50, p90 = np.percentile(all_pwr, (50, 90))
     g50, g90 = np.percentile(all_gold, (50, 90))
+
+    # Identify #1 Priority Focus Target: enemy squad most likely to kill your troops / break Siege shield!
+    sum_ek = float(tot_ek_pwr.sum())
+    if sum_ek > 1e-6:
+        shares = tuple(float(tot_ek_pwr[i] / sum_ek) for i in range(NUM_SLOTS))
+        focus_slot = int(np.argmax(tot_ek_pwr))
+    elif e_active_slots:
+        # Fallback if player took literally 0 losses (e.g. Royal Knight immunity): pick highest raw enemy DPS
+        shares = (0.0,) * NUM_SLOTS
+        focus_slot = max(e_active_slots, key=lambda s: float(e_cnt[s] * e_udps[s]))
+    else:
+        shares = (0.0,) * NUM_SLOTS
+        focus_slot = -1
+
+    focus_name = ""
+    focus_share = 0.0
+    focus_top_prob = 0.0
+    focus_exp_troops = 0.0
+    focus_reason = ""
+    if 0 <= focus_slot < NUM_SLOTS and e_grid[focus_slot] is not None:
+        fsq = e_grid[focus_slot]
+        focus_name = fsq.display_name
+        focus_share = shares[focus_slot]
+        focus_top_prob = float(tot_top_k[focus_slot]) / float(n_sims)
+        focus_exp_troops = float(tot_ek_cnt[focus_slot]) / float(n_sims)
+        siege_col = (siege_slot - NUM_COLS) if (NUM_COLS <= siege_slot < NUM_SLOTS) else -1
+        if focus_share > 0.01:
+            if siege_col >= 0 and (focus_slot % NUM_COLS) == siege_col:
+                focus_reason = f"Threatens Siege shield \u2022 {focus_share * 100:.0f}% of your losses (#1 killer in {focus_top_prob * 100:.0f}% of sims)"
+            else:
+                focus_reason = f"Causes {focus_share * 100:.0f}% of your losses (#1 killer in {focus_top_prob * 100:.0f}% of sims)"
+        else:
+            focus_reason = "Highest-DPS enemy squad on the field"
 
     return MonteCarloSummary(
         simulations=n_sims,
@@ -1360,6 +1448,108 @@ def simulate_battle_monte_carlo(
         lost_power_p90=int(round(float(p90))),
         lost_gold_p50=int(round(float(g50))),
         lost_gold_p90=int(round(float(g90))),
+        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        focus_slot=focus_slot,
+        focus_troop_name=focus_name,
+        focus_kill_share=focus_share,
+        focus_top_killer_prob=focus_top_prob,
+        focus_expected_troops_killed=focus_exp_troops,
+        focus_reason=focus_reason,
+        enemy_kill_shares=shares,
+    )
+
+
+def simulate_live_battle_state(
+    initial_player_grid: Sequence[Squad | None],
+    initial_enemy_grid: Sequence[Squad | None],
+    *,
+    player_power_now: int,
+    player_power_init: int,
+    enemy_power_now: int,
+    enemy_power_init: int,
+    siege_slot: int = -1,
+    n_simulations: int = 10_000,
+) -> LiveBattleUpdate:
+    """Dynamically estimate live Win Probability as player & enemy armies deplete mid-battle!"""
+    t0 = time.perf_counter()
+    p_init = max(1, int(player_power_init))
+    e_init = max(1, int(enemy_power_init))
+    p_now = max(0, min(p_init, int(player_power_now)))
+    e_now = max(0, min(e_init, int(enemy_power_now)))
+    p_pct = p_now / float(p_init)
+    e_pct = e_now / float(e_init)
+
+    if e_now <= 0 and p_now > 0:
+        return LiveBattleUpdate(
+            player_power_now=p_now, player_power_init=p_init,
+            enemy_power_now=0, enemy_power_init=e_init,
+            player_pct=p_pct, enemy_pct=0.0,
+            win_rate=1.0, ci99_half_width=0.0,
+            status="victory", simulations=0,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+    if p_now <= 0:
+        return LiveBattleUpdate(
+            player_power_now=0, player_power_init=p_init,
+            enemy_power_now=e_now, enemy_power_init=e_init,
+            player_pct=0.0, enemy_pct=e_pct,
+            win_rate=0.0, ci99_half_width=0.0,
+            status="defeat", simulations=0,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+
+    # Scale each deployed squad cleanly by live depletion fraction (frontline absorbs attrition slightly faster than backline!)
+    def _deplete_grid(grid: Sequence[Squad | None], ratio: float) -> list[Squad | None]:
+        out: list[Squad | None] = [None] * NUM_SLOTS
+        active = [(i, sq) for i, sq in enumerate(grid[:NUM_SLOTS]) if sq is not None and sq.count > 0]
+        if not active:
+            return out
+        # Frontline slots take heavier early attrition (~1.25x loss share) than backline (~0.75x) while exact total ratio matches HUD power!
+        loss_frac = max(0.0, min(1.0, 1.0 - ratio))
+        has_front = any(i < NUM_COLS for i, _ in active)
+        has_back = any(i >= NUM_COLS for i, _ in active)
+        weights = []
+        for i, sq in active:
+            w = (1.25 if i < NUM_COLS else 0.75) if (has_front and has_back) else 1.0
+            weights.append(w * sq.total_power)
+        w_sum = sum(weights) or 1.0
+        tot_pwr = sum(sq.total_power for _, sq in active) or 1.0
+        target_lost_pwr = tot_pwr * loss_frac
+        for (i, sq), w in zip(active, weights):
+            slot_lost = target_lost_pwr * (w / w_sum)
+            keep_frac = max(0.0, min(1.0, 1.0 - slot_lost / max(1.0, float(sq.total_power))))
+            rem_cnt = int(round(sq.count * keep_frac))
+            if rem_cnt > 0:
+                out[i] = Squad(
+                    troop=sq.troop, count=rem_cnt,
+                    roster_index=sq.roster_index, tier=sq.tier,
+                    source=sq.source, reserve_index=sq.reserve_index,
+                )
+        # Ensure at least 1 unit remains if power > 0
+        if not any(out) and active:
+            i0, sq0 = max(active, key=lambda x: x[1].total_power)
+            out[i0] = Squad(troop=sq0.troop, count=1, roster_index=sq0.roster_index, tier=sq0.tier)
+        return out
+
+    live_p = _deplete_grid(initial_player_grid, p_pct)
+    live_e = _deplete_grid(initial_enemy_grid, e_pct)
+    mc = simulate_battle_monte_carlo(
+        live_p, live_e, n_simulations=max(4_000, min(25_000, int(n_simulations))), siege_slot=siege_slot, seed=2026
+    )
+    return LiveBattleUpdate(
+        player_power_now=p_now,
+        player_power_init=p_init,
+        enemy_power_now=e_now,
+        enemy_power_init=e_init,
+        player_pct=p_pct,
+        enemy_pct=e_pct,
+        win_rate=mc.win_rate,
+        ci99_half_width=mc.ci99_half_width,
+        focus_slot=mc.focus_slot,
+        focus_troop_name=mc.focus_troop_name,
+        focus_kill_share=mc.focus_kill_share,
+        status="fighting",
+        simulations=mc.simulations,
         elapsed_ms=(time.perf_counter() - t0) * 1000.0,
     )
 

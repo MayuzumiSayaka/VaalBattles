@@ -71,6 +71,7 @@ ROSTER_ROWS_REF_Y: tuple[tuple[float, float], ...] = (
 ROSTER_TOTAL_POWER_REF = (365.0, 868.0, 462.0, 900.0)   # Anchored left & bottom
 CENTER_PLAYER_POWER_REF = (845.0, 920.0, 942.0, 954.0)  # Anchored center & bottom
 CENTER_ENEMY_POWER_REF = (982.0, 920.0, 1085.0, 954.0)  # Anchored center & bottom
+CENTER_POWER_BAR_REF = (812.0, 956.0, 1108.0, 976.0)    # Tug-of-war gold/red bar below power numbers
 
 # Army Management / Reserves modal boxes (1920x1080, horizontally center-anchored, vertically scaled).
 RESERVES_ARMY_COLS_REF_X: tuple[tuple[float, float], ...] = (
@@ -1036,6 +1037,99 @@ class BattlefieldScanner:
             center=(cx, cy),
             inferred=True,
         )
+
+    def _detect_bar_and_powers_at_top(
+        self, frame_bgr: np.ndarray, scale: float
+    ) -> tuple[bool, int | None, int | None]:
+        """Fallback live-combat detector if PoE2 places the gold/crimson tug-of-war bar at top-center."""
+        h, w = frame_bgr.shape[:2]
+        x0 = max(0, int(round(w * 0.5 - 260.0 * scale)))
+        x1 = min(w, int(round(w * 0.5 + 260.0 * scale)))
+        y0 = max(0, int(round(6.0 * scale)))
+        y1 = min(h, int(round(125.0 * scale)))
+        band = frame_bgr[y0:y1, x0:x1]
+        if band.size == 0:
+            return False, None, None
+        b = band[:, :, 0].astype(np.int16)
+        g = band[:, :, 1].astype(np.int16)
+        r = band[:, :, 2].astype(np.int16)
+        bar_mask = ((r >= 70) & (r - g >= 24) & (r - b >= 24)) | ((r >= 95) & (g >= 70) & (r - b >= 35))
+        row_counts = bar_mask.sum(axis=1)
+        min_span = max(80, int(round(115.0 * scale)))
+        bar_rows = np.where(row_counts >= min_span)[0]
+        if bar_rows.size < max(3, int(round(4.0 * scale))):
+            return False, None, None
+        ry0 = int(bar_rows[0])
+        ry1 = int(bar_rows[-1]) + 1
+        if (ry1 - ry0) > int(round(28.0 * scale)):
+            return False, None, None
+        col_hits = np.where(bar_mask[ry0:ry1, :].any(axis=0))[0]
+        if col_hits.size < min_span:
+            return False, None, None
+        bx0 = x0 + int(col_hits[0])
+        bx1 = x0 + int(col_hits[-1]) + 1
+        by0 = y0 + ry0
+        by1 = y0 + ry1
+
+        # Try reading left & right integers above, below, or flanking the detected top bar
+        dy = int(round(32.0 * scale))
+        dx = int(round(105.0 * scale))
+        candidates = (
+            ((bx0 - int(round(15 * scale)), by0 - dy, bx0 + dx, by0 + 2),
+             (bx1 - dx, by0 - dy, bx1 + int(round(15 * scale)), by0 + 2)),
+            ((bx0 - int(round(15 * scale)), by1 - 2, bx0 + dx, by1 + dy),
+             (bx1 - dx, by1 - 2, bx1 + int(round(15 * scale)), by1 + dy)),
+            ((bx0 - dx, by0 - int(round(8 * scale)), bx0 - 4, by1 + int(round(8 * scale))),
+             (bx1 + 4, by0 - int(round(8 * scale)), bx1 + dx, by1 + int(round(8 * scale)))),
+        )
+        for lp, rp in candidates:
+            lx0, ly0, lx1, ly1 = max(0, lp[0]), max(0, lp[1]), min(w, lp[2]), min(h, lp[3])
+            rx0, ry0c, rx1, ry1c = max(0, rp[0]), max(0, rp[1]), min(w, rp[2]), min(h, rp[3])
+            if lx1 <= lx0 + 10 or ly1 <= ly0 + 8 or rx1 <= rx0 + 10 or ry1c <= ry0c + 8:
+                continue
+            p_pwr = self._ocr.read_int(frame_bgr[ly0:ly1, lx0:lx1], has_plaque_box=False, scale=scale)
+            e_pwr = self._ocr.read_int(frame_bgr[ry0c:ry1c, rx0:rx1], has_plaque_box=False, scale=scale)
+            if p_pwr is not None and e_pwr is not None:
+                return True, p_pwr, e_pwr
+        return False, None, None
+
+    def scan_live_battle_powers(self, frame_bgr: np.ndarray) -> tuple[bool, int | None, int | None]:
+        """Ultra-fast (~15ms) live combat poll of Player vs Enemy remaining Army Power / Troop counts.
+
+        Checks the bottom-center Battlefield power bar first (zero false positives on Atlas/Reserves),
+        then falls back to top-center if PoE2 repositions the tug-of-war bar during active combat.
+        Returns (hud_present, player_value, enemy_value).
+        """
+        if frame_bgr is None or frame_bgr.size == 0:
+            return False, None, None
+        h, w = frame_bgr.shape[:2]
+        scale = h / REFERENCE_H
+
+        # Quick check that the gold/crimson bottom-center Battlefield power bar is actually on screen
+        bar_box = ref_bottom_center_box_to_screen(*CENTER_POWER_BAR_REF, w, h)
+        bar = frame_bgr[bar_box[1]:bar_box[3], bar_box[0]:bar_box[2]]
+        if bar.size > 0:
+            b = bar[:, :, 0].astype(np.int16)
+            g = bar[:, :, 1].astype(np.int16)
+            r = bar[:, :, 2].astype(np.int16)
+            crimson = (r >= 70) & (r - g >= 24) & (r - b >= 24)
+            gold = (r >= 95) & (g >= 70) & (r - b >= 35)
+            bar_mask = crimson | gold
+            col_cov = float(bar_mask.any(axis=0).mean())
+            area_frac = float(bar_mask.mean())
+            if area_frac >= 0.08 and col_cov >= 0.45:
+                p_box = ref_bottom_center_box_to_screen(*CENTER_PLAYER_POWER_REF, w, h)
+                e_box = ref_bottom_center_box_to_screen(*CENTER_ENEMY_POWER_REF, w, h)
+                p_pwr = self._ocr.read_int(
+                    frame_bgr[p_box[1]:p_box[3], p_box[0]:p_box[2]], has_plaque_box=False, scale=scale
+                )
+                e_pwr = self._ocr.read_int(
+                    frame_bgr[e_box[1]:e_box[3], e_box[0]:e_box[2]], has_plaque_box=False, scale=scale
+                )
+                if p_pwr is not None or e_pwr is not None:
+                    return True, p_pwr, e_pwr
+
+        return self._detect_bar_and_powers_at_top(frame_bgr, scale)
 
     def is_reserves_screen_fast(self, frame_bgr: np.ndarray) -> bool:
         """Ultra-fast (~15ms, zero OCR) check whether PoE2's Reserves modal is currently open."""

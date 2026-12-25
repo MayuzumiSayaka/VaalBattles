@@ -26,6 +26,7 @@ from vb_solver import (
     ALIGNED_SLOTS,
     BattleResult,
     DEFAULT_MC_SIMULATIONS,
+    LiveBattleUpdate,
     LoadoutRecommendation,
     MAX_MC_SIMULATIONS,
     MIN_MC_SIMULATIONS,
@@ -39,6 +40,7 @@ from vb_solver import (
     Squad,
     damage_multiplier,
     select_best_army_from_pool,
+    simulate_live_battle_state,
     solve_battle,
 )
 from vb_theme import (
@@ -117,6 +119,7 @@ def _load_settings() -> dict:
         "objective": OBJECTIVE_PRESERVE,
         "allow_bench": False,
         "auto_show_overlay_on_scan": True,
+        "live_battle_tracker": True,
         "minimize_to_tray": False,
         "mc_simulations": DEFAULT_MC_SIMULATIONS,
         "hotkeys": dict(DEFAULT_HOTKEYS),
@@ -251,8 +254,9 @@ class HowToUseDialog(tk.Toplevel):
                 f"Position Your Army on the Battlefield  [{hk_scan}]",
                 "#f5c249",
                 f"Enter the battle and press [{hk_scan}] once on the Battlefield screen. VaalBattles overlays exact "
-                "2×4 positions (F1–F4 Frontline, B1–B4 Backline), buff synergy lines, and — when a Siege Weapon "
-                "(Catapult / Trebuchet) is present — reserves a shielded Backline slot for it and picks your best 7 squads.",
+                "2×4 positions (F1–F4 Frontline, B1–B4 Backline), buff synergy lines, a crimson \u2316 FOCUS FIRST crosshair "
+                "on the deadliest enemy squad to kill first, and Siege Weapon (7+1) shielding. Once combat starts, the "
+                "overlay switches to a compact live Win Probability gauge that updates dynamically as troops deplete.",
             ),
         )
 
@@ -294,7 +298,7 @@ class HowToUseDialog(tk.Toplevel):
             tips,
             text="Tips:  • Use 'Minimize Losses' to save Gold & Power, or 'Max Win Margin' for tight fights.\n"
                  "         • Drag the Simulations slider (10k–1M) to adjust Magic/Rare enemy modifier simulation accuracy.\n"
-                 "         • If you have more than 32 reserve stacks, scroll to show the troops you want before pressing F7.",
+                 "         • Keep 'Live Battle Win %' checked to track dynamic mid-fight Win Probability & Focus Target.",
             bg=theme.panel_2, fg=theme.muted, font=("Segoe UI", 8), justify="left", anchor="w",
         ).pack(fill="x", pady=(4, 0))
 
@@ -515,6 +519,19 @@ class VaalBattlesApp:
         self._reserves_watch_busy = False
         self._reserves_screen_open = False
         self._last_reserves_poll_ts = 0.0
+        self._watch_live_battle = False
+        self._live_battle_active = False
+        self._live_watch_busy = False
+        self._live_sim_busy = False
+        self._last_live_poll_ts = 0.0
+        self._live_miss_polls = 0
+        self._live_p_init = 0
+        self._live_e_init = 0
+        self._live_p_cap = 0
+        self._live_p_last = 0
+        self._live_e_last = 0
+        self._live_metric = "power"
+        self.last_live_update: LiveBattleUpdate | None = None
         self._ui_queue: queue.Queue = queue.Queue()
         self._canvas_photos: list[ImageTk.PhotoImage] = []
         self._roster_photos: list[ImageTk.PhotoImage] = []
@@ -533,6 +550,7 @@ class VaalBattlesApp:
         self.allow_bench_var = tk.BooleanVar(value=bool(self.settings.get("allow_bench", False)))
         self.siege_weapon_var = tk.BooleanVar(value=False)
         self.auto_overlay_var = tk.BooleanVar(value=bool(self.settings.get("auto_show_overlay_on_scan", True)))
+        self.live_battle_var = tk.BooleanVar(value=bool(self.settings.get("live_battle_tracker", True)))
         try:
             init_sims = max(MIN_MC_SIMULATIONS, min(MAX_MC_SIMULATIONS, int(self.settings.get("mc_simulations", DEFAULT_MC_SIMULATIONS))))
         except (TypeError, ValueError):
@@ -813,6 +831,13 @@ class VaalBattlesApp:
             activeforeground=t.text, font=("Segoe UI", 8),
         ).pack(side="left", padx=(0, 6))
 
+        tk.Checkbutton(
+            left_ctrl, text="Live Battle Win %", variable=self.live_battle_var,
+            command=self._on_live_tracker_toggle,
+            bg=t.panel, fg="#3df58b", selectcolor=t.panel_3, activebackground=t.panel,
+            activeforeground="#3df58b", font=("Segoe UI", 8, "bold"),
+        ).pack(side="left", padx=(0, 6))
+
         if tray_supported():
             tk.Checkbutton(
                 left_ctrl, text="Minimize to tray", variable=self.minimize_to_tray_var,
@@ -969,10 +994,33 @@ class VaalBattlesApp:
         self.settings["objective"] = self.objective_var.get()
         self.settings["allow_bench"] = bool(self.allow_bench_var.get())
         self.settings["auto_show_overlay_on_scan"] = bool(self.auto_overlay_var.get())
+        self.settings["live_battle_tracker"] = bool(self.live_battle_var.get())
         self.settings["minimize_to_tray"] = bool(self.minimize_to_tray_var.get())
         self.settings["mc_simulations"] = int(self.mc_simulations_var.get())
         self.settings["saved_pool"] = _serialize_pool(self.saved_pool)
         _save_settings(self.settings)
+
+    def _disarm_live_battle(self, *, clear_update: bool = True):
+        self._watch_live_battle = False
+        self._live_battle_active = False
+        self._live_miss_polls = 0
+        self._live_p_init = 0
+        self._live_e_init = 0
+        self._live_p_cap = 0
+        self._live_p_last = 0
+        self._live_e_last = 0
+        self._live_metric = "power"
+        if clear_update:
+            self.last_live_update = None
+
+    def _on_live_tracker_toggle(self):
+        self._save_prefs()
+        if not bool(self.live_battle_var.get()):
+            self._disarm_live_battle(clear_update=True)
+            if self.overlay.visible and self.overlay.mode == "live_battle":
+                self.overlay.hide()
+                self._update_overlay_button()
+            self._render_outcome_banner()
 
     def _on_sims_slide(self, raw_val: str):
         try:
@@ -1046,6 +1094,7 @@ class VaalBattlesApp:
         self.siege_weapon_var.set(False)
         self._last_screen_was_atlas = False
         self._watch_reserves_overlay = False
+        self._disarm_live_battle(clear_update=True)
         self.overlay.hide()
         self._update_overlay_button()
         self.status_var.set("Board cleared — press F7 on Reserves, Atlas Map, or Battlefield in PoE2.")
@@ -1158,6 +1207,7 @@ class VaalBattlesApp:
 
         # ── 1. Reserves / Army Management Screen ─────────────────────────────
         if scan.screen_type == "reserves":
+            self._disarm_live_battle(clear_update=True)
             self.saved_pool = scan.full_pool_squads()
             self._save_prefs()
             self.roster = [None] * NUM_SLOTS
@@ -1193,6 +1243,7 @@ class VaalBattlesApp:
 
         # ── 2. Atlas Map Node Preview Screen ─────────────────────────────────
         if scan.screen_type == "atlas_map":
+            self._disarm_live_battle(clear_update=True)
             self.enemy_grid = scan.enemy_grid()
             self.current_player_grid = [None] * NUM_SLOTS
             self.last_required_power = scan.required_power or 0
@@ -1217,6 +1268,7 @@ class VaalBattlesApp:
 
         self._last_screen_was_atlas = False
         self._watch_reserves_overlay = False
+        self._disarm_live_battle(clear_update=True)
         self.last_loadout = None
         self.last_required_power = 0
         self.siege_weapon_var.set(bool(scan.has_siege_weapon))
@@ -1411,12 +1463,35 @@ class VaalBattlesApp:
             self._overlay_manual_pin = show_overlay and not is_poe2_in_foreground()
             self.overlay.render(report, self.last_scan, mon, hotkeys=self.hotkeys)
             self._update_overlay_button()
+            # Arm dynamic Live Battle Win % watcher once a live Battlefield scan is solved
+            if (
+                self.last_scan is not None
+                and self.last_scan.screen_type == "battlefield"
+                and bool(self.live_battle_var.get())
+                and any(report.best.player_grid)
+                and any(report.best.enemy_grid)
+            ):
+                self._watch_live_battle = True
+                self._live_battle_active = False
+                self._live_miss_polls = 0
+                self._live_metric = "power"
+                self._live_e_init = int(self.last_scan.enemy_total_power or report.best.enemy_initial_power or 0)
+                self._live_p_init = int(self.last_scan.player_deployed_power or 0)
+                self._live_p_cap = max(
+                    int(self.last_scan.roster_total_power or 0),
+                    int(report.best.player_initial_power or 0),
+                    self._live_p_init,
+                )
+                self._live_p_last = self._live_p_init
+                self._live_e_last = self._live_e_init
+                self.last_live_update = None
 
     def toggle_overlay(self):
         if self.overlay.visible:
             self.overlay.hide()
             self._overlay_manual_pin = False
             self._watch_reserves_overlay = False
+            self._disarm_live_battle(clear_update=False)
         else:
             if self.last_loadout is not None and self._last_screen_was_atlas:
                 mon = self.last_monitor or get_poe2_monitor_rect()
@@ -1464,6 +1539,31 @@ class VaalBattlesApp:
 
     def _render_outcome_banner(self):
         t = self.theme
+        if self._live_battle_active and self.last_live_update is not None:
+            upd = self.last_live_update
+            pct = upd.win_rate * 100.0
+            if upd.status == "victory":
+                self.outcome_verdict_lbl.configure(text="LIVE VICTORY", fg=t.green)
+            elif upd.status == "defeat":
+                self.outcome_verdict_lbl.configure(text="LIVE DEFEAT", fg=t.red)
+            else:
+                v_col = t.green if pct >= 85.0 else (t.gold if pct >= 55.0 else t.red)
+                self.outcome_verdict_lbl.configure(text=f"LIVE {pct:.1f}% WIN", fg=v_col)
+            focus_part = (
+                f"   \u2022   \u2316 Focus: E{SHORT_SLOT_LABELS[upd.focus_slot]} {upd.focus_troop_name}"
+                if (upd.status == "fighting" and 0 <= upd.focus_slot < NUM_SLOTS and upd.focus_troop_name)
+                else ""
+            )
+            unit_lbl = "Troops" if self._live_metric == "troops" else "Power"
+            self.outcome_stats_lbl.configure(
+                text=(
+                    f"Live {unit_lbl}: YOU {upd.player_power_now:,}/{upd.player_power_init:,} ({upd.player_pct * 100.0:.0f}%)  "
+                    f"vs  ENEMY {upd.enemy_power_now:,}/{upd.enemy_power_init:,} ({upd.enemy_pct * 100.0:.0f}%){focus_part}"
+                ),
+                fg=t.text,
+            )
+            return
+
         res = self._displayed_battle()
         if res is None:
             self.outcome_verdict_lbl.configure(text="NO BATTLE", fg=t.muted)
@@ -1499,10 +1599,13 @@ class VaalBattlesApp:
                 delta = "   \u2022   Already optimal!"
 
         if mc is not None:
+            focus_txt = ""
+            if 0 <= mc.focus_slot < NUM_SLOTS and mc.focus_troop_name:
+                focus_txt = f"   \u2022   \u2316 Focus: E{SHORT_SLOT_LABELS[mc.focus_slot]} {mc.focus_troop_name}"
             txt = (
                 f"Power {res.player_initial_power:,} vs {res.enemy_initial_power:,}   \u2022   "
-                f"Blue/Yellow Losses: {mc.losses_p10:,}\u2013{mc.losses_p90:,} troops (med {mc.losses_p50:,}, -{mc.lost_power_p50:,} Pwr)   \u2022   "
-                f"{_format_sims_short(mc.simulations)} sims (\u00b1{mc.ci99_half_width * 100.0:.2f}%){delta}"
+                f"Losses: {mc.losses_p10:,}\u2013{mc.losses_p90:,} (med {mc.losses_p50:,})   \u2022   "
+                f"{_format_sims_short(mc.simulations)} sims (\u00b1{mc.ci99_half_width * 100.0:.2f}%){focus_txt}{delta}"
             )
         else:
             txt = (
@@ -1624,6 +1727,15 @@ class VaalBattlesApp:
         # 4. Draw all 8 Enemy slots + 8 Player slots
         icon_sz = max(36, min(54, int(min(w, h) * 0.085)))
         rad = icon_sz * 0.5 + 4
+        focus_enemy_slot = (
+            self.last_report.monte_carlo.focus_slot
+            if (
+                self.view_mode == "optimal"
+                and self.last_report is not None
+                and self.last_report.monte_carlo is not None
+            )
+            else -1
+        )
 
         for side_name, grid, pts, outcomes in (
             ("enemy", e_grid, e_pts, res.enemy_outcomes if res else {}),
@@ -1634,7 +1746,8 @@ class VaalBattlesApp:
                 sq = grid[slot]
                 self._slot_hitboxes.append((side_name, slot, cx, cy, rad + 10))
                 slot_code = (f"E{SHORT_SLOT_LABELS[slot]}" if side_name == "enemy" else SHORT_SLOT_LABELS[slot])
-                ring = "#c95a5a" if side_name == "enemy" else SLOT_COLORS[slot]
+                is_focus = (side_name == "enemy" and sq is not None and slot == focus_enemy_slot)
+                ring = "#ff3b5c" if is_focus else ("#c95a5a" if side_name == "enemy" else SLOT_COLORS[slot])
 
                 if sq is None:
                     # If this Backline slot is reserved for the Siege Weapon, render a golden Siege badge!
@@ -1664,9 +1777,21 @@ class VaalBattlesApp:
                 self._canvas_photos.append(ph)
                 c.create_image(cx, cy, image=ph)
 
+                # Priority Focus Target crimson crosshair reticle around deadliest enemy squad
+                if is_focus:
+                    fr = rad + 4
+                    c.create_oval(cx - fr, cy - fr, cx + fr, cy + fr, outline="#ff3b5c", width=3)
+                    tick = 8
+                    c.create_line(cx - fr - tick, cy, cx - fr + 3, cy, fill="#ff3b5c", width=2)
+                    c.create_line(cx + fr - 3, cy, cx + fr + tick, cy, fill="#ff3b5c", width=2)
+                    c.create_line(cx, cy - fr - tick, cx, cy - fr + 3, fill="#ff3b5c", width=2)
+                    c.create_line(cx, cy + fr - 3, cx, cy + fr + tick, fill="#ff3b5c", width=2)
+
                 # Top badge: Slot code + Roster/Reserve source code or inferred "?" marker
                 top_tag = slot_code
-                if side_name == "player":
+                if is_focus:
+                    top_tag = f"\u2316 FOCUS {slot_code}"
+                elif side_name == "player":
                     if sq.source == "reserve" and sq.reserve_index >= 0:
                         rr, cc = divmod(sq.reserve_index, 4)
                         top_tag = f"{slot_code}  (R{rr + 1}-C{cc + 1})"
@@ -1676,9 +1801,13 @@ class VaalBattlesApp:
                     top_tag = f"{slot_code} ?"
 
                 tw = max(24, len(top_tag) * 3.6 + 8)
-                ty = cy - rad - 8
-                c.create_rectangle(cx - tw, ty - 8, cx + tw, ty + 8, fill="#121011", outline=ring, width=1)
-                c.create_text(cx, ty, text=top_tag, fill=ring, font=("Segoe UI", 8, "bold"))
+                ty = cy - rad - (11 if is_focus else 8)
+                c.create_rectangle(
+                    cx - tw, ty - 8, cx + tw, ty + 8,
+                    fill=("#2a0912" if is_focus else "#121011"),
+                    outline=ring, width=(2 if is_focus else 1),
+                )
+                c.create_text(cx, ty, text=top_tag, fill=("#ff94a6" if is_focus else ring), font=("Segoe UI", 8, "bold"))
 
                 # Bottom nameplate: Troop name + count + surviving count
                 oc = outcomes.get(slot)
@@ -1952,6 +2081,21 @@ class VaalBattlesApp:
                     bg=t.panel_2, fg="#f5c249", font=("Segoe UI", 8, "bold"), anchor="w",
                 ).pack(fill="x", pady=(2, 0))
 
+            # Priority Focus Target callout card: deadliest enemy squad to kill first!
+            if 0 <= mc.focus_slot < NUM_SLOTS and mc.focus_troop_name:
+                fcard = tk.Frame(self.guide_inner, bg="#260c14", highlightthickness=1, highlightbackground="#ff3b5c", padx=8, pady=5)
+                fcard.pack(fill="x", pady=(0, 6))
+                tk.Label(
+                    fcard,
+                    text=f"\u2316 FOCUS FIRST  \u2014  E{SHORT_SLOT_LABELS[mc.focus_slot]} {mc.focus_troop_name}",
+                    bg="#260c14", fg="#ff7890", font=("Segoe UI", 8, "bold"), anchor="w",
+                ).pack(fill="x")
+                tk.Label(
+                    fcard,
+                    text=mc.focus_reason or "Highest threat to your army across simulated modifier rolls.",
+                    bg="#260c14", fg="#ffdbe2", font=("Segoe UI", 8), wraplength=330, justify="left", anchor="w",
+                ).pack(fill="x", pady=(2, 0))
+
         # Show any scan warnings prominently at top of guide
         if self.last_scan and self.last_scan.warnings:
             for warn in self.last_scan.warnings:
@@ -2064,6 +2208,30 @@ class VaalBattlesApp:
 
                 threading.Thread(target=_poll_reserves, daemon=True, name="vb-reserves-watch").start()
 
+            # Dynamic Live In-Battle Win Probability tracker: polls remaining You vs Enemy power
+            # during combat and smoothly replaces placement circles with the compact Win % gauge!
+            if (
+                getattr(self, "_watch_live_battle", False)
+                and bool(self.live_battle_var.get())
+                and self.last_report is not None
+                and not self._busy
+                and not self._live_watch_busy
+                and (now_ts - self._last_live_poll_ts) >= 0.90
+                and is_poe2_in_foreground()
+            ):
+                self._last_live_poll_ts = now_ts
+                self._live_watch_busy = True
+
+                def _poll_live():
+                    try:
+                        frame, mon = capture_game_frame()
+                        hud_ok, p_val, e_val = self.scanner.scan_live_battle_powers(frame)
+                        self._ui_queue.put(lambda: self._on_live_poll_result(hud_ok, p_val, e_val, mon))
+                    except Exception:
+                        self._ui_queue.put(self._clear_live_watch_busy)
+
+                threading.Thread(target=_poll_live, daemon=True, name="vb-live-battle").start()
+
             # Automatically hide overlay (including Win32 Glow 2 cards) when user alt-tabs away from PoE2
             if self.overlay.visible and not self._overlay_manual_pin:
                 self.overlay.set_foreground_shown(is_app_or_poe2_in_foreground())
@@ -2094,6 +2262,133 @@ class VaalBattlesApp:
             if self.overlay.visible and self.overlay.mode == "reserves_highlight":
                 self.overlay.hide()
                 self._update_overlay_button()
+
+    def _clear_live_watch_busy(self):
+        self._live_watch_busy = False
+
+    def _on_live_poll_result(
+        self, hud_present: bool, p_val: int | None, e_val: int | None, mon: dict[str, int]
+    ):
+        self._live_watch_busy = False
+        if not self._watch_live_battle or self.last_report is None:
+            return
+
+        if not hud_present:
+            self._live_miss_polls += 1
+            if self._live_miss_polls >= 3:
+                was_active = self._live_battle_active
+                self._disarm_live_battle(clear_update=True)
+                if was_active and self.overlay.visible and self.overlay.mode == "live_battle":
+                    self.overlay.hide()
+                    self._update_overlay_button()
+                if was_active:
+                    self._render_outcome_banner()
+            return
+
+        self._live_miss_polls = 0
+        best = self.last_report.best
+        init_p_troops = sum(sq.count for sq in best.player_grid if sq is not None)
+        init_e_troops = sum(sq.count for sq in best.enemy_grid if sq is not None)
+
+        if not self._live_battle_active:
+            # Before hitting START BATTLE: track rising deployed power as the player places squads
+            p_cap = max(self._live_p_cap, best.player_initial_power, 1)
+            if p_val is not None and 0 < p_val <= int(p_cap * 1.15):
+                self._live_p_init = max(self._live_p_init, p_val)
+            if self._live_e_init <= 0 and e_val is not None and e_val > 0:
+                self._live_e_init = e_val
+
+            # Check Case A: live HUD switched from Army Power to remaining Troop Counts on combat start
+            switched_to_troops = (
+                p_val is not None
+                and e_val is not None
+                and init_p_troops > 0
+                and init_e_troops > 0
+                and self._live_e_init > int(init_e_troops * 1.8)
+                and 0 <= p_val <= int(init_p_troops * 1.15)
+                and 0 <= e_val <= int(init_e_troops * 1.15)
+                and (p_val < init_p_troops or e_val < init_e_troops)
+            )
+            if switched_to_troops:
+                self._live_metric = "troops"
+                self._live_p_init = max(init_p_troops, int(p_val))
+                self._live_e_init = max(init_e_troops, int(e_val))
+                self._live_p_last = int(p_val)
+                self._live_e_last = int(e_val)
+                self._live_battle_active = True
+                self._run_live_battle_sim(mon)
+                return
+
+            # Check Case B: Army Power bar starts depleting on either side once deployed
+            p_ok = p_val is None or (0 <= p_val <= int(max(1, self._live_p_init) * 1.15))
+            e_ok = e_val is None or (0 <= e_val <= int(max(1, self._live_e_init) * 1.15))
+            if self._live_p_init > 0 and self._live_e_init > 0 and p_ok and e_ok:
+                p_dropped = p_val is not None and p_val < int(self._live_p_init * 0.99)
+                e_dropped = e_val is not None and e_val < int(self._live_e_init * 0.99)
+                if p_dropped or e_dropped:
+                    self._live_battle_active = True
+                    self._live_p_last = min(self._live_p_init, p_val if p_val is not None else self._live_p_init)
+                    self._live_e_last = min(self._live_e_init, e_val if e_val is not None else self._live_e_init)
+                    self._run_live_battle_sim(mon)
+            return
+
+        # Active combat: clamp monotonically so explosion/flash OCR glitches never spike upward
+        new_p = self._live_p_last
+        new_e = self._live_e_last
+        if p_val is not None and 0 <= p_val <= self._live_p_last:
+            new_p = p_val
+        if e_val is not None and 0 <= e_val <= self._live_e_last:
+            new_e = e_val
+        if new_p != self._live_p_last or new_e != self._live_e_last or self.last_live_update is None:
+            self._live_p_last = new_p
+            self._live_e_last = new_e
+            self._run_live_battle_sim(mon)
+
+    def _run_live_battle_sim(self, mon: dict[str, int]):
+        if self._live_sim_busy or self.last_report is None:
+            return
+        self._live_sim_busy = True
+        best = self.last_report.best
+        p_grid = tuple(best.player_grid)
+        e_grid = tuple(best.enemy_grid)
+        siege_slot = int(best.siege_slot)
+        p_now, p_init = int(self._live_p_last), max(1, int(self._live_p_init))
+        e_now, e_init = int(self._live_e_last), max(1, int(self._live_e_init))
+
+        def _worker():
+            try:
+                upd = simulate_live_battle_state(
+                    p_grid,
+                    e_grid,
+                    player_power_now=p_now,
+                    player_power_init=p_init,
+                    enemy_power_now=e_now,
+                    enemy_power_init=e_init,
+                    siege_slot=siege_slot,
+                    n_simulations=10_000,
+                )
+                self._ui_queue.put(lambda: self._on_live_battle_update(upd, mon))
+            except Exception:
+                self._ui_queue.put(self._clear_live_sim_busy)
+
+        threading.Thread(target=_worker, daemon=True, name="vb-live-sim").start()
+
+    def _clear_live_sim_busy(self):
+        self._live_sim_busy = False
+
+    def _on_live_battle_update(self, update: LiveBattleUpdate, mon: dict[str, int]):
+        self._live_sim_busy = False
+        if not self._live_battle_active:
+            return
+        self.last_live_update = update
+        self.last_monitor = mon
+        self._overlay_manual_pin = False
+        self.overlay.render_live_battle(update, mon, hotkeys=self.hotkeys)
+        self._update_overlay_button()
+        self._render_outcome_banner()
+        if update.status in ("victory", "defeat"):
+            # Stop polling once the fight ends; keep final result pill on screen until dismissed or next scan
+            self._watch_live_battle = False
 
     def _on_close(self):
         self._save_prefs()

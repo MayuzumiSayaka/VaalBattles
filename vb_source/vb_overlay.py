@@ -33,6 +33,7 @@ from vb_scanner import (
 from vb_solver import (
     ADJACENT_SLOTS,
     BattleResult,
+    LiveBattleUpdate,
     LoadoutRecommendation,
     NUM_COLS,
     NUM_SLOTS,
@@ -62,6 +63,7 @@ _TAKE_GLOW_RGB = (61, 245, 139)
 _KEEP_TEAL = "#58d4a2"
 _SWAP_AMBER = "#ff824d"
 _SIEGE_GOLD = "#f5c249"
+_FOCUS_RED = "#ff3b5c"
 
 
 def _fmt_sims_short(n: int) -> str:
@@ -246,6 +248,7 @@ class BattlefieldOverlay:
         self._last_report: SolveReport | None = None
         self._last_scan: ScanResult | None = None
         self._last_loadout: LoadoutRecommendation | None = None
+        self._last_live_update: LiveBattleUpdate | None = None
         self._last_pool: list[Squad] = []
         self._last_saved_counts: tuple[int, int] = (0, 0)
         self._last_hotkeys: dict[str, str] = {"scan": "F7", "toggle_overlay": "F8"}
@@ -401,6 +404,8 @@ class BattlefieldOverlay:
             self.render_atlas_summary(
                 self._last_loadout, self._last_pool, self._monitor, scan=self._last_scan, hotkeys=self._last_hotkeys
             )
+        elif self._mode == "live_battle" and self._last_live_update is not None:
+            self.render_live_battle(self._last_live_update, self._monitor, hotkeys=self._last_hotkeys)
         elif self._last_report is not None:
             self.render(self._last_report, self._last_scan, self._monitor, hotkeys=self._last_hotkeys)
 
@@ -469,8 +474,10 @@ class BattlefieldOverlay:
 
         if scan is not None and scan.player_centers:
             p_centers = scan.player_centers
+            e_centers = scan.enemy_centers or tuple(ref_center_to_screen(rx, ry, w, h) for rx, ry in ENEMY_SLOT_REF_CENTERS)
         else:
             p_centers = tuple(ref_center_to_screen(rx, ry, w, h) for rx, ry in PLAYER_SLOT_REF_CENTERS)
+            e_centers = tuple(ref_center_to_screen(rx, ry, w, h) for rx, ry in ENEMY_SLOT_REF_CENTERS)
 
         best: BattleResult = report.best
         current_player_grid = scan.player_grid() if scan is not None else [None] * NUM_SLOTS
@@ -648,8 +655,41 @@ class BattlefieldOverlay:
                         font=("Segoe UI", max(7, int(round(8 * scale))), "bold"),
                     )
 
-        # 4. Top-left compact summary HUD pill
+        # 3b. Paint crimson FOCUS FIRST crosshair reticle directly onto the #1 killer enemy badge!
         mc = report.monte_carlo
+        if mc is not None and 0 <= mc.focus_slot < len(e_centers) and best.enemy_grid[mc.focus_slot] is not None:
+            ecx, ecy = e_centers[mc.focus_slot]
+            r_out = max(26, int(round(36 * scale)))
+            r_in = max(21, int(round(31 * scale)))
+            c.create_oval(ecx - r_out, ecy - r_out, ecx + r_out, ecy + r_out, outline="#1c050a", width=max(4, int(round(5 * scale))))
+            c.create_oval(ecx - r_in, ecy - r_in, ecx + r_in, ecy + r_in, outline=_FOCUS_RED, width=max(3, int(round(3 * scale))))
+            tk_len = max(8, int(round(11 * scale)))
+            w_tk = max(2, int(round(3 * scale)))
+            c.create_line(ecx - r_out - tk_len, ecy, ecx - r_in + 2, ecy, fill=_FOCUS_RED, width=w_tk)
+            c.create_line(ecx + r_in - 2, ecy, ecx + r_out + tk_len, ecy, fill=_FOCUS_RED, width=w_tk)
+            c.create_line(ecx, ecy - r_out - tk_len, ecx, ecy - r_in + 2, fill=_FOCUS_RED, width=w_tk)
+            c.create_line(ecx, ecy + r_in - 2, ecx, ecy + r_out + tk_len, fill=_FOCUS_RED, width=w_tk)
+
+            f_y = max(18 * scale, ecy - r_out - 14 * scale)
+            fpw = max(56, int(round(62 * scale)))
+            fph = max(10, int(round(11 * scale)))
+            c.create_rectangle(ecx - fpw, f_y - fph, ecx + fpw, f_y + fph, fill="#290810", outline=_FOCUS_RED, width=2)
+            c.create_text(
+                ecx, f_y, text="\u2316 FOCUS FIRST", fill="#ff859a",
+                font=("Segoe UI", max(8, int(round(9.0 * scale))), "bold"),
+            )
+            if mc.focus_kill_share > 0.01:
+                sub_txt = f"#1 Killer ({mc.focus_kill_share * 100:.0f}% of losses)"
+                fsy = ecy + r_out + 40 * scale
+                fsw = max(68, int(round((len(sub_txt) * 3.5 + 12) * scale)))
+                fsh = max(9, int(round(9.5 * scale)))
+                c.create_rectangle(ecx - fsw, fsy - fsh, ecx + fsw, fsy + fsh, fill="#22080e", outline=_FOCUS_RED, width=1)
+                c.create_text(
+                    ecx, fsy, text=sub_txt, fill="#ffd0d9",
+                    font=("Segoe UI", max(7, int(round(7.8 * scale))), "bold"),
+                )
+
+        # 4. Top-left compact summary HUD pill
         if mc is not None:
             pct = mc.win_rate * 100.0
             status_col = self.theme.green if pct >= 95.0 else (self.theme.gold if pct >= 70.0 else self.theme.red)
@@ -671,7 +711,12 @@ class BattlefieldOverlay:
         title_line = f"VAALBATTLES  \u2022  {outcome_word}{siege_txt}  ({loss_summary}){delta_txt}"
         hk_scan = self._last_hotkeys.get("scan", "F7")
         hk_hide = self._last_hotkeys.get("toggle_overlay", "F8")
-        sub_line = f"Match each Roster card (\u2192 F1..B4) to its matching Battlefield slot   |   [{hk_scan}] Rescan   [{hk_hide}] Hide"
+        focus_hint = (
+            f"\u2316 Focus First: E{SHORT_SLOT_LABELS[mc.focus_slot]} {mc.focus_troop_name} ({mc.focus_kill_share * 100:.0f}% losses)   |   "
+            if (mc is not None and 0 <= mc.focus_slot < NUM_SLOTS and mc.focus_troop_name)
+            else ""
+        )
+        sub_line = f"{focus_hint}[{hk_scan}] Rescan   [{hk_hide}] Hide"
         self._draw_top_hud(c, scale, title_line, sub_line, status_col)
 
     # ── Mode 2: Reserves Highlight Overlay with VaalAuras Rotating Glow 2 ────
@@ -853,6 +898,15 @@ class BattlefieldOverlay:
                 t.text,
                 False,
             ))
+            if 0 <= mc.focus_slot < NUM_SLOTS and mc.focus_troop_name:
+                r_tag = "Row I" if mc.focus_slot < NUM_COLS else "Row II"
+                c_tag = (mc.focus_slot % NUM_COLS) + 1
+                share_s = f" ({mc.focus_kill_share * 100:.0f}% losses)" if mc.focus_kill_share > 0.01 else ""
+                lines.append((
+                    f"\u2316 Focus First: {r_tag}-{c_tag} {mc.focus_troop_name}{share_s}",
+                    "#ff7b8f",
+                    True,
+                ))
         else:
             lines.append((
                 f"Est. Losses: {best.player_permanent_losses} troops (-{best.player_lost_power:,} Pwr / -{best.player_lost_gold:,}g)",
@@ -972,4 +1026,105 @@ class BattlefieldOverlay:
             card_x + int(round(16 * scale)), card_y + card_h - int(round(12 * scale)),
             anchor="w", text=f"[{hk_scan}] Rescan   |   [{hk_hide}] Hide Overlay",
             fill=t.muted, font=("Segoe UI", max(7, int(round(7.5 * scale)))),
+        )
+
+    # ── Mode 4: Live In-Battle Dynamic Win Probability HUD ───────────────────
+
+    def render_live_battle(
+        self,
+        update: LiveBattleUpdate,
+        monitor: dict[str, int] | None,
+        *,
+        hotkeys: dict[str, str] | None = None,
+    ):
+        """Render a compact, uncluttered live combat Win Probability gauge as troops deplete."""
+        self._mode = "live_battle"
+        self._last_live_update = update
+        c, _w, _h, scale = self._begin_frame(monitor, hotkeys)
+        t = self.theme
+        hk_hide = self._last_hotkeys.get("toggle_overlay", "F8")
+
+        pct = update.win_rate * 100.0
+        if update.status == "victory":
+            accent = _TAKE_GREEN
+            verdict_txt = "VICTORY!"
+        elif update.status == "defeat":
+            accent = _FOCUS_RED
+            verdict_txt = "DEFEAT"
+        else:
+            accent = _TAKE_GREEN if pct >= 85.0 else (t.gold if pct >= 55.0 else _FOCUS_RED)
+            verdict_txt = f"{pct:.1f}% WIN"
+
+        hud_x = int(round(22 * scale))
+        hud_y = int(round(20 * scale))
+        hud_w = int(round(460 * scale))
+        hud_h = int(round(118 * scale))
+
+        c.create_rectangle(
+            hud_x, hud_y, hud_x + hud_w, hud_y + hud_h,
+            fill=t.panel, outline=accent, width=2,
+        )
+        c.create_rectangle(
+            hud_x, hud_y, hud_x + int(round(6 * scale)), hud_y + hud_h,
+            fill=accent, outline="",
+        )
+
+        c.create_text(
+            hud_x + int(round(16 * scale)), hud_y + int(round(18 * scale)),
+            anchor="w", text="VAALBATTLES  \u2022  LIVE BATTLE", fill=t.accent_hi,
+            font=("Segoe UI", max(8, int(round(9.0 * scale))), "bold"),
+        )
+        c.create_text(
+            hud_x + hud_w - int(round(14 * scale)), hud_y + int(round(19 * scale)),
+            anchor="e", text=verdict_txt, fill=accent,
+            font=("Segoe UI", max(10, int(round(12.0 * scale))), "bold"),
+        )
+
+        bx0 = hud_x + int(round(16 * scale))
+        bx1 = hud_x + hud_w - int(round(14 * scale))
+        by0 = hud_y + int(round(34 * scale))
+        by1 = hud_y + int(round(48 * scale))
+        c.create_rectangle(bx0, by0, bx1, by1, fill="#1a1518", outline=t.line, width=1)
+        fill_w = max(0, int(round((bx1 - bx0 - 2) * max(0.0, min(1.0, update.win_rate)))))
+        if fill_w > 0:
+            c.create_rectangle(bx0 + 1, by0 + 1, bx0 + 1 + fill_w, by1 - 1, fill=accent, outline="")
+        mid_x = (bx0 + bx1) * 0.5
+        c.create_line(mid_x, by0 - 1, mid_x, by1 + 1, fill="#e8dfd4", width=1)
+
+        p_txt = f"YOU {update.player_power_now:,}/{update.player_power_init:,} ({update.player_pct * 100:.0f}%)"
+        e_txt = f"ENEMY {update.enemy_power_now:,}/{update.enemy_power_init:,} ({update.enemy_pct * 100:.0f}%)"
+        c.create_text(
+            bx0, hud_y + int(round(65 * scale)),
+            anchor="w", text=p_txt, fill="#f5d57a",
+            font=("Segoe UI", max(7, int(round(8.0 * scale))), "bold"),
+        )
+        c.create_text(
+            bx1, hud_y + int(round(65 * scale)),
+            anchor="e", text=e_txt, fill="#ff8f8f",
+            font=("Segoe UI", max(7, int(round(8.0 * scale))), "bold"),
+        )
+
+        if update.status == "fighting" and 0 <= update.focus_slot < NUM_SLOTS and update.focus_troop_name:
+            sh = f" ({update.focus_kill_share * 100:.0f}%)" if update.focus_kill_share > 0.01 else ""
+            f_line = f"\u2316 Focus: E{SHORT_SLOT_LABELS[update.focus_slot]} {update.focus_troop_name}{sh}"
+            f_col = "#ff7b8f"
+        elif update.status == "victory":
+            f_line = "Enemy army wiped out!"
+            f_col = _TAKE_GREEN
+        elif update.status == "defeat":
+            f_line = "Your army was depleted."
+            f_col = _FOCUS_RED
+        else:
+            f_line = "Tracking live troop depletion..."
+            f_col = t.muted
+
+        c.create_text(
+            bx0, hud_y + int(round(92 * scale)),
+            anchor="w", text=f_line, fill=f_col,
+            font=("Segoe UI", max(7, int(round(8.3 * scale))), "bold"),
+        )
+        c.create_text(
+            bx1, hud_y + int(round(94 * scale)),
+            anchor="e", text=f"[{hk_hide}] Hide", fill=t.muted,
+            font=("Segoe UI", max(7, int(round(7.5 * scale)))),
         )
