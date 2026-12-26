@@ -1,4 +1,4 @@
-"""Launch VaalBattles — Conquerors of Wraeclast Battle Solver & Overlay."""
+"""Launch VaalBattles: Conquerors of Wraeclast Battle Solver & Overlay."""
 
 from __future__ import annotations
 

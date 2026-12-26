@@ -884,7 +884,7 @@ class BattlefieldOverlay:
 
         if take_n == 0 and swap_n == 0:
             accent = _TAKE_GREEN
-            action_txt = "\u2713 ALL UNITS CORRECT! YOUR ARMY IS OPTIMAL — READY FOR BATTLE"
+            action_txt = "\u2713 ALL UNITS CORRECT! YOUR ARMY IS READY FOR BATTLE"
         else:
             action_txt = (
                 f"TAKE {take_n} GREEN Reserve card{'s' if take_n != 1 else ''}  \u2022  "
@@ -915,7 +915,7 @@ class BattlefieldOverlay:
         hk_scan = self._last_hotkeys.get("scan", "F7")
         hk_hide = self._last_hotkeys.get("toggle_overlay", "F8")
         title_line = f"VAALBATTLES  \u2022  RESERVES SAVED  ({active_count} Active + {reserve_count} Reserves = {active_count + reserve_count} Squads)"
-        sub_line = f"Next: click any Atlas Map node and press [{hk_scan}] — recommended Reserves will glow here!   [{hk_hide}] Hide"
+        sub_line = f"Next: click any map or mission and press [{hk_scan}] to see glowing Reserve picks.   [{hk_hide}] Hide"
         self._draw_top_hud(c, scale, title_line, sub_line, _TAKE_GREEN)
 
     # ── Mode 3: Atlas Map Node Summary Overlay (anchored beside popup anywhere on screen) ─
@@ -1001,7 +1001,7 @@ class BattlefieldOverlay:
         elif not loadout.take_reserves:
             lines.append(("", t.muted, False))
             lines.append(("\u2713 Your current Active Army is already optimal!", _TAKE_GREEN, True))
-            lines.append(("No Reserve swaps needed — go straight to Battle!", t.muted, False))
+            lines.append(("No Reserve swaps needed. You are ready for battle!", t.muted, False))
         else:
             lines.append(("", t.muted, False))
             lines.append((f"TAKE FROM RESERVES ({len(loadout.take_reserves)}):", _TAKE_GREEN, True))
@@ -1028,7 +1028,7 @@ class BattlefieldOverlay:
                     lines.append((f"  {_ROSTER_CODES[a_idx]}: {sq.display_name} ({sq.count:,})", "#ffd8c4", False))
 
             lines.append(("", t.muted, False))
-            lines.append(("Open Reserves tab — cards will glow automatically!", _TAKE_GREEN, True))
+            lines.append(("Open Reserves to see your glowing troop picks.", _TAKE_GREEN, True))
 
         # Place card neatly beside the actual Atlas Map popup origin (right side if space, else left side!)
         card_w = int(round(420 * scale))

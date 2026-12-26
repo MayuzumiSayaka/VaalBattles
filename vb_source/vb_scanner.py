@@ -784,7 +784,7 @@ class BattlefieldScanner:
         if cell_roi.size == 0:
             return None, 0.0
 
-        # Empty dark Reserve/Army slots have very low visual variance — skip all 71 templates immediately!
+        # Empty dark Reserve/Army slots have very low visual variance; skip all 71 templates immediately.
         if float(cell_roi.std()) < 16.0:
             return None, 0.0
 
@@ -1057,11 +1057,11 @@ class BattlefieldScanner:
         if inferred_troop is None:
             inferred_troop = next((d.troop for d in enemy_slots.values() if d.troop.is_ranged), None) or self.catalog.troops[0]
             warnings.append(
-                f"Enemy Back 1 (count {count}) is hidden under the BATTLEFIELD banner — guessed {inferred_troop.name}; click to verify."
+                f"Enemy Back 1 (count {count}) is hidden under the BATTLEFIELD banner. Guessed {inferred_troop.name}; click to verify."
             )
         else:
             warnings.append(
-                f"Enemy Back 1 (count {count}) is under the BATTLEFIELD banner — inferred {inferred_troop.name} (Power {inferred_troop.power}) from total power."
+                f"Enemy Back 1 (count {count}) is under the BATTLEFIELD banner. Matched {inferred_troop.name} (Power {inferred_troop.power}) from total power."
             )
 
         enemy_slots[4] = DetectedSlot(
@@ -1389,7 +1389,7 @@ class BattlefieldScanner:
             )
             if calc_p != army_total_power:
                 warnings.append(
-                    f"Active army power check: summed {calc_p:,} vs displayed {army_total_power:,} — verify counts if needed."
+                    f"Active army power check: summed {calc_p:,} vs displayed {army_total_power:,}. Verify counts if needed."
                 )
 
         return ScanResult(
@@ -1514,7 +1514,7 @@ class BattlefieldScanner:
 
         if not cands:
             return None, None
-        # Darkest crisp nameplate first — CHECKPOINT typically scores ~0.75-0.85 and matches on the 1st OCR check!
+        # Darkest crisp nameplate first: CHECKPOINT typically scores ~0.75-0.85 and matches on the 1st OCR check.
         cands.sort(key=lambda item: item[0], reverse=True)
 
         cp_box: tuple[int, int, int, int] | None = None
@@ -1847,7 +1847,7 @@ class BattlefieldScanner:
             )
             if calc_e != enemy_total:
                 warnings.append(
-                    f"Map enemy power check: summed {calc_e:,} vs displayed {enemy_total:,} — verify counts if needed."
+                    f"Map enemy power check: summed {calc_e:,} vs displayed {enemy_total:,}. Verify counts if needed."
                 )
 
         dy_ref = (oy / scale) - ATLAS_ROW_BACK_REF_Y[0]
@@ -2026,11 +2026,11 @@ class BattlefieldScanner:
                 for d in roster_slots.values()
             )
             if calc_p != roster_total:
-                warnings.append(f"Roster power check: summed {calc_p:,} vs displayed {roster_total:,} — verify counts if needed.")
+                warnings.append(f"Roster power check: summed {calc_p:,} vs displayed {roster_total:,}. Verify counts if needed.")
         if enemy_slots and enemy_total:
             calc_e = sum(d.troop.power * d.count for d in enemy_slots.values())
             if calc_e != enemy_total:
-                warnings.append(f"Enemy power check: summed {calc_e:,} vs displayed {enemy_total:,} — verify counts if needed.")
+                warnings.append(f"Enemy power check: summed {calc_e:,} vs displayed {enemy_total:,}. Verify counts if needed.")
 
         return ScanResult(
             frame_size=(w, h),

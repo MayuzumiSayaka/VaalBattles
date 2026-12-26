@@ -474,7 +474,7 @@ def validate_hotkey_binding(
     """
     norm = normalize_hotkey(binding)
     if norm is None:
-        return False, "Unsupported key — try F2–F12, Numpad, Insert/Home/End, or a Ctrl/Alt combo."
+        return False, "Unsupported key. Try F2-F12, Numpad, Insert, Home, End, or a Ctrl/Alt combo."
 
     # Check PoE2 default bindings (1–4 remain allowed on Battlefield-prep Catapult slots where flasks are hidden)
     if not (action in CATAPULT_HOTKEY_ACTIONS and norm in _CATAPULT_ALLOWED_PREP_KEYS):

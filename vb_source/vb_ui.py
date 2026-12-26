@@ -219,8 +219,6 @@ class HowToUseDialog(tk.Toplevel):
 
         self.title("How to Use VaalBattles")
         self.configure(bg=theme.bg)
-        self.geometry("640x650")
-        self.minsize(560, 560)
         self.transient(parent)
         self.grab_set()
         apply_dark_titlebar(self, theme)
@@ -232,57 +230,59 @@ class HowToUseDialog(tk.Toplevel):
             bg=theme.panel, fg=theme.accent_hi, font=(theme.title_font, 13, "bold"),
         ).pack(anchor="w")
         tk.Label(
-            hdr, text="Follow this quick 4-step loop in Path of Exile 2 to pick the best reserves and troop placements.",
+            hdr, text="Four quick steps to pick your best troops and placements in Path of Exile 2.",
             bg=theme.panel, fg=theme.muted, font=("Segoe UI", 9),
         ).pack(anchor="w", pady=(2, 0))
         build_ornament_rail(self, theme, height=4).pack(fill="x")
 
-        body = tk.Frame(self, bg=theme.bg, padx=14, pady=10)
+        # Pack footer first so the Got It button is always visible even on compact or high-DPI screens
+        ftr = tk.Frame(self, bg=theme.bg, padx=14, pady=10)
+        ftr.pack(side="bottom", fill="x")
+        styled_button(ftr, "Got It", self.destroy, theme, primary=True, padx=18, pady=5).pack(side="right")
+
+        body = tk.Frame(self, bg=theme.bg, padx=14, pady=8)
         body.pack(fill="both", expand=True)
 
         steps = (
             (
                 "1",
-                f"Scan Your Reserves Tab  [{hk_scan}]",
+                f"Scan Your Reserves  [{hk_scan}]",
                 "#3df58b",
-                "Open your Army & Reserves screen in Path of Exile 2 (showing Your Army and Reserve Troops) and press "
-                f"[{hk_scan}]. VaalBattles saves all of your troops — including Veteran (+50%) and Elite (+100%) ranks — "
-                "and remembers them across maps. Rescan anytime you recruit or lose troops.",
+                f"Open your Reserves screen in Campaign or Endgame (works even with Inventory open) and press [{hk_scan}]. "
+                f"VaalBattles saves your active army and reserves, including Veteran and Elite ranks. Press [{hk_scan}] "
+                "again whenever you recruit or lose troops.",
             ),
             (
                 "2",
-                f"Scan Any Map on the Atlas  [{hk_scan}]",
+                f"Scan a Map or Mission  [{hk_scan}]",
                 "#6eb5ff",
-                "Click any Conquerors map node on the Atlas so the enemy troops popup is visible, then press "
-                f"[{hk_scan}]. VaalBattles captures the full screen, finds the enemy popup anywhere on the Atlas, checks "
-                "Required Power and Siege Weapon requirements, and calculates the strongest squad lineup from your pool.",
+                f"Click any mission or Atlas map to show the enemy troops, then press [{hk_scan}]. "
+                "VaalBattles reads the enemies, Required Power, and Siege Weapon needs, then picks your strongest army.",
             ),
             (
                 "3",
-                "Swap the Glowing Troops in Reserves (Live Sync)",
+                "Swap Your Glowing Troops in Reserves",
                 "#3df58b",
-                "Open your Reserves tab again (works even with Inventory open!) — recommended Reserve cards light up "
-                "with a green rotating glow (TAKE → slot), while non-optimal cards in Your Army glow red in reverse "
-                "(SWAP OUT). As you swap units, VaalBattles detects every swap live and flips completed slots to "
-                "green ✓ CORRECT until your entire army is optimal!",
+                "Open Reserves again and swap your troops. Green glowing cards in Reserves are the ones to take, "
+                "and red reverse-glowing cards in Your Army are the ones to swap out. As you swap them, completed "
+                "slots flip to green \u2713 CORRECT automatically.",
             ),
             (
                 "4",
-                f"Position Your Army & Catapult on the Battlefield  [{hk_scan} / {hk_cat}]",
+                f"Place Your Army & Catapult on the Battlefield  [{hk_scan} / {hk_cat}]",
                 "#f5c249",
-                f"Enter the battle and press [{hk_scan}] once on the Battlefield screen. VaalBattles overlays exact "
-                "2×4 positions (F1–F4 Frontline, B1–B4 Backline), buff synergy lines, a crimson \u2316 FOCUS FIRST crosshair "
-                "on the deadliest enemy squad, and auto-detects the CHECKPOINT gate lane for your Siege Weapon. "
-                f"Press [{hk_b1}], [{hk_b2}], [{hk_b3}], or [{hk_b4}] anytime during Battlefield setup to move the Catapult "
-                "straight to B1, B2, B3, or B4 and instantly re-solve your 7 troops around it. Once combat starts, the "
-                "overlay switches to a compact live Win Probability gauge as troops deplete.",
+                f"Enter the battle and press [{hk_scan}] before starting. VaalBattles shows where to place each squad, "
+                "marks the deadliest enemy to focus first, and lines up your Catapult with the CHECKPOINT gate. "
+                f"Press [{hk_b1}], [{hk_b2}], [{hk_b3}], or [{hk_b4}] to move the Catapult to B1, B2, B3, or B4 anytime. "
+                "Once the fight begins, the overlay switches to a live Win % tracker.",
             ),
         )
 
+        wrap_w = 605
         for num, title, accent, desc in steps:
             card = tk.Frame(
                 body, bg=theme.panel, highlightthickness=1, highlightbackground=theme.panel_border,
-                padx=12, pady=9,
+                padx=12, pady=8,
             )
             card.pack(fill="x", pady=4)
 
@@ -299,10 +299,10 @@ class HowToUseDialog(tk.Toplevel):
 
             tk.Label(
                 card, text=desc, bg=theme.panel, fg=theme.muted,
-                font=("Segoe UI", 9), wraplength=555, justify="left", anchor="w",
-            ).pack(fill="x", pady=(5, 0))
+                font=("Segoe UI", 9), wraplength=wrap_w, justify="left", anchor="w",
+            ).pack(fill="x", pady=(4, 0))
 
-        # Hotkeys & quick tips strip
+        # Hotkeys & quick tips strip (wrapped so text never clips horizontally or vertically)
         tips = tk.Frame(
             body, bg=theme.panel_2, highlightthickness=1, highlightbackground=theme.line,
             padx=12, pady=8,
@@ -311,22 +311,31 @@ class HowToUseDialog(tk.Toplevel):
         tk.Label(
             tips,
             text=(
-                f"Hotkeys:   [{hk_scan}] Smart Scan   |   [{hk_cat}] Catapult B1\u2013B4 (Battlefield)   |   "
-                f"[{hk_ov}] Overlay   |   [{hk_win}] Focus Window   (Click Keybinds to rebind)"
+                f"Hotkeys:  [{hk_scan}] Smart Scan  |  [{hk_cat}] Catapult B1-B4  |  "
+                f"[{hk_ov}] Overlay  |  [{hk_win}] Focus Window"
             ),
-            bg=theme.panel_2, fg=theme.accent_hi, font=("Segoe UI", 8, "bold"), anchor="w",
+            bg=theme.panel_2, fg=theme.accent_hi, font=("Segoe UI", 8, "bold"),
+            wraplength=wrap_w, justify="left", anchor="w",
         ).pack(fill="x")
         tk.Label(
             tips,
-            text="Tips:  • Use 'Minimize Losses' to save Gold & Power, or 'Max Win Margin' for tight fights.\n"
-                 "         • Drag the Simulations slider (10k–1M) to adjust Magic/Rare enemy modifier simulation accuracy.\n"
-                 "         • Keep 'Live Battle Win %' checked to track dynamic mid-fight Win Probability & Focus Target.",
-            bg=theme.panel_2, fg=theme.muted, font=("Segoe UI", 8), justify="left", anchor="w",
+            text=(
+                "Tips:\n"
+                "  \u2022 Click Keybinds in the top bar to change keys (keys PoE2 normally uses are blocked).\n"
+                "  \u2022 Use Minimize Losses to save gold and power, or Max Win Margin for close fights.\n"
+                "  \u2022 Use the Simulations slider (10k to 1M) to adjust Magic and Rare enemy modifier accuracy."
+            ),
+            bg=theme.panel_2, fg=theme.muted, font=("Segoe UI", 8),
+            wraplength=wrap_w, justify="left", anchor="w",
         ).pack(fill="x", pady=(4, 0))
 
-        ftr = tk.Frame(self, bg=theme.bg, padx=14, pady=10)
-        ftr.pack(fill="x")
-        styled_button(ftr, "Got It", self.destroy, theme, primary=True, padx=18, pady=5).pack(side="right")
+        self.update_idletasks()
+        win_w = 660
+        req_h = max(560, self.winfo_reqheight() + 14)
+        max_h = max(560, int(self.winfo_screenheight() * 0.90))
+        final_h = min(req_h, max_h)
+        self.geometry(f"{win_w}x{final_h}")
+        self.minsize(620, min(final_h, 620))
         self.bind("<Escape>", lambda _e: self.destroy())
         self.bind("<Return>", lambda _e: self.destroy())
 
@@ -348,7 +357,7 @@ class KeybindsDialog(tk.Toplevel):
         self._capturing: str | None = None
         self._buttons: dict[str, tk.Button] = {}
 
-        self.title("VaalBattles — Keybinds")
+        self.title("VaalBattles - Keybinds")
         self.configure(bg=theme.bg)
         self.geometry("540x525")
         self.minsize(480, 470)
@@ -374,7 +383,7 @@ class KeybindsDialog(tk.Toplevel):
 
         sections = (
             ("GLOBAL HOTKEYS (ACTIVE ANYWHERE IN POE2)", GLOBAL_HOTKEY_ACTIONS, theme.accent_hi),
-            ("BATTLEFIELD CATAPULT SLOTS (PREP ONLY — FLASKS HIDDEN)", CATAPULT_HOTKEY_ACTIONS, "#f5c249"),
+            ("BATTLEFIELD CATAPULT SLOTS (PREP ONLY, FLASKS HIDDEN)", CATAPULT_HOTKEY_ACTIONS, "#f5c249"),
         )
         for sec_title, actions, sec_col in sections:
             tk.Label(
@@ -439,7 +448,7 @@ class KeybindsDialog(tk.Toplevel):
         self._capturing = action
         self._refresh_buttons()
         self.feedback_lbl.configure(
-            text=f"Listening for {HOTKEY_LABELS[action]} — press your desired key or combo (Esc to cancel).",
+            text=f"Listening for {HOTKEY_LABELS[action]}. Press your desired key or combo (Esc to cancel).",
             fg=self.theme.accent_hi,
         )
 
@@ -741,14 +750,14 @@ class VaalBattlesApp:
         self.minimize_to_tray_var = tk.BooleanVar(value=bool(self.settings.get("minimize_to_tray", False)))
         res_n = sum(1 for s in self.saved_pool if s.source == "reserve")
         init_hint = (
-            f"Ready ({res_n} Reserves saved) — press F7 on an Atlas Map, Reserves, or Battlefield screen."
+            f"Ready ({res_n} Reserves saved). Press F7 on Reserves, a Map/Mission, or a Battlefield."
             if res_n > 0
-            else "Ready — press F7 on your Reserves tab to save troops, then F7 on an Atlas Map or Battlefield."
+            else "Ready. Press F7 on your Reserves screen to save troops, then F7 on a Map or Battlefield."
         )
         self.status_var = tk.StringVar(value=init_hint)
 
         # Configure main window
-        self.root.title(f"VaalBattles v{APP_VERSION} — Conquerors of Wraeclast Battle Solver")
+        self.root.title(f"VaalBattles v{APP_VERSION} - Conquerors of Wraeclast Battle Solver")
         self.root.geometry("1280x840")
         self.root.minsize(1040, 700)
         self.root.configure(bg=self.theme.bg)
@@ -795,7 +804,7 @@ class VaalBattlesApp:
 
     def _update_tray_tooltip(self):
         if self._tray is not None and self._tray.active:
-            self._tray.set_tooltip("VaalBattles — Overlay Active" if self.overlay.visible else "VaalBattles — Ready")
+            self._tray.set_tooltip("VaalBattles - Overlay Active" if self.overlay.visible else "VaalBattles - Ready")
 
     def _show_main_window(self):
         try:
@@ -1320,7 +1329,7 @@ class VaalBattlesApp:
             return
         self.siege_weapon_var.set(True)
         self.siege_slot_var.set(target_label)
-        self.status_var.set(f"Catapult mapped to {target_label} — re-solving around Siege Weapon...")
+        self.status_var.set(f"Catapult mapped to {target_label}. Re-solving around Siege Weapon...")
         self.run_solver(show_overlay=self.overlay.visible)
 
     def _on_app_key_press(self, event):
@@ -1375,7 +1384,7 @@ class VaalBattlesApp:
         self._disarm_live_battle(clear_update=True)
         self.overlay.hide()
         self._update_overlay_button()
-        self.status_var.set("Board cleared — press F7 on Reserves, Atlas Map, or Battlefield in PoE2.")
+        self.status_var.set("Board cleared. Press F7 on Reserves, a Map/Mission, or a Battlefield in PoE2.")
         self._render_all()
 
     def _load_sample_battle(self, *, solve_now: bool = True):
@@ -1655,7 +1664,7 @@ class VaalBattlesApp:
         elif take_n == 0:
             hint = "Current Active Army is already optimal (0 Reserve swaps needed)!"
         else:
-            hint = f"Take {take_n} highlighted Reserve card{'s' if take_n != 1 else ''} — open Reserves tab to see green highlights!"
+            hint = f"Take {take_n} highlighted Reserve card{'s' if take_n != 1 else ''}. Open Reserves to see green and red glows."
         self.status_var.set(f"{scan_note}Loadout solved ({len(pool)} troops) in {solve_ms:.0f} ms  \u2022  {hint}")
         self._render_all()
 
@@ -1683,11 +1692,11 @@ class VaalBattlesApp:
     def _preview_reserves_overlay(self):
         if self.last_loadout is None:
             messagebox.showinfo(
-                "VaalBattles — Reserves Highlight",
+                "VaalBattles - Reserves Highlight",
                 f"To highlight troops to take from your Reserves:\n\n"
-                f"1. Open your Reserves tab in Path of Exile 2 and press [{self.hotkeys['scan']}].\n"
-                f"2. Click a map node on the Atlas and press [{self.hotkeys['scan']}].\n"
-                f"3. Go back to your Reserves tab — recommended cards will glow green automatically!",
+                f"1. Open your Reserves screen in Path of Exile 2 and press [{self.hotkeys['scan']}].\n"
+                f"2. Click a map or mission to see enemies and press [{self.hotkeys['scan']}].\n"
+                f"3. Go back to Reserves and your recommended cards will glow automatically.",
                 parent=self.root,
             )
             return
@@ -2331,7 +2340,7 @@ class VaalBattlesApp:
 
             if not rec.take_reserves:
                 tk.Label(
-                    box, text="\u2713 Your current Active Army is already optimal — 0 swaps needed!",
+                    box, text="\u2713 Your current Active Army is already optimal (0 swaps needed).",
                     bg="#102119", fg="#b8ffda", font=("Segoe UI", 8),
                 ).pack(anchor="w", pady=(2, 0))
             else:
@@ -2373,7 +2382,7 @@ class VaalBattlesApp:
             mcard.pack(fill="x", pady=(0, 6))
             tk.Label(
                 mcard,
-                text=f"MONTE CARLO ({mc.simulations:,} sims \u2022 {mc.elapsed_ms:.0f} ms)  \u2014  {pct:.1f}% WIN (\u00b1{mc.ci99_half_width * 100.0:.2f}%)",
+                text=f"MONTE CARLO ({mc.simulations:,} sims \u2022 {mc.elapsed_ms:.0f} ms):  {pct:.1f}% WIN (\u00b1{mc.ci99_half_width * 100.0:.2f}%)",
                 bg=t.panel_2, fg=mc_col, font=("Segoe UI", 8, "bold"), anchor="w",
             ).pack(fill="x")
             tk.Label(
@@ -2395,7 +2404,7 @@ class VaalBattlesApp:
                 fcard.pack(fill="x", pady=(0, 6))
                 tk.Label(
                     fcard,
-                    text=f"\u2316 FOCUS FIRST  \u2014  E{SHORT_SLOT_LABELS[mc.focus_slot]} {mc.focus_troop_name}",
+                    text=f"\u2316 FOCUS FIRST:  E{SHORT_SLOT_LABELS[mc.focus_slot]} {mc.focus_troop_name}",
                     bg="#260c14", fg="#ff7890", font=("Segoe UI", 8, "bold"), anchor="w",
                 ).pack(fill="x")
                 tk.Label(

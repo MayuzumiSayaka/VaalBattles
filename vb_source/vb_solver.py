@@ -423,7 +423,7 @@ def _objective_score(
         speed_bonus = max(0.0, 120.0 - ticks) * 2.0 if victory else 0.0
         return win_bonus + power_margin + hp_bonus + speed_bonus
 
-    # Default: OBJECTIVE_PRESERVE — prioritize winning, then minimize permanent gold & power losses.
+    # Default: OBJECTIVE_PRESERVE (prioritize winning, then minimize permanent gold & power losses).
     win_bonus = 10_000_000.0 if victory else 0.0
     if victory:
         return (
