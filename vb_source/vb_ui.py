@@ -123,6 +123,22 @@ def _format_sims_short(sims: int) -> str:
     return f"{sims // 1000}k"
 
 
+def _format_seconds(seconds: float) -> str:
+    """Format a duration cleanly in rounded seconds (never raw milliseconds like 4799 ms)."""
+    sec = max(0.0, float(seconds))
+    if sec < 0.05:
+        return "<0.1s"
+    if sec >= 10.0:
+        return f"{int(round(sec))}s"
+    rounded = round(sec, 1)
+    if rounded >= 10.0:
+        return f"{int(round(rounded))}s"
+    text = f"{rounded:.1f}"
+    if text.endswith(".0"):
+        text = text[:-2]
+    return f"{text}s"
+
+
 def _load_settings() -> dict:
     path = _settings_path()
     defaults = {
@@ -1522,7 +1538,7 @@ class VaalBattlesApp:
                 return
 
             self.status_var.set(
-                f"Saved {active_n} Active + {res_n} Reserves ({scan_s:.2f}s). Click an Atlas Map node & press {self.hotkeys['scan']}!"
+                f"Saved {active_n} Active + {res_n} Reserves ({_format_seconds(scan_s)}). Click a Map or Mission & press {self.hotkeys['scan']}!"
             )
             self._render_all()
             if show_overlay:
@@ -1555,7 +1571,7 @@ class VaalBattlesApp:
         # ── 3. Live Battlefield Screen ───────────────────────────────────────
         if not scan.battlefield_detected:
             self.status_var.set(
-                f"No Battlefield, Reserves, or Atlas Map screen detected ({scan_s:.2f}s). Open one in PoE2 and press {self.hotkeys['scan']}."
+                f"No Battlefield, Reserves, or Map screen detected ({_format_seconds(scan_s)}). Open one in PoE2 and press {self.hotkeys['scan']}."
             )
             return
 
@@ -1657,7 +1673,7 @@ class VaalBattlesApp:
             for sq in army_in_pool:
                 self.roster[sq.roster_index] = sq
 
-        scan_note = f"Scanned in {scan_time_s:.2f}s  \u2022  " if scan_time_s is not None else ""
+        scan_note = f"Scanned in {_format_seconds(scan_time_s)}  \u2022  " if scan_time_s is not None else ""
         take_n = len(rec.take_reserves)
         if not has_reserves:
             hint = f"Scan your Reserves tab with {self.hotkeys['scan']} to unlock Reserve swap recommendations."
@@ -1665,7 +1681,7 @@ class VaalBattlesApp:
             hint = "Current Active Army is already optimal (0 Reserve swaps needed)!"
         else:
             hint = f"Take {take_n} highlighted Reserve card{'s' if take_n != 1 else ''}. Open Reserves to see green and red glows."
-        self.status_var.set(f"{scan_note}Loadout solved ({len(pool)} troops) in {solve_ms:.0f} ms  \u2022  {hint}")
+        self.status_var.set(f"{scan_note}Loadout solved ({len(pool)} troops) in {_format_seconds(solve_ms / 1000.0)}  \u2022  {hint}")
         self._render_all()
 
         # Arm live Reserves watcher whenever we have saved Reserves (dynamically tracks swaps + Inventory shifts!)
@@ -1759,14 +1775,14 @@ class VaalBattlesApp:
         self._busy = False
         self.last_report = report
         self.last_solve_ms = solve_ms
-        scan_note = f"Scanned in {scan_time_s:.2f}s  \u2022  " if scan_time_s is not None else ""
+        scan_note = f"Scanned in {_format_seconds(scan_time_s)}  \u2022  " if scan_time_s is not None else ""
         mode_note = "Exact exhaustive" if report.exhaustive else f"{report.evaluated_total:,} layouts screened + {report.full_sims} full sims"
         mc_note = (
-            f"  \u2022  {report.monte_carlo.simulations:,} MC sims ({report.monte_carlo.elapsed_ms:.0f} ms)"
+            f"  \u2022  {report.monte_carlo.simulations:,} MC sims ({_format_seconds(report.monte_carlo.elapsed_ms / 1000.0)})"
             if report.monte_carlo is not None
             else ""
         )
-        self.status_var.set(f"{scan_note}Solved ({mode_note}) in {solve_ms:.0f} ms{mc_note}.")
+        self.status_var.set(f"{scan_note}Solved ({mode_note}) in {_format_seconds(solve_ms / 1000.0)}{mc_note}.")
         self._render_all()
 
         if show_overlay or self.overlay.visible:
@@ -2382,7 +2398,7 @@ class VaalBattlesApp:
             mcard.pack(fill="x", pady=(0, 6))
             tk.Label(
                 mcard,
-                text=f"MONTE CARLO ({mc.simulations:,} sims \u2022 {mc.elapsed_ms:.0f} ms):  {pct:.1f}% WIN (\u00b1{mc.ci99_half_width * 100.0:.2f}%)",
+                text=f"MONTE CARLO ({mc.simulations:,} sims \u2022 {_format_seconds(mc.elapsed_ms / 1000.0)}):  {pct:.1f}% WIN (\u00b1{mc.ci99_half_width * 100.0:.2f}%)",
                 bg=t.panel_2, fg=mc_col, font=("Segoe UI", 8, "bold"), anchor="w",
             ).pack(fill="x")
             tk.Label(
