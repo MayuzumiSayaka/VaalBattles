@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import lru_cache
 from itertools import permutations
 import math
 import os
@@ -38,14 +39,43 @@ ADJACENT_SLOTS: tuple[tuple[int, ...], ...] = tuple(
     for r in range(2) for c in range(NUM_COLS)
 )
 
-# Precomputed aligned slots (same row OR same column, excluding self).
+# Precomputed aligned ally slots (same column / lane, excluding self).
+# Verified from live PoE2 battlefield chevrons: Wardrum Kin inspires its own column (front & back, including itself).
 ALIGNED_SLOTS: tuple[tuple[int, ...], ...] = tuple(
-    tuple(
-        s2 for s2 in range(NUM_SLOTS)
-        if s2 != (r * NUM_COLS + c) and (s2 // NUM_COLS == r or s2 % NUM_COLS == c)
-    )
+    ((1 - r) * NUM_COLS + c,)
     for r in range(2) for c in range(NUM_COLS)
 )
+
+
+@lru_cache(maxsize=128)
+def _calibrated_base_stats(tr: Troop) -> tuple[float, float]:
+    """Calibrate raw poe2db per-hit life/damage toward GGG's balanced Power rating.
+
+    poe2db lists single-hit stats without attack speed, AoE cleave, or melee crowding, which
+    previously inflated melee swarms 4x-8x per Power over ranged casters and Gargantuan beasts.
+    Blending 85% Power-calibrated strength with 15% raw stats preserves each unit's tankiness
+    ratio (HP/DMG) while making close-Power battles match real PoE2 attrition.
+    """
+    raw_hp = max(1.0, float(tr.life))
+    raw_dmg = max(1.0, float(tr.damage))
+    raw_cs = math.sqrt(raw_hp * raw_dmg)
+    has_aura = (
+        tr.aura_endurance
+        or tr.aura_inspired
+        or tr.aura_invigorated
+        or tr.aura_intangible
+        or tr.empower_fire
+        or tr.empower_lightning
+        or tr.aura_no_block
+        or tr.aura_siphon
+        or tr.daze_close
+        or tr.daze_distant
+    )
+    budget = 1.20 if tr.always_removed else (0.82 if has_aura else 1.0)
+    target_cs = 22.0 * max(1.0, float(tr.power)) * budget
+    cal_cs = (target_cs ** 0.85) * (raw_cs ** 0.15)
+    scale = cal_cs / max(1e-6, raw_cs)
+    return raw_hp * scale, raw_dmg * scale
 
 # Column order of targets sorted by horizontal distance from each column.
 COL_DISTANCE_ORDER: tuple[tuple[int, ...], ...] = tuple(
@@ -223,8 +253,10 @@ def compute_side_effective(
         if not elements:
             elements.append("physical")
 
-        # 4. Aligned allied aura: Inspired (+50% Damage)
-        if any(side_grid[al] is not None and side_grid[al].troop.aura_inspired for al in ALIGNED_SLOTS[slot]):
+        # 4. Aligned allied aura: Inspired (+50% Damage in same column, including self)
+        if tr.aura_inspired or any(
+            side_grid[al] is not None and side_grid[al].troop.aura_inspired for al in ALIGNED_SLOTS[slot]
+        ):
             dmg_mult *= 1.5
             buffs.append("Inspired +50% DMG")
 
@@ -271,11 +303,12 @@ def compute_side_effective(
         elif sq.tier == 2:
             buffs.append("Elite (+100%)")
 
-        unit_dps = tr.damage * tier_m * dmg_mult * (2.0 if tr.hits_twice else 1.0)
+        base_hp, base_dmg = _calibrated_base_stats(tr)
+        unit_dps = base_dmg * tier_m * dmg_mult * (2.0 if tr.hits_twice else 1.0)
         result[slot] = EffectiveSquad(
             slot=slot,
             squad=sq,
-            unit_hp=max(1.0, tr.life * tier_m * hp_mult),
+            unit_hp=max(1.0, base_hp * tier_m * hp_mult),
             unit_dps=max(0.0, unit_dps),
             elements=tuple(elements),
             intangible=intangible,
@@ -523,15 +556,21 @@ def simulate_battle(
         total = ef.unit_hp * ef.squad.count
         p_hp[s] = total
         p_max_hp[s] = total
-        if s >= NUM_COLS and not ef.squad.troop.can_attack_from_backline:
-            p_delay[s] = 2.0 if p_grid[s - NUM_COLS] is not None else 1.0
+        if s >= NUM_COLS:
+            if not ef.squad.troop.can_attack_from_backline:
+                p_delay[s] = 2.0 if p_grid[s - NUM_COLS] is not None else 1.0
+            elif ef.squad.troop.is_thrown_melee:
+                p_delay[s] = 1.0
 
     for s, ef in e_eff.items():
         total = ef.unit_hp * ef.squad.count
         e_hp[s] = total
         e_max_hp[s] = total
-        if s >= NUM_COLS and not ef.squad.troop.can_attack_from_backline:
-            e_delay[s] = 2.0 if e_grid[s - NUM_COLS] is not None else 1.0
+        if s >= NUM_COLS:
+            if not ef.squad.troop.can_attack_from_backline:
+                e_delay[s] = 2.0 if e_grid[s - NUM_COLS] is not None else 1.0
+            elif ef.squad.troop.is_thrown_melee:
+                e_delay[s] = 1.0
 
     # Precompute pairwise multipliers once for the battle
     p_mult = [[0.0] * NUM_SLOTS for _ in range(NUM_SLOTS)]
@@ -722,12 +761,10 @@ def _fast_static_prescore(
             vamp_count += 1
     vamp_bonus = 1.0 + 0.20 * (vamp_count - 1) if vamp_count > 1 else 1.0
 
-    # Pre-check per-row and per-col Inspired auras in O(8)
-    row_inspired = [False, False]
+    # Pre-check per-column Inspired auras in O(8)
     col_inspired = [False, False, False, False]
     for s, sq in enumerate(p_grid):
         if sq is not None and sq.troop.aura_inspired:
-            row_inspired[s >> 2] = True
             col_inspired[s & 3] = True
 
     score = 0.0
@@ -778,11 +815,8 @@ def _fast_static_prescore(
                 hp_mult *= 1.5
                 buff_cnt += 1
 
-            # Aligned Inspired (check if another slot in same row or col inspires)
-            if (row_inspired[row] or col_inspired[col]) and not (
-                tr.aura_inspired
-                and sum(1 for al in ALIGNED_SLOTS[slot] if p_grid[al] is not None and p_grid[al].troop.aura_inspired) == 0
-            ):
+            # Aligned Inspired (same column, including self)
+            if col_inspired[col]:
                 dmg_mult *= 1.5
                 buff_cnt += 1
 
@@ -807,10 +841,13 @@ def _fast_static_prescore(
             if tr.is_melee and adj_ltng:
                 buff_cnt += 1
 
-            p_hp_tot = tr.life * sq.tier_mult * hp_mult * sq.count
-            p_dps_tot = tr.damage * sq.tier_mult * dmg_mult * (2.0 if tr.hits_twice else 1.0) * sq.count
+            base_hp, base_dmg = _calibrated_base_stats(tr)
+            p_hp_tot = base_hp * sq.tier_mult * hp_mult * sq.count
+            p_dps_tot = base_dmg * sq.tier_mult * dmg_mult * (2.0 if tr.hits_twice else 1.0) * sq.count
             if row == 1 and not tr.can_attack_from_backline:
                 p_dps_tot *= 0.65
+            elif row == 1 and tr.is_thrown_melee:
+                p_dps_tot *= 0.85
             if row == 0 and tr.is_ranged and ef is not None:
                 score -= sq.total_power * 4.0
 
@@ -1312,8 +1349,11 @@ def simulate_battle_monte_carlo(
         p_udps[s] = float(ef.unit_dps)
         p_pwr[s] = float(ef.squad.unit_power)
         p_gold[s] = float(tr.effective_gold_cost)
-        if s >= NUM_COLS and not tr.can_attack_from_backline:
-            p_delay[s] = 2.0 if p_grid[s - NUM_COLS] is not None else 1.0
+        if s >= NUM_COLS:
+            if not tr.can_attack_from_backline:
+                p_delay[s] = 2.0 if p_grid[s - NUM_COLS] is not None else 1.0
+            elif tr.is_thrown_melee:
+                p_delay[s] = 1.0
         if tr.targets_backline:
             p_orders[s] = _MC_BACK_ORDERS[s]
         p_unstop[s] = tr.unstoppable
@@ -1338,8 +1378,11 @@ def simulate_battle_monte_carlo(
         e_uhp[s] = float(ef.unit_hp)
         e_udps[s] = float(ef.unit_dps)
         e_pwr[s] = float(ef.squad.unit_power)
-        if s >= NUM_COLS and not tr.can_attack_from_backline:
-            e_delay[s] = 2.0 if e_grid[s - NUM_COLS] is not None else 1.0
+        if s >= NUM_COLS:
+            if not tr.can_attack_from_backline:
+                e_delay[s] = 2.0 if e_grid[s - NUM_COLS] is not None else 1.0
+            elif tr.is_thrown_melee:
+                e_delay[s] = 1.0
         if tr.targets_backline:
             e_orders[s] = _MC_BACK_ORDERS[s]
         e_unstop[s] = tr.unstoppable

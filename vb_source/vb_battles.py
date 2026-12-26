@@ -271,20 +271,25 @@ def main(argv: list[str] | None = None):
         return 0
 
     try:
-        _install_crash_handlers()
+        crash_path = _install_crash_handlers()
         from vb_ui import VaalBattlesApp
 
         root = tk.Tk()
         orig_tk_exc = root.report_callback_exception
+        app_ref: list = []
 
         def _tk_exc(exc, val, tb):
             _write_crash_traceback("Unhandled Tk callback exception:", exc, val, tb)
+            if app_ref and hasattr(app_ref[0], "session_log"):
+                app_ref[0].session_log.record_exception("Unhandled Tk callback exception", exc, val, tb)
             orig_tk_exc(exc, val, tb)
 
         root.report_callback_exception = _tk_exc
         root.withdraw()
         app = VaalBattlesApp(root)
+        app._crash_log_path = crash_path
         app._instance_guard = instance_guard
+        app_ref.append(app)
 
         def _wake_main_window():
             try:

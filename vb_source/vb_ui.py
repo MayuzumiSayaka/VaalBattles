@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import math
 import os
@@ -19,6 +20,15 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageTk
 from vb_assets import open_asset_image, resolve_asset
 from vb_brand import EYE_CENTER, EyeAnimationController, logo_with_gaze
 from vb_config import APP_DIR, APP_VERSION, DATA_DIR, SETTINGS_PATH
+from vb_log import (
+    DEFAULT_BATTLE_LOG_LIMIT,
+    MAX_BATTLE_LOG_LIMIT,
+    MIN_BATTLE_LOG_LIMIT,
+    SessionLogger,
+    build_battle_entry,
+    clamp_battle_log_limit,
+    serialize_scan_details,
+)
 from vb_overlay import BattlefieldOverlay, SLOT_COLORS, _siege_badge_photo
 from vb_scanner import BattlefieldScanner, ScanResult
 from vb_solver import (
@@ -151,6 +161,8 @@ def _load_settings() -> dict:
         "mc_simulations": DEFAULT_MC_SIMULATIONS,
         "hotkeys": dict(DEFAULT_HOTKEYS),
         "saved_pool": [],
+        "battle_log_limit": DEFAULT_BATTLE_LOG_LIMIT,
+        "battle_history": [],
     }
     if not path.exists():
         return defaults
@@ -356,6 +368,200 @@ class HowToUseDialog(tk.Toplevel):
         self.minsize(min(win_w, 640), min(final_h, 620))
         self.bind("<Escape>", lambda _e: self.destroy())
         self.bind("<Return>", lambda _e: self.destroy())
+
+
+class BattleLogDialog(tk.Toplevel):
+    """Player-facing history of recent battles (1-10) plus one-click full session log export."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        theme: AppTheme,
+        session_log: SessionLogger,
+        *,
+        on_limit_change,
+        on_save_log,
+        on_clear_battles,
+    ):
+        super().__init__(parent)
+        self.theme = theme
+        self.session_log = session_log
+        self._on_limit_change = on_limit_change
+        self._on_save_log = on_save_log
+        self._on_clear_battles = on_clear_battles
+
+        self.title("Battle Log & Diagnostics")
+        self.configure(bg=theme.bg)
+        self.resizable(True, True)
+        self.transient(parent)
+        apply_dark_titlebar(self, theme)
+
+        hdr = tk.Frame(self, bg=theme.panel, padx=16, pady=12)
+        hdr.pack(fill="x")
+        top_row = tk.Frame(hdr, bg=theme.panel)
+        top_row.pack(fill="x")
+        tk.Label(
+            top_row, text="\u25aa  BATTLE LOG", bg=theme.panel, fg=theme.accent_hi,
+            font=(theme.title_font, 13, "bold"),
+        ).pack(side="left")
+
+        controls = tk.Frame(top_row, bg=theme.panel)
+        controls.pack(side="right")
+        tk.Label(
+            controls, text="Keep last:", bg=theme.panel, fg=theme.muted, font=("Segoe UI", 8),
+        ).pack(side="left", padx=(0, 4))
+        self.limit_var = tk.IntVar(value=session_log.battle_limit)
+        limit_choices = list(range(MIN_BATTLE_LOG_LIMIT, MAX_BATTLE_LOG_LIMIT + 1))
+        lmenu = tk.OptionMenu(controls, self.limit_var, *limit_choices, command=self._handle_limit)
+        lmenu.configure(
+            bg=theme.panel_3, fg=theme.text, activebackground=theme.btn_hover, activeforeground=theme.text,
+            relief="flat", highlightthickness=1, highlightbackground=theme.btn_border, font=("Segoe UI", 8, "bold"),
+        )
+        lmenu["menu"].configure(bg=theme.panel_2, fg=theme.text)
+        lmenu.pack(side="left", padx=(0, 4))
+        tk.Label(
+            controls, text="battles (1-10)", bg=theme.panel, fg=theme.muted, font=("Segoe UI", 8),
+        ).pack(side="left", padx=(0, 10))
+        styled_button(
+            controls, "Save Session Log...", self._handle_save, theme, primary=True, padx=9, pady=3, font_size=8,
+        ).pack(side="left", padx=(0, 5))
+        styled_button(
+            controls, "Clear", self._handle_clear, theme, padx=8, pady=3, font_size=8,
+        ).pack(side="left")
+
+        self.sub_lbl = tk.Label(
+            hdr, text="", bg=theme.panel, fg=theme.muted, font=("Segoe UI", 8), anchor="w", justify="left",
+        )
+        self.sub_lbl.pack(fill="x", pady=(6, 0))
+        tk.Frame(self, bg=theme.accent, height=2).pack(fill="x")
+
+        wrap = tk.Frame(self, bg=theme.bg, padx=12, pady=10)
+        wrap.pack(fill="both", expand=True)
+        self.canvas = tk.Canvas(wrap, bg=theme.bg, highlightthickness=0, bd=0)
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=self.canvas.yview)
+        self.inner = tk.Frame(self.canvas, bg=theme.bg)
+        self._inner_win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.inner.bind("<Configure>", lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(self._inner_win, width=e.width))
+        self.canvas.configure(yscrollcommand=sb.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.canvas.bind("<MouseWheel>", lambda e: self.canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
+
+        self._render_battles()
+        self.geometry("760x600")
+        self.minsize(640, 460)
+        self.bind("<Escape>", lambda _e: self.destroy())
+
+    def _handle_limit(self, raw_val):
+        self._on_limit_change(clamp_battle_log_limit(raw_val))
+        self._render_battles()
+
+    def _handle_save(self):
+        saved = self._on_save_log(parent=self)
+        if saved is not None:
+            self.sub_lbl.configure(text=f"Saved full session log to {saved.name} ({len(self.session_log.events)} app events).")
+
+    def _handle_clear(self):
+        self._on_clear_battles()
+        self._render_battles()
+
+    def _render_battles(self):
+        t = self.theme
+        for child in self.inner.winfo_children():
+            child.destroy()
+
+        battles = list(reversed(self.session_log.get_battles()))
+        self.sub_lbl.configure(
+            text=(
+                f"Showing {len(battles)} of up to {self.session_log.battle_limit} recent battles  |  "
+                f"{len(self.session_log.events)} app events recorded this session. "
+                "Use Save Session Log to export everything detected for troubleshooting."
+            )
+        )
+        if not battles:
+            tk.Label(
+                self.inner,
+                text="No battles logged yet.\nScan a Battlefield with [F7] to record predicted vs actual results here.",
+                bg=t.bg, fg=t.muted, font=("Segoe UI", 10), justify="center", pady=48,
+            ).pack(fill="x")
+            return
+
+        for idx, b in enumerate(battles, start=1):
+            card = tk.Frame(self.inner, bg=t.panel, padx=12, pady=10, highlightthickness=1, highlightbackground=t.line)
+            card.pack(fill="x", pady=(0, 8))
+
+            pred = b.get("predicted") or {}
+            actual = b.get("actual") or {}
+            ts = b.get("timestamp", "")
+            p_pwr = int(b.get("player_power", 0))
+            e_pwr = int(b.get("enemy_power", 0))
+            gate = b.get("gate_slot")
+            siege_txt = f"  |  Siege ({gate})" if b.get("siege") and gate else ("  |  Siege" if b.get("siege") else "")
+            head = tk.Frame(card, bg=t.panel)
+            head.pack(fill="x")
+            tk.Label(
+                head, text=f"#{idx}  {ts}  |  Power {p_pwr:,} vs {e_pwr:,}{siege_txt}",
+                bg=t.panel, fg=t.text, font=("Segoe UI", 9, "bold"),
+            ).pack(side="left")
+
+            act_status = str(actual.get("status") or "not_tracked")
+            act_loss = actual.get("player_loss_pct")
+            if act_status == "victory":
+                badge_txt = f"ACTUAL: VICTORY ({act_loss:.1f}% lost)" if act_loss is not None else "ACTUAL: VICTORY"
+                badge_fg = t.green if (act_loss is None or act_loss < 40.0) else t.gold
+            elif act_status == "defeat":
+                badge_txt = f"ACTUAL: DEFEAT ({act_loss:.1f}% lost)" if act_loss is not None else "ACTUAL: DEFEAT"
+                badge_fg = t.red
+            elif act_status in ("fighting", "ended"):
+                badge_txt = f"ACTUAL: {act_status.upper()} ({act_loss:.1f}% lost)" if act_loss is not None else f"ACTUAL: {act_status.upper()}"
+                badge_fg = t.gold
+            else:
+                badge_txt = "LIVE OUTCOME NOT TRACKED"
+                badge_fg = t.muted
+            tk.Label(head, text=badge_txt, bg=t.panel, fg=badge_fg, font=("Segoe UI", 8, "bold")).pack(side="right")
+
+            win_pct = float(pred.get("win_pct", 0.0))
+            l10 = int(pred.get("losses_p10", 0))
+            l50 = int(pred.get("losses_p50", 0))
+            l90 = int(pred.get("losses_p90", 0))
+            ploss_pct = float(pred.get("loss_pct", 0.0))
+            focus = str(pred.get("focus_target") or "")
+            sims = int(b.get("mc_simulations", 0))
+            pred_line = (
+                f"Predicted: {win_pct:.1f}% WIN ({sims:,} sims)  |  Losses: {l10:,}-{l90:,} (med {l50:,}, ~{ploss_pct:.0f}% pwr)"
+                + (f"  |  Focus: {focus}" if focus else "")
+            )
+            tk.Label(
+                card, text=pred_line, bg=t.panel, fg=t.accent_hi, font=("Segoe UI", 8), anchor="w", justify="left",
+            ).pack(fill="x", pady=(4, 2))
+
+            p_list = ", ".join(f"{s['slot']} {s['troop']} x{s['count']}" for s in (b.get("player_grid") or ()))
+            e_list = ", ".join(f"{s['slot']} {s['troop']} x{s['count']}" for s in (b.get("enemy_grid") or ()))
+            tk.Label(
+                card, text=f"Your grid: {p_list or 'None'}", bg=t.panel, fg=t.muted, font=("Segoe UI", 8),
+                wraplength=690, justify="left", anchor="w",
+            ).pack(fill="x")
+            tk.Label(
+                card, text=f"Enemies:   {e_list or 'None'}", bg=t.panel, fg=t.muted, font=("Segoe UI", 8),
+                wraplength=690, justify="left", anchor="w",
+            ).pack(fill="x", pady=(1, 0))
+
+            tl = actual.get("timeline") or []
+            if len(tl) >= 2:
+                first_t, last_t = tl[0], tl[-1]
+                tk.Label(
+                    card,
+                    text=f"Live tracker ({actual.get('metric', 'power')}): You {first_t[1]:,} -> {last_t[1]:,}  |  Enemy {first_t[2]:,} -> {last_t[2]:,}  ({len(tl)} samples)",
+                    bg=t.panel, fg=t.text, font=("Segoe UI", 8), anchor="w",
+                ).pack(fill="x", pady=(3, 0))
+
+            warns = b.get("warnings") or []
+            if warns:
+                tk.Label(
+                    card, text="Warnings: " + " | ".join(str(w) for w in warns),
+                    bg=t.panel, fg=t.gold, font=("Segoe UI", 8), wraplength=690, justify="left", anchor="w",
+                ).pack(fill="x", pady=(3, 0))
 
 
 class KeybindsDialog(tk.Toplevel):
@@ -702,6 +908,23 @@ class VaalBattlesApp:
         self.settings = _load_settings()
         self.theme: AppTheme = get_theme(self.settings.get("theme"))
         self.overlay = BattlefieldOverlay(self.root, self.theme)
+        self.session_log = SessionLogger(
+            battle_limit=clamp_battle_log_limit(self.settings.get("battle_log_limit", DEFAULT_BATTLE_LOG_LIMIT)),
+            initial_battles=self.settings.get("battle_history"),
+        )
+        self._crash_log_path: str | None = None
+        self._quit_prompt: tk.Toplevel | None = None
+        self._active_battle_is_live_scan: bool = False
+        self.session_log.record(
+            "startup",
+            f"VaalBattles v{APP_VERSION} started",
+            theme=self.theme.name,
+            objective=self.settings.get("objective", OBJECTIVE_PRESERVE),
+            mc_simulations=self.settings.get("mc_simulations", DEFAULT_MC_SIMULATIONS),
+            saved_pool_count=len(self.settings.get("saved_pool") or ()),
+            battle_history_count=len(self.session_log.battles),
+            battle_log_limit=self.session_log.battle_limit,
+        )
 
         # State
         self.roster: list[Squad | None] = [None] * NUM_SLOTS
@@ -807,7 +1030,7 @@ class VaalBattlesApp:
                 on_open=self._show_main_window,
                 on_scan=self.scan_live_game,
                 on_toggle_overlay=self.toggle_overlay,
-                on_exit=self._on_close,
+                on_exit=self._request_close,
                 get_state=lambda: {"overlay_visible": self.overlay.visible},
             )
             self._tray.start()
@@ -817,7 +1040,7 @@ class VaalBattlesApp:
         self.scanner.warmup_ocr_async()
 
         # Periodic loop for global hotkeys + foreground overlay auto-visibility
-        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.protocol("WM_DELETE_WINDOW", self._request_close)
         self.root.after(80, self._tick)
 
     def _update_tray_tooltip(self):
@@ -978,6 +1201,9 @@ class VaalBattlesApp:
         self.overlay_btn.pack(side="left", padx=(0, 5))
         styled_button(
             hdr_actions, "Keybinds", self.show_keybinds, t, padx=8, pady=5,
+        ).pack(side="left", padx=(0, 5))
+        styled_button(
+            hdr_actions, "Battle Log", self.show_battle_log, t, padx=8, pady=5,
         ).pack(side="left", padx=(0, 5))
         styled_button(
             hdr_actions, "How to Use", self.show_how_to_use, t, padx=8, pady=5,
@@ -1216,6 +1442,8 @@ class VaalBattlesApp:
         self.settings["mc_simulations"] = int(self.mc_simulations_var.get())
         self.settings["hotkeys"] = dict(self.hotkeys)
         self.settings["saved_pool"] = _serialize_pool(self.saved_pool)
+        self.settings["battle_log_limit"] = int(self.session_log.battle_limit)
+        self.settings["battle_history"] = self.session_log.get_battles()
         _save_settings(self.settings)
 
     def _refresh_hotkey_labels(self):
@@ -1330,7 +1558,11 @@ class VaalBattlesApp:
     def _on_siege_slot_change(self):
         if self._locked_siege_slot() is not None and not bool(self.siege_weapon_var.get()):
             self.siege_weapon_var.set(True)
-        self.run_solver()
+        self.session_log.record("gate_change", f"Gate dropdown set to {self.siege_slot_var.get()}")
+        self.run_solver(
+            record_battle=self._active_battle_is_live_scan,
+            replace_active_battle=self._active_battle_is_live_scan,
+        )
 
     def _set_catapult_lane(self, digit: int):
         """Map keys 1..4 straight to Siege Weapon slot B1..B4 and immediately re-solve."""
@@ -1347,8 +1579,13 @@ class VaalBattlesApp:
             return
         self.siege_weapon_var.set(True)
         self.siege_slot_var.set(target_label)
+        self.session_log.record("gate_override", f"Hotkey mapped Catapult to {target_label}")
         self.status_var.set(f"Catapult mapped to {target_label}. Re-solving around Siege Weapon...")
-        self.run_solver(show_overlay=self.overlay.visible)
+        self.run_solver(
+            show_overlay=self.overlay.visible,
+            record_battle=self._active_battle_is_live_scan,
+            replace_active_battle=self._active_battle_is_live_scan,
+        )
 
     def _on_app_key_press(self, event):
         # Never hijack typing inside search boxes, spinboxes, or modal dialogs
@@ -1387,6 +1624,64 @@ class VaalBattlesApp:
     def show_how_to_use(self):
         HowToUseDialog(self.root, self.theme, self.hotkeys)
 
+    def show_battle_log(self):
+        BattleLogDialog(
+            self.root,
+            self.theme,
+            self.session_log,
+            on_limit_change=self._set_battle_log_limit,
+            on_save_log=self.save_session_log,
+            on_clear_battles=self._clear_battle_history,
+        )
+
+    def _set_battle_log_limit(self, limit: int):
+        new_lim = self.session_log.set_battle_limit(limit)
+        self.session_log.record("settings", f"Battle log retention set to {new_lim}")
+        self._save_prefs()
+
+    def _clear_battle_history(self):
+        self.session_log.clear_battles()
+        self.session_log.record("battle_log", "Cleared player battle history")
+        self._save_prefs()
+
+    def save_session_log(self, path=None, *, parent=None, on_error=None) -> Path | None:
+        if path is None:
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            path = filedialog.asksaveasfilename(
+                parent=parent or self.root,
+                title="Save VaalBattles session log",
+                initialdir=Path.home(),
+                initialfile=f"vaalbattles_session_{stamp}.json",
+                defaultextension=".json",
+                filetypes=(("VaalBattles session log", "*.json"), ("All files", "*.*")),
+            )
+            if not path:
+                return None
+        try:
+            crash_log = None
+            crash_path = getattr(self, "_crash_log_path", None)
+            if crash_path:
+                try:
+                    with open(crash_path, "r", encoding="utf-8", errors="replace") as handle:
+                        crash_log = handle.read(128_000)
+                except OSError:
+                    pass
+            saved = self.session_log.save_session_log(
+                path,
+                settings=self.settings,
+                status=self.status_var.get(),
+                crash_log=crash_log,
+            )
+        except OSError as error:
+            self.session_log.record("error", f"Could not save session log: {error}")
+            if on_error is not None:
+                on_error("Could not save the log. Choose another location or quit without saving.")
+            else:
+                self.status_var.set(f"Could not save session log: {error}")
+            return None
+        self.status_var.set(f"Saved session log as {saved.name} ({len(self.session_log.events)} events).")
+        return saved
+
     def _clear_all(self):
         self.roster = [None] * NUM_SLOTS
         self.enemy_grid = [None] * NUM_SLOTS
@@ -1399,6 +1694,7 @@ class VaalBattlesApp:
         self.siege_slot_var.set("Auto")
         self._last_screen_was_atlas = False
         self._watch_reserves_overlay = False
+        self._active_battle_is_live_scan = False
         self._disarm_live_battle(clear_update=True)
         self.overlay.hide()
         self._update_overlay_button()
@@ -1447,6 +1743,7 @@ class VaalBattlesApp:
         self.siege_slot_var.set("Auto")
         self._last_screen_was_atlas = False
         self._watch_reserves_overlay = False
+        self._active_battle_is_live_scan = False
         self.view_mode = "optimal"
         if solve_now:
             self.run_solver()
@@ -1503,6 +1800,7 @@ class VaalBattlesApp:
 
     def _on_worker_error(self, msg: str):
         self._busy = False
+        self.session_log.record("error", msg)
         self.status_var.set(msg)
 
     def _on_scan_complete(self, scan: ScanResult, monitor: dict[str, int] | None, scan_s: float, *, show_overlay: bool):
@@ -1510,6 +1808,11 @@ class VaalBattlesApp:
         self.last_scan = scan
         if monitor is not None:
             self.last_monitor = monitor
+        self.session_log.record(
+            "scan",
+            f"Scanned {scan.screen_type} in {_format_seconds(scan_s)}",
+            **serialize_scan_details(scan, elapsed_s=scan_s, monitor=monitor),
+        )
 
         # ── 1. Reserves / Army Management Screen ─────────────────────────────
         if scan.screen_type == "reserves":
@@ -1605,7 +1908,8 @@ class VaalBattlesApp:
 
         self.view_mode = "optimal"
         self.btn_view_toggle.configure(text="Viewing: Optimal")
-        self.run_solver(show_overlay=show_overlay, scan_time_s=scan_s)
+        self._active_battle_is_live_scan = True
+        self.run_solver(show_overlay=show_overlay, scan_time_s=scan_s, record_battle=True, replace_active_battle=False)
 
     def _run_pool_solver(self, *, show_overlay: bool, scan_time_s: float | None = None, overlay_mode: str = "atlas_map"):
         if self._busy:
@@ -1684,6 +1988,18 @@ class VaalBattlesApp:
         else:
             hint = f"Take {take_n} highlighted Reserve card{'s' if take_n != 1 else ''}. Open Reserves to see green and red glows."
         self.status_var.set(f"{scan_note}Loadout solved ({len(pool)} troops) in {_format_seconds(solve_ms / 1000.0)}  \u2022  {hint}")
+        mc = rec.report.monte_carlo
+        self.session_log.record(
+            "pool_solve",
+            f"Loadout solved in {_format_seconds(solve_ms / 1000.0)} ({take_n} reserve swaps)",
+            pool_size=len(pool),
+            take_reserves=len(rec.take_reserves),
+            swap_out_army=len(rec.swap_out_army),
+            selected_power=int(rec.selected_power),
+            required_power=int(rec.required_power),
+            pred_win_pct=round(mc.win_rate * 100.0, 1) if mc is not None else (100.0 if rec.report.best.victory else 0.0),
+            pred_losses_p50=int(mc.losses_p50) if mc is not None else int(rec.report.best.player_permanent_losses),
+        )
         self._render_all()
 
         # Arm live Reserves watcher whenever we have saved Reserves (dynamically tracks swaps + Inventory shifts!)
@@ -1729,7 +2045,14 @@ class VaalBattlesApp:
         )
         self._update_overlay_button()
 
-    def run_solver(self, *, show_overlay: bool = False, scan_time_s: float | None = None):
+    def run_solver(
+        self,
+        *,
+        show_overlay: bool = False,
+        scan_time_s: float | None = None,
+        record_battle: bool = False,
+        replace_active_battle: bool = False,
+    ):
         if self._busy:
             return
         if self._last_screen_was_atlas and self.saved_pool and any(self.enemy_grid):
@@ -1766,14 +2089,32 @@ class VaalBattlesApp:
                     mc_simulations=mc_sims,
                 )
                 solve_ms = (time.perf_counter() - t0) * 1000.0
-                self._ui_queue.put(lambda: self._on_solve_complete(report, solve_ms, show_overlay=show_overlay, scan_time_s=scan_time_s))
+                self._ui_queue.put(
+                    lambda: self._on_solve_complete(
+                        report,
+                        solve_ms,
+                        show_overlay=show_overlay,
+                        scan_time_s=scan_time_s,
+                        record_battle=record_battle,
+                        replace_active_battle=replace_active_battle,
+                    )
+                )
             except Exception as exc:
                 msg = f"Solver error: {exc}"
                 self._ui_queue.put(lambda: self._on_worker_error(msg))
 
         threading.Thread(target=_worker, daemon=True, name="vb-solver").start()
 
-    def _on_solve_complete(self, report: SolveReport, solve_ms: float, *, show_overlay: bool, scan_time_s: float | None):
+    def _on_solve_complete(
+        self,
+        report: SolveReport,
+        solve_ms: float,
+        *,
+        show_overlay: bool,
+        scan_time_s: float | None,
+        record_battle: bool = False,
+        replace_active_battle: bool = False,
+    ):
         self._busy = False
         self.last_report = report
         self.last_solve_ms = solve_ms
@@ -1785,6 +2126,32 @@ class VaalBattlesApp:
             else ""
         )
         self.status_var.set(f"{scan_note}Solved ({mode_note}) in {_format_seconds(solve_ms / 1000.0)}{mc_note}.")
+        deployed_ids = {id(sq) for sq in report.best.player_grid if sq is not None}
+        benched_sqs = [sq for sq in self.roster if sq is not None and sq.count > 0 and id(sq) not in deployed_ids]
+        entry = build_battle_entry(
+            report,
+            source=(self.last_scan.screen_type if self.last_scan is not None else "manual"),
+            objective=self.objective_var.get(),
+            mc_simulations=int(self.mc_simulations_var.get()),
+            scan=self.last_scan,
+            gate_override=self.siege_slot_var.get(),
+            required_power=int(self.last_required_power),
+            benched=benched_sqs,
+        )
+        self.session_log.record(
+            "solve",
+            f"Solved {entry['source']} ({entry['player_power']:,} vs {entry['enemy_power']:,}) in {_format_seconds(solve_ms / 1000.0)}",
+            gate_slot=entry["gate_slot"],
+            siege=entry["siege"],
+            predicted=entry["predicted"],
+            player_grid=entry["player_grid"],
+            enemy_grid=entry["enemy_grid"],
+            benched=entry["benched"],
+            warnings=entry["warnings"],
+        )
+        if record_battle and any(report.best.enemy_grid) and any(report.best.player_grid):
+            self.session_log.add_battle(entry, replace_active=replace_active_battle)
+            self._save_prefs()
         self._render_all()
 
         if show_overlay or self.overlay.visible:
@@ -2493,9 +2860,12 @@ class VaalBattlesApp:
     # ── Periodic Event Pump (Hotkeys + Foreground Overlay Hygiene) ───────────
 
     def _report_tick_exception(self):
+        exc_info = sys.exc_info()
+        if exc_info[0] is not None and hasattr(self, "session_log"):
+            self.session_log.record_exception("UI tick exception", *exc_info)
         report_exc = getattr(getattr(self, "root", None), "report_callback_exception", None)
         if callable(report_exc):
-            report_exc(*sys.exc_info())
+            report_exc(*exc_info)
 
     def _tick(self):
         try:
@@ -2668,6 +3038,16 @@ class VaalBattlesApp:
             self._live_miss_polls += 1
             if self._live_miss_polls >= 3:
                 was_active = self._live_battle_active
+                slog = getattr(self, "session_log", None)
+                if was_active and slog is not None:
+                    finished = slog.finish_live_battle()
+                    if finished is not None:
+                        slog.record(
+                            "live_battle_end",
+                            f"Live battle ended ({finished.get('actual', {}).get('status')})",
+                            actual=finished.get("actual"),
+                        )
+                        self._save_prefs()
                 self._disarm_live_battle(clear_update=True)
                 if was_active and self.overlay.visible and self.overlay.mode == "live_battle":
                     self.overlay.hide()
@@ -2718,6 +3098,16 @@ class VaalBattlesApp:
                     self._live_p_last = int(p_val)
                     self._live_e_last = int(e_val)
                     self._live_battle_active = True
+                    slog = getattr(self, "session_log", None)
+                    if slog is not None:
+                        slog.mark_live_battle_start(
+                            metric=self._live_metric, p_init=self._live_p_init, e_init=self._live_e_init
+                        )
+                        slog.record(
+                            "live_battle_start",
+                            f"Live combat started (troops: {self._live_p_init:,} vs {self._live_e_init:,})",
+                            metric=self._live_metric, p_init=self._live_p_init, e_init=self._live_e_init,
+                        )
                     self._run_live_battle_sim(mon)
                 return
 
@@ -2733,6 +3123,16 @@ class VaalBattlesApp:
                         self._live_battle_active = True
                         self._live_p_last = min(self._live_p_init, p_val)
                         self._live_e_last = min(self._live_e_init, e_val if e_val is not None else self._live_e_init)
+                        slog = getattr(self, "session_log", None)
+                        if slog is not None:
+                            slog.mark_live_battle_start(
+                                metric=self._live_metric, p_init=self._live_p_init, e_init=self._live_e_init
+                            )
+                            slog.record(
+                                "live_battle_start",
+                                f"Live combat started (power: {self._live_p_init:,} vs {self._live_e_init:,})",
+                                metric=self._live_metric, p_init=self._live_p_init, e_init=self._live_e_init,
+                            )
                         self._run_live_battle_sim(mon)
                     return
             self._live_start_streak = 0
@@ -2792,9 +3192,92 @@ class VaalBattlesApp:
         self.overlay.render_live_battle(update, mon, hotkeys=self.hotkeys)
         self._update_overlay_button()
         self._render_outcome_banner()
+        slog = getattr(self, "session_log", None)
+        if slog is not None:
+            slog.update_live_battle(update, metric=self._live_metric)
         if update.status in ("victory", "defeat"):
             # Stop polling once the fight ends; keep final result pill on screen until dismissed or next scan
             self._watch_live_battle = False
+            if slog is not None:
+                finished = slog.finish_live_battle(status=update.status)
+                slog.record(
+                    "live_battle_end",
+                    f"Live battle finished: {update.status.upper()} ({update.player_power_now:,}/{update.player_power_init:,} vs {update.enemy_power_now:,}/{update.enemy_power_init:,})",
+                    status=update.status,
+                    actual=(finished or {}).get("actual"),
+                )
+                self._save_prefs()
+
+    def _request_close(self):
+        existing = getattr(self, "_quit_prompt", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.lift()
+                    return
+            except tk.TclError:
+                pass
+            self._quit_prompt = None
+        try:
+            if self.root.state() in ("iconic", "withdrawn"):
+                self._show_main_window()
+        except tk.TclError:
+            pass
+        t = self.theme
+        win = self._quit_prompt = tk.Toplevel(self.root, bg=t.panel)
+        win.withdraw()
+        win.transient(self.root)
+        win.title("Exit VaalBattles")
+        win.resizable(False, False)
+
+        def cancel():
+            self._quit_prompt = None
+            win.destroy()
+
+        def quit_app():
+            cancel()
+            self._on_close()
+
+        def save_and_quit():
+            notice.configure(text="")
+            if self.save_session_log(parent=win, on_error=lambda text: notice.configure(text=text)) is not None:
+                quit_app()
+
+        win.protocol("WM_DELETE_WINDOW", cancel)
+        win.bind("<Escape>", lambda _e: cancel())
+        body = tk.Frame(win, bg=t.panel, padx=16, pady=14)
+        body.pack(fill="both", expand=True)
+        tk.Label(
+            body, text="Do you wish to save the log?", bg=t.panel, fg=t.accent_hi,
+            font=("Segoe UI", 11, "bold"),
+        ).pack(anchor="w")
+        notice = tk.Label(
+            body, text="", bg=t.panel, fg=t.red, font=("Segoe UI", 9),
+            wraplength=320, justify="left",
+        )
+        notice.pack(anchor="w")
+        actions = tk.Frame(body, bg=t.panel)
+        actions.pack(fill="x", pady=(8, 0))
+        last_btn = None
+        for label, command, primary in (
+            ("Cancel", cancel, False),
+            ("Quit without saving", quit_app, False),
+            ("Save log and quit", save_and_quit, True),
+        ):
+            btn = styled_button(actions, label, command, t, primary=primary, padx=10, pady=4, font_size=9)
+            btn.configure(takefocus=True)
+            btn.bind("<Return>", lambda _e, target=btn: target.invoke())
+            btn.pack(side="left", padx=(0, 6))
+            last_btn = btn
+        win.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - win.winfo_reqwidth()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - win.winfo_reqheight()) // 2
+        win.geometry(f"{x:+d}{y:+d}")
+        apply_dark_titlebar(win, t)
+        win.deiconify()
+        win.grab_set()
+        if last_btn is not None:
+            last_btn.focus_set()
 
     def _on_close(self):
         self._save_prefs()
