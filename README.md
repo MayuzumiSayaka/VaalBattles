@@ -19,7 +19,9 @@ VaalBattles is a free, open-source battle placement solver and companion overlay
 - **Interactive Battle Planner (`F9`):** Click any Enemy or Roster slot inside the app window to edit counts, swap troops, compare your current layout against the recommended layout, or load a screenshot file.
 - **5 VaalAuras Themes:** Switch live between **Vaal**, **Divinity**, **Abyssal**, **Kalguuran**, and **Modern** — complete with the animated Vaal eye emblem and system tray controls.
 
-## Hotkeys
+## Hotkeys (Rebindable)
+
+Click **Keybinds** in the top bar to rebind any shortcut below. VaalBattles automatically blocks keys Path of Exile 2 normally uses (movement, skills, flasks on global keys, UI panels, minimap, chat, etc.) so your game controls are never disrupted.
 
 - **`F7`** — Scan whichever screen is open (Reserves tab, Atlas Map node preview, or Battlefield)
 - **`1`–`4`** — During Battlefield setup, map the Catapult / Siege Weapon to Backline `B1`, `B2`, `B3`, or `B4` and instantly re-solve

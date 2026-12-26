@@ -67,16 +67,178 @@ _WM_HOTKEY = 0x0312
 _WM_QUIT = 0x0012
 _MOD_NOREPEAT = 0x4000
 _MOD_MAP = {"Alt": 0x0001, "Ctrl": 0x0002, "Shift": 0x0004}
-_VK_MAP = {
+_VK_MAP: dict[str, int] = {
     **{c: ord(c) for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"},
     **{f"F{i}": 0x6F + i for i in range(1, 25)},
+    **{f"NUMPAD{i}": 0x60 + i for i in range(10)},
+    "NUMPAD+": 0x6B,
+    "NUMPAD-": 0x6D,
+    "NUMPAD*": 0x6A,
+    "NUMPAD/": 0x6F,
+    "INSERT": 0x2D,
+    "DELETE": 0x2E,
+    "HOME": 0x24,
+    "END": 0x23,
+    "PAGEUP": 0x21,
+    "PAGEDOWN": 0x22,
+    "PAUSE": 0x13,
+    "SPACE": 0x20,
+    "TAB": 0x09,
+    "ENTER": 0x0D,
+    "ESCAPE": 0x1B,
+    "BACKSPACE": 0x08,
+    "-": 0xBD,
+    "=": 0xBB,
+    "[": 0xDB,
+    "]": 0xDD,
+    "\\": 0xDC,
+    ";": 0xBA,
+    "'": 0xDE,
+    ",": 0xBC,
+    ".": 0xBE,
+    "/": 0xBF,
+    "`": 0xC0,
+}
+_CANONICAL_KEY_NAMES: dict[str, str] = {
+    **{c: c for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"},
+    **{f"F{i}": f"F{i}" for i in range(1, 25)},
+    **{f"NUMPAD{i}": f"Numpad{i}" for i in range(10)},
+    **{f"NUM{i}": f"Numpad{i}" for i in range(10)},
+    **{f"KP_{i}": f"Numpad{i}" for i in range(10)},
+    "NUMPAD+": "Numpad+", "KP_ADD": "Numpad+",
+    "NUMPAD-": "Numpad-", "KP_SUBTRACT": "Numpad-",
+    "NUMPAD*": "Numpad*", "KP_MULTIPLY": "Numpad*",
+    "NUMPAD/": "Numpad/", "KP_DIVIDE": "Numpad/",
+    "INSERT": "Insert", "INS": "Insert",
+    "DELETE": "Delete", "DEL": "Delete",
+    "HOME": "Home", "END": "End",
+    "PAGEUP": "PageUp", "PRIOR": "PageUp", "PGUP": "PageUp",
+    "PAGEDOWN": "PageDown", "NEXT": "PageDown", "PGDN": "PageDown",
+    "PAUSE": "Pause",
+    "SPACE": "Space",
+    "TAB": "Tab",
+    "ENTER": "Enter", "RETURN": "Enter",
+    "ESCAPE": "Escape", "ESC": "Escape",
+    "BACKSPACE": "Backspace",
+    "-": "-", "MINUS": "-",
+    "=": "=", "EQUAL": "=",
+    "[": "[", "BRACKETLEFT": "[",
+    "]": "]", "BRACKETRIGHT": "]",
+    "\\": "\\", "BACKSLASH": "\\",
+    ";": ";", "SEMICOLON": ";",
+    "'": "'", "APOSTROPHE": "'", "QUOTERIGHT": "'",
+    ",": ",", "COMMA": ",",
+    ".": ".", "PERIOD": ".",
+    "/": "/", "SLASH": "/",
+    "`": "`", "GRAVE": "`",
+}
+_VK_TO_CANONICAL: dict[int, str] = {vk: _CANONICAL_KEY_NAMES[k] for k, vk in _VK_MAP.items()}
+_MODIFIER_KEYSYMS = frozenset((
+    "Control_L", "Control_R", "Shift_L", "Shift_R", "Alt_L", "Alt_R",
+    "Super_L", "Super_R", "Win_L", "Win_R", "Meta_L", "Meta_R", "Caps_Lock", "Num_Lock", "Scroll_Lock",
+))
+
+GLOBAL_HOTKEY_ACTIONS: tuple[str, ...] = ("scan", "toggle_overlay", "show_window")
+CATAPULT_HOTKEY_ACTIONS: tuple[str, ...] = ("catapult_b1", "catapult_b2", "catapult_b3", "catapult_b4")
+ALL_HOTKEY_ACTIONS: tuple[str, ...] = GLOBAL_HOTKEY_ACTIONS + CATAPULT_HOTKEY_ACTIONS
+
+HOTKEY_LABELS: dict[str, str] = {
+    "scan": "Smart Scan",
+    "toggle_overlay": "Toggle Overlay",
+    "show_window": "Show Window",
+    "catapult_b1": "Catapult \u2192 B1",
+    "catapult_b2": "Catapult \u2192 B2",
+    "catapult_b3": "Catapult \u2192 B3",
+    "catapult_b4": "Catapult \u2192 B4",
 }
 
-DEFAULT_HOTKEYS = {
+DEFAULT_HOTKEYS: dict[str, str] = {
     "scan": "F7",
     "toggle_overlay": "F8",
     "show_window": "F9",
+    "catapult_b1": "1",
+    "catapult_b2": "2",
+    "catapult_b3": "3",
+    "catapult_b4": "4",
 }
+
+# Default Path of Exile 2 keybinds (plus critical OS shortcuts) blocked from VaalBattles rebinding
+POE2_BLOCKED_KEYBINDS: dict[str, str] = {
+    # Movement, combat & skill bar
+    "W": "Move Up / Skill Slot 5",
+    "A": "Move Left",
+    "S": "Move Down",
+    "D": "Move Right / Detonate",
+    "Space": "Dodge Roll / Close UI",
+    "Q": "Skill Slot 4",
+    "E": "Skill Slot 6",
+    "R": "Skill Slot 7",
+    "T": "Skill Slot 8",
+    "F": "Skill Bar",
+    "X": "Weapon Swap",
+    "'": "Direct Minions / League Panel",
+    # Extended Ctrl skill bar, Shift attack-in-place combat chords & Atlas passive tree
+    "Ctrl+Q": "Extended Skill Bar",
+    "Ctrl+W": "Extended Skill Bar",
+    "Ctrl+E": "Extended Skill Bar",
+    "Ctrl+R": "Extended Skill Bar",
+    "Ctrl+T": "Extended Skill Bar",
+    "Ctrl+F": "Extended Skill Bar",
+    "Ctrl+U": "Atlas Passive Tree",
+    "Shift+W": "Attack in Place + Movement/Skill",
+    "Shift+A": "Attack in Place + Movement",
+    "Shift+S": "Attack in Place + Movement",
+    "Shift+D": "Attack in Place + Movement/Detonate",
+    "Shift+Q": "Attack in Place + Skill Slot 4",
+    "Shift+E": "Attack in Place + Skill Slot 6",
+    "Shift+R": "Attack in Place + Skill Slot 7",
+    "Shift+T": "Attack in Place + Skill Slot 8",
+    "Shift+F": "Attack in Place + Skill Bar",
+    "Shift+Space": "Attack in Place + Dodge Roll",
+    "Shift+1": "Attack in Place + Life Flask",
+    "Shift+2": "Attack in Place + Mana Flask",
+    # Flasks & temporary bound skills (1-2 are allowed ONLY on Battlefield-prep Catapult slots)
+    "1": "Life Flask (Slot 1)",
+    "2": "Mana Flask (Slot 2)",
+    "6": "Temp Bound Skill 1",
+    "7": "Temp Bound Skill 2",
+    # UI panels & menus
+    "I": "Inventory",
+    "P": "Passive Skill Tree",
+    "U": "World Map",
+    "G": "Skills Panel",
+    "C": "Character Screen",
+    "J": "Social Screen",
+    "L": "Ladder",
+    "H": "Challenges",
+    "K": "Cosmetics",
+    "M": "Microtransaction Shop",
+    "N": "Microtransaction List",
+    "B": "Events / PvP Panel",
+    "V": "League Interface",
+    "O": "Options Menu",
+    "Z": "Toggle Item Highlighting",
+    ";": "Help Panel",
+    "/": "Chat Command",
+    "Tab": "Overlay Minimap",
+    "Enter": "Open Chat",
+    "Escape": "Game Menu / Cancel",
+    "Backspace": "Chat Input",
+    # Camera & performance HUD
+    "F1": "Performance Graph",
+    "PageUp": "Camera Zoom In",
+    "PageDown": "Camera Zoom Out",
+    # Windows / clipboard safety
+    "Alt+F4": "Windows Close Window",
+    "Alt+Tab": "Windows App Switcher",
+    "Alt+Space": "Windows System Menu",
+    "Ctrl+C": "Copy Item / Clipboard",
+    "Ctrl+V": "Paste / Clipboard",
+    "Ctrl+X": "Cut / Clipboard",
+    "Ctrl+A": "Select All",
+    "Ctrl+Z": "Undo",
+}
+_CATAPULT_ALLOWED_PREP_KEYS = frozenset(("1", "2", "3", "4"))
 
 
 def find_poe2_hwnd() -> int | None:
@@ -249,20 +411,162 @@ def make_click_through(window, *, no_activate: bool = True):
         pass
 
 
-def parse_hotkey(binding: str) -> tuple[int, int] | None:
-    """Parse 'Ctrl+Shift+F7' or 'F7' into (win_modifiers, vk_code)."""
-    if not binding:
+def normalize_hotkey(binding: str) -> str | None:
+    """Canonicalize a hotkey binding like 'ctrl + shift + f7' -> 'Ctrl+Shift+F7', or None if invalid."""
+    if not binding or not isinstance(binding, str):
         return None
-    parts = [p.strip() for p in binding.split("+") if p.strip()]
+    raw_parts = [p.strip() for p in binding.split("+")]
+    # Preserve trailing '+' when binding Numpad+ (e.g. 'Ctrl+Numpad+')
+    parts: list[str] = []
+    i = 0
+    while i < len(raw_parts):
+        tok = raw_parts[i]
+        if tok.upper() == "NUMPAD" and i + 1 < len(raw_parts) and raw_parts[i + 1] == "":
+            parts.append("Numpad+")
+            i += 2
+            continue
+        if tok:
+            parts.append(tok)
+        i += 1
     if not parts:
         return None
-    key = parts[-1].upper()
-    vk = _VK_MAP.get(key)
+
+    key_canon = _CANONICAL_KEY_NAMES.get(parts[-1].upper())
+    if key_canon is None or key_canon.upper() not in _VK_MAP:
+        return None
+
+    mods_set: set[str] = set()
+    for mod in parts[:-1]:
+        mt = mod.title()
+        if mt == "Control":
+            mt = "Ctrl"
+        if mt not in _MOD_MAP:
+            return None
+        mods_set.add(mt)
+
+    ordered_mods = [m for m in ("Ctrl", "Alt", "Shift") if m in mods_set]
+    return "+".join(ordered_mods + [key_canon])
+
+
+def validate_hotkey_binding(
+    binding: str,
+    *,
+    action: str,
+    current_hotkeys: dict[str, str] | None = None,
+) -> tuple[bool, str]:
+    """Validate a candidate keybind against PoE2's default controls and duplicate assignments.
+
+    Returns (True, canonical_binding) on success, or (False, plain_english_reason) if blocked.
+    """
+    norm = normalize_hotkey(binding)
+    if norm is None:
+        return False, "Unsupported key — try F2–F12, Numpad, Insert/Home/End, or a Ctrl/Alt combo."
+
+    # Check PoE2 default bindings (1–4 remain allowed on Battlefield-prep Catapult slots where flasks are hidden)
+    if not (action in CATAPULT_HOTKEY_ACTIONS and norm in _CATAPULT_ALLOWED_PREP_KEYS):
+        poe_reason = POE2_BLOCKED_KEYBINDS.get(norm)
+        if poe_reason is not None:
+            return False, f"Blocked: PoE2 normally uses {norm} for {poe_reason}."
+
+    # Prevent duplicate assignments across VaalBattles actions
+    if current_hotkeys:
+        for other_act, other_bind in current_hotkeys.items():
+            if other_act == action:
+                continue
+            other_norm = normalize_hotkey(other_bind)
+            if other_norm == norm:
+                other_lbl = HOTKEY_LABELS.get(other_act, other_act)
+                return False, f"{norm} is already assigned to {other_lbl}."
+
+    return True, norm
+
+
+def sanitize_hotkeys(raw_hotkeys: dict[str, str] | None) -> dict[str, str]:
+    """Merge saved hotkeys with defaults, rejecting any invalid, duplicate, or PoE2-blocked bindings."""
+    out = dict(DEFAULT_HOTKEYS)
+    if not isinstance(raw_hotkeys, dict):
+        return out
+    chosen: dict[str, str] = {}
+    for act in ALL_HOTKEY_ACTIONS:
+        cand = raw_hotkeys.get(act)
+        if isinstance(cand, str):
+            ok, res = validate_hotkey_binding(cand, action=act, current_hotkeys=chosen)
+            if ok:
+                chosen[act] = res
+                continue
+        # Fall back to default if not already claimed by another user action
+        default_bind = DEFAULT_HOTKEYS[act]
+        ok_d, res_d = validate_hotkey_binding(default_bind, action=act, current_hotkeys=chosen)
+        chosen[act] = res_d if ok_d else default_bind
+    out.update(chosen)
+    return out
+
+
+def format_catapult_keys_hint(hotkeys: dict[str, str] | None) -> str:
+    """Short display summary for Battlefield catapult hotkeys (e.g. '1–4' or 'Numpad1–Numpad4')."""
+    hk = hotkeys or DEFAULT_HOTKEYS
+    vals = [hk.get(act, DEFAULT_HOTKEYS[act]) for act in CATAPULT_HOTKEY_ACTIONS]
+    if vals == ["1", "2", "3", "4"]:
+        return "1\u20134"
+    if vals == ["Numpad1", "Numpad2", "Numpad3", "Numpad4"]:
+        return "Num1\u20134"
+    short = [v.replace("Numpad", "Num") for v in vals]
+    return "/".join(short)
+
+
+def tk_event_to_hotkey(event) -> str | None:
+    """Convert a Tk KeyPress event into a canonical hotkey string (ignoring standalone modifiers)."""
+    keysym = str(getattr(event, "keysym", "") or "")
+    if not keysym or keysym in _MODIFIER_KEYSYMS:
+        return None
+
+    key_canon: str | None = None
+    # On Windows, event.keycode is the exact Win32 VK code (handles Shift+1 / Ctrl+Q accurately)
+    keycode = int(getattr(event, "keycode", 0) or 0)
+    if sys.platform == "win32" and keycode in _VK_TO_CANONICAL:
+        # Distinguish top-row vs numpad cleanly via keysym when Tk reports KP_*
+        if keysym.startswith("KP_") and keysym.upper() in _CANONICAL_KEY_NAMES:
+            key_canon = _CANONICAL_KEY_NAMES[keysym.upper()]
+        else:
+            key_canon = _VK_TO_CANONICAL[keycode]
+    if key_canon is None:
+        key_canon = _CANONICAL_KEY_NAMES.get(keysym.upper())
+    if key_canon is None:
+        return None
+
+    state = int(getattr(event, "state", 0) or 0)
+    ctrl = bool(state & 0x0004)
+    shift = bool(state & 0x0001)
+    alt = bool(state & 0x20000) or bool(state & 0x0008)
+    if _USER32 is not None:
+        ctrl = ctrl or bool(_USER32.GetAsyncKeyState(0x11) & 0x8000)
+        alt = alt or bool(_USER32.GetAsyncKeyState(0x12) & 0x8000)
+        shift = shift or bool(_USER32.GetAsyncKeyState(0x10) & 0x8000)
+
+    mods: list[str] = []
+    if ctrl:
+        mods.append("Ctrl")
+    if alt:
+        mods.append("Alt")
+    if shift:
+        mods.append("Shift")
+    return normalize_hotkey("+".join(mods + [key_canon]))
+
+
+def parse_hotkey(binding: str) -> tuple[int, int] | None:
+    """Parse 'Ctrl+Shift+F7' or 'Numpad1' into (win_modifiers, vk_code)."""
+    norm = normalize_hotkey(binding)
+    if norm is None:
+        return None
+    parts = norm.split("+")
+    if len(parts) >= 2 and parts[-1] == "" and parts[-2] == "Numpad":
+        parts = parts[:-2] + ["Numpad+"]
+    vk = _VK_MAP.get(parts[-1].upper())
     if vk is None:
         return None
     mods = _MOD_NOREPEAT
     for mod in parts[:-1]:
-        mval = _MOD_MAP.get(mod.title())
+        mval = _MOD_MAP.get(mod)
         if mval is None:
             return None
         mods |= mval
@@ -273,11 +577,22 @@ class GlobalHotkeyManager:
     """Background Win32 RegisterHotKey dispatcher polled safely on the Tk main thread."""
 
     def __init__(self, bindings: dict[str, str]):
-        self._bindings = dict(bindings)
+        self._bindings = {k: v for k, v in bindings.items() if k in GLOBAL_HOTKEY_ACTIONS}
         self._events: queue.Queue[str] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._thread_id: int | None = None
         self._registered: dict[str, bool] = {}
+
+    def update_bindings(self, bindings: dict[str, str]):
+        """Hot-reload global Win32 hotkey registrations cleanly without restarting the app."""
+        self.stop()
+        self._bindings = {k: v for k, v in bindings.items() if k in GLOBAL_HOTKEY_ACTIONS}
+        while True:
+            try:
+                self._events.get_nowait()
+            except queue.Empty:
+                break
+        self.start()
 
     def start(self):
         if _USER32 is None or self._thread is not None:
@@ -335,38 +650,66 @@ class GlobalHotkeyManager:
                 pass
 
 
-class DigitKeyWatcher:
-    """Passive, non-intercepting edge detector for keys 1-4 (top row + numpad) during Battlefield setup.
+class BattlefieldKeyWatcher:
+    """Passive, non-intercepting edge detector for rebindable Battlefield Catapult lane keys (B1-B4).
 
-    Uses Win32 GetAsyncKeyState without RegisterHotKey so keys 1-4 are never swallowed from PoE2 or other apps.
+    Uses Win32 GetAsyncKeyState without RegisterHotKey so keys are never swallowed from PoE2 or other apps.
     """
 
-    _DIGIT_VKS: tuple[tuple[int, tuple[int, int]], ...] = (
-        (1, (0x31, 0x61)),
-        (2, (0x32, 0x62)),
-        (3, (0x33, 0x63)),
-        (4, (0x34, 0x64)),
-    )
-
-    def __init__(self):
+    def __init__(self, bindings: dict[str, str] | None = None):
+        self._compiled: list[tuple[int, int, tuple[int, ...]]] = []  # (lane_digit 1..4, mods_bits, vks)
         self._prev_down: dict[int, bool] = {1: False, 2: False, 3: False, 4: False}
+        self.update_bindings(bindings or DEFAULT_HOTKEYS)
+
+    def update_bindings(self, bindings: dict[str, str]):
+        claimed = {
+            normalize_hotkey(v)
+            for v in bindings.values()
+            if isinstance(v, str) and normalize_hotkey(v) is not None
+        }
+        compiled: list[tuple[int, int, tuple[int, ...]]] = []
+        for idx, act in enumerate(CATAPULT_HOTKEY_ACTIONS, start=1):
+            bind_str = bindings.get(act, DEFAULT_HOTKEYS[act])
+            norm = normalize_hotkey(bind_str)
+            parsed = parse_hotkey(bind_str)
+            if parsed is not None:
+                mods, vk = parsed
+                mod_bits = mods & 0x0007
+                vks: tuple[int, ...] = (vk,)
+                # When bound to plain '1'..'4', also accept unclaimed Numpad 1..4 for convenience
+                if mod_bits == 0 and norm in _CATAPULT_ALLOWED_PREP_KEYS and f"Numpad{norm}" not in claimed:
+                    vks = (vk, 0x60 + int(norm))
+                compiled.append((idx, mod_bits, vks))
+        self._compiled = compiled
+        self.reset()
 
     def reset(self):
         for d in (1, 2, 3, 4):
             self._prev_down[d] = False
 
     def poll(self) -> list[int]:
-        """Return digits in 1..4 pressed since last poll (ignoring Ctrl/Alt/Shift combinations)."""
+        """Return catapult lanes (1..4) whose configured hotkey was freshly pressed since last poll."""
         if _USER32 is None:
             return []
-        # Skip modifier chords (Ctrl+1, Alt+1, Shift+1) so normal shortcuts never trigger catapult remaps
-        if any(bool(_USER32.GetAsyncKeyState(mvk) & 0x8000) for mvk in (0x10, 0x11, 0x12)):
-            self.reset()
-            return []
+        cur_mods = 0
+        if bool(_USER32.GetAsyncKeyState(0x12) & 0x8000):
+            cur_mods |= 0x0001  # Alt
+        if bool(_USER32.GetAsyncKeyState(0x11) & 0x8000):
+            cur_mods |= 0x0002  # Ctrl
+        if bool(_USER32.GetAsyncKeyState(0x10) & 0x8000):
+            cur_mods |= 0x0004  # Shift
+
         pressed: list[int] = []
-        for digit, vks in self._DIGIT_VKS:
-            down = any(bool(_USER32.GetAsyncKeyState(vk) & 0x8000) for vk in vks)
+        for digit, need_mods, vks in self._compiled:
+            down = (cur_mods == need_mods) and any(bool(_USER32.GetAsyncKeyState(vk) & 0x8000) for vk in vks)
             if down and not self._prev_down[digit]:
                 pressed.append(digit)
             self._prev_down[digit] = down
         return pressed
+
+
+class DigitKeyWatcher(BattlefieldKeyWatcher):
+    """Backwards-compatible default 1-4 watcher (also accepts Numpad 1-4 when using defaults)."""
+
+    def __init__(self):
+        super().__init__(DEFAULT_HOTKEYS)

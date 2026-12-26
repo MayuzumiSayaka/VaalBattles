@@ -59,14 +59,22 @@ from vb_theme import (
 from vb_tray import SystemTrayIcon, tray_supported
 from vb_troops import ARTWORK_REL, Troop, TroopCatalog, load_catalog, load_portrait_pil
 from vb_win32 import (
+    ALL_HOTKEY_ACTIONS,
+    BattlefieldKeyWatcher,
+    CATAPULT_HOTKEY_ACTIONS,
     DEFAULT_HOTKEYS,
-    DigitKeyWatcher,
+    GLOBAL_HOTKEY_ACTIONS,
     GlobalHotkeyManager,
+    HOTKEY_LABELS,
     activate_main_window,
     capture_game_frame,
+    format_catapult_keys_hint,
     get_poe2_monitor_rect,
     is_app_or_poe2_in_foreground,
     is_poe2_in_foreground,
+    sanitize_hotkeys,
+    tk_event_to_hotkey,
+    validate_hotkey_binding,
 )
 
 # Visual diagonal layout normalized coordinates inside the planner battlefield canvas (mirrors in-game PoE2!)
@@ -202,6 +210,11 @@ class HowToUseDialog(tk.Toplevel):
         hk_scan = hotkeys.get("scan", "F7")
         hk_ov = hotkeys.get("toggle_overlay", "F8")
         hk_win = hotkeys.get("show_window", "F9")
+        hk_cat = format_catapult_keys_hint(hotkeys)
+        hk_b1 = hotkeys.get("catapult_b1", "1")
+        hk_b2 = hotkeys.get("catapult_b2", "2")
+        hk_b3 = hotkeys.get("catapult_b3", "3")
+        hk_b4 = hotkeys.get("catapult_b4", "4")
 
         self.title("How to Use VaalBattles")
         self.configure(bg=theme.bg)
@@ -253,14 +266,14 @@ class HowToUseDialog(tk.Toplevel):
             ),
             (
                 "4",
-                f"Position Your Army & Catapult on the Battlefield  [{hk_scan} / 1\u20134]",
+                f"Position Your Army & Catapult on the Battlefield  [{hk_scan} / {hk_cat}]",
                 "#f5c249",
                 f"Enter the battle and press [{hk_scan}] once on the Battlefield screen. VaalBattles overlays exact "
                 "2×4 positions (F1–F4 Frontline, B1–B4 Backline), buff synergy lines, a crimson \u2316 FOCUS FIRST crosshair "
                 "on the deadliest enemy squad, and auto-detects the CHECKPOINT gate lane for your Siege Weapon. "
-                "Press [1], [2], [3], or [4] anytime during Battlefield setup to move the Catapult straight to B1, B2, "
-                "B3, or B4 and instantly re-solve your 7 troops around it. Once combat starts, the overlay switches to "
-                "a compact live Win Probability gauge as troops deplete.",
+                f"Press [{hk_b1}], [{hk_b2}], [{hk_b3}], or [{hk_b4}] anytime during Battlefield setup to move the Catapult "
+                "straight to B1, B2, B3, or B4 and instantly re-solve your 7 troops around it. Once combat starts, the "
+                "overlay switches to a compact live Win Probability gauge as troops deplete.",
             ),
         )
 
@@ -296,8 +309,8 @@ class HowToUseDialog(tk.Toplevel):
         tk.Label(
             tips,
             text=(
-                f"Hotkeys:   [{hk_scan}] Smart Scan   |   [1\u20134] Catapult to B1\u2013B4 (Battlefield)   |   "
-                f"[{hk_ov}] Hide/Show Overlay   |   [{hk_win}] Focus Window"
+                f"Hotkeys:   [{hk_scan}] Smart Scan   |   [{hk_cat}] Catapult B1\u2013B4 (Battlefield)   |   "
+                f"[{hk_ov}] Overlay   |   [{hk_win}] Focus Window   (Click Keybinds to rebind)"
             ),
             bg=theme.panel_2, fg=theme.accent_hi, font=("Segoe UI", 8, "bold"), anchor="w",
         ).pack(fill="x")
@@ -314,6 +327,159 @@ class HowToUseDialog(tk.Toplevel):
         styled_button(ftr, "Got It", self.destroy, theme, primary=True, padx=18, pady=5).pack(side="right")
         self.bind("<Escape>", lambda _e: self.destroy())
         self.bind("<Return>", lambda _e: self.destroy())
+
+
+class KeybindsDialog(tk.Toplevel):
+    """Dark Vaal-styled interactive keybind remapper that blocks keys PoE2 normally uses."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        theme: AppTheme,
+        current_hotkeys: dict[str, str],
+        on_save,
+    ):
+        super().__init__(parent)
+        self.theme = theme
+        self._on_save = on_save
+        self._draft: dict[str, str] = sanitize_hotkeys(current_hotkeys)
+        self._capturing: str | None = None
+        self._buttons: dict[str, tk.Button] = {}
+
+        self.title("VaalBattles — Keybinds")
+        self.configure(bg=theme.bg)
+        self.geometry("540x525")
+        self.minsize(480, 470)
+        self.transient(parent)
+        self.grab_set()
+        apply_dark_titlebar(self, theme)
+
+        hdr = tk.Frame(self, bg=theme.panel, padx=16, pady=11)
+        hdr.pack(fill="x")
+        tk.Label(
+            hdr, text=f"{theme.section_glyph}  CUSTOMIZE KEYBINDS",
+            bg=theme.panel, fg=theme.accent_hi, font=(theme.title_font, 12, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            hdr,
+            text="Click any key badge and press a new key or combo (e.g. F6, Numpad1, Alt+Q). Keys PoE2 normally uses are blocked.",
+            bg=theme.panel, fg=theme.muted, font=("Segoe UI", 8), wraplength=500, justify="left",
+        ).pack(anchor="w", pady=(2, 0))
+        build_ornament_rail(self, theme, height=4).pack(fill="x")
+
+        body = tk.Frame(self, bg=theme.bg, padx=14, pady=10)
+        body.pack(fill="both", expand=True)
+
+        sections = (
+            ("GLOBAL HOTKEYS (ACTIVE ANYWHERE IN POE2)", GLOBAL_HOTKEY_ACTIONS, theme.accent_hi),
+            ("BATTLEFIELD CATAPULT SLOTS (PREP ONLY — FLASKS HIDDEN)", CATAPULT_HOTKEY_ACTIONS, "#f5c249"),
+        )
+        for sec_title, actions, sec_col in sections:
+            tk.Label(
+                body, text=sec_title, bg=theme.bg, fg=sec_col, font=("Segoe UI", 8, "bold"), anchor="w",
+            ).pack(fill="x", pady=(6, 3))
+            card = tk.Frame(
+                body, bg=theme.panel, highlightthickness=1, highlightbackground=theme.panel_border,
+                padx=10, pady=6,
+            )
+            card.pack(fill="x", pady=(0, 6))
+            for act in actions:
+                row = tk.Frame(card, bg=theme.panel)
+                row.pack(fill="x", pady=3)
+                tk.Label(
+                    row, text=HOTKEY_LABELS[act], bg=theme.panel, fg=theme.text,
+                    font=("Segoe UI", 9, "bold"), anchor="w",
+                ).pack(side="left")
+                btn = tk.Button(
+                    row,
+                    text=self._draft[act],
+                    command=lambda a=act: self._start_capture(a),
+                    bg=theme.panel_3, fg=theme.accent_hi,
+                    activebackground=theme.btn_hover, activeforeground=theme.accent_hi,
+                    relief="flat", bd=0, highlightthickness=1, highlightbackground=theme.btn_border,
+                    width=16, pady=3, font=("Segoe UI", 9, "bold"), cursor="hand2",
+                )
+                btn.pack(side="right")
+                self._buttons[act] = btn
+
+        self.feedback_lbl = tk.Label(
+            body,
+            text="Protected PoE2 keys (WASD, Q/E/R/T/F, 1–2 flasks on globals, I/P/U/G/C/Z/X, Tab, Space, F1, Ctrl+Q–T, Ctrl+U) cannot be overwritten.",
+            bg=theme.panel_2, fg=theme.muted, font=("Segoe UI", 8),
+            padx=10, pady=7, wraplength=490, justify="left", anchor="w",
+            highlightthickness=1, highlightbackground=theme.line,
+        )
+        self.feedback_lbl.pack(fill="x", pady=(4, 0))
+
+        ftr = tk.Frame(self, bg=theme.bg, padx=14, pady=10)
+        ftr.pack(fill="x")
+        styled_button(ftr, "Reset Defaults", self._reset_defaults, theme, padx=12, pady=5).pack(side="left")
+        styled_button(ftr, "Save Keybinds", self._save, theme, primary=True, padx=16, pady=5).pack(side="right")
+        styled_button(ftr, "Cancel", self.destroy, theme, padx=12, pady=5).pack(side="right", padx=(0, 8))
+
+        self.bind("<KeyPress>", self._on_key_press)
+
+    def _refresh_buttons(self):
+        t = self.theme
+        for act, btn in self._buttons.items():
+            if self._capturing == act:
+                btn.configure(
+                    text="Press a key... [Esc]",
+                    bg=t.primary, fg=t.primary_fg, highlightbackground=t.primary_border,
+                )
+            else:
+                btn.configure(
+                    text=self._draft[act],
+                    bg=t.panel_3, fg=t.accent_hi, highlightbackground=t.btn_border,
+                )
+
+    def _start_capture(self, action: str):
+        self._capturing = action
+        self._refresh_buttons()
+        self.feedback_lbl.configure(
+            text=f"Listening for {HOTKEY_LABELS[action]} — press your desired key or combo (Esc to cancel).",
+            fg=self.theme.accent_hi,
+        )
+
+    def _on_key_press(self, event):
+        if self._capturing is None:
+            if getattr(event, "keysym", "") == "Escape":
+                self.destroy()
+            return
+        if getattr(event, "keysym", "") == "Escape":
+            self._capturing = None
+            self._refresh_buttons()
+            self.feedback_lbl.configure(text="Rebind cancelled.", fg=self.theme.muted)
+            return "break"
+
+        cand = tk_event_to_hotkey(event)
+        if cand is None:
+            return "break"  # Wait for non-modifier key
+
+        act = self._capturing
+        ok, msg_or_norm = validate_hotkey_binding(cand, action=act, current_hotkeys=self._draft)
+        if not ok:
+            self.feedback_lbl.configure(text=msg_or_norm, fg=self.theme.red)
+            return "break"
+
+        self._draft[act] = msg_or_norm
+        self._capturing = None
+        self._refresh_buttons()
+        self.feedback_lbl.configure(
+            text=f"Bound {HOTKEY_LABELS[act]} to {msg_or_norm}.",
+            fg=self.theme.green,
+        )
+        return "break"
+
+    def _reset_defaults(self):
+        self._capturing = None
+        self._draft = dict(DEFAULT_HOTKEYS)
+        self._refresh_buttons()
+        self.feedback_lbl.configure(text="Restored default VaalBattles keybinds.", fg=self.theme.green)
+
+    def _save(self):
+        self._on_save(dict(self._draft))
+        self.destroy()
 
 
 class TroopPickerDialog(tk.Toplevel):
@@ -582,14 +748,11 @@ class VaalBattlesApp:
         apply_dark_titlebar(self.root, self.theme)
         self._set_window_icon()
 
-        # Hotkeys
-        hotkeys = dict(DEFAULT_HOTKEYS)
-        if isinstance(self.settings.get("hotkeys"), dict):
-            hotkeys.update(self.settings["hotkeys"])
-        self.hotkeys = hotkeys
+        # Hotkeys (validated against PoE2's default controls)
+        self.hotkeys = sanitize_hotkeys(self.settings.get("hotkeys"))
         self.hotkey_mgr = GlobalHotkeyManager(self.hotkeys)
         self.hotkey_mgr.start()
-        self._digit_watcher = DigitKeyWatcher()
+        self._digit_watcher = BattlefieldKeyWatcher(self.hotkeys)
 
         # Build UI + load sample demo battle so the visual board is immediately alive on launch!
         self._build_ui()
@@ -599,9 +762,7 @@ class VaalBattlesApp:
         self.root.bind("<Motion>", self._on_window_motion, add="+")
         self.root.bind("<Leave>", self._on_window_leave, add="+")
         self.root.bind("<Unmap>", self._on_root_unmap, add="+")
-        for d in (1, 2, 3, 4):
-            self.root.bind(f"<Key-{d}>", lambda e, _d=d: self._on_app_digit_key(e, _d), add="+")
-            self.root.bind(f"<KP_{d}>", lambda e, _d=d: self._on_app_digit_key(e, _d), add="+")
+        self.root.bind("<KeyPress>", self._on_app_key_press, add="+")
 
         # Start native Windows system tray icon
         if tray_supported():
@@ -769,20 +930,24 @@ class VaalBattlesApp:
         hdr_actions = tk.Frame(self.header_canvas, bg=t.panel, padx=8, pady=6, highlightthickness=1, highlightbackground=t.panel_border)
         hdr_actions.place(relx=1.0, rely=0.5, anchor="e", x=-14)
 
-        styled_button(
+        self.scan_btn = styled_button(
             hdr_actions, f"Scan Live Game [{self.hotkeys['scan']}]", self.scan_live_game, t,
-            primary=True, padx=12, pady=5, font_size=9,
-        ).pack(side="left", padx=(0, 6))
-        styled_button(
-            hdr_actions, "Load Screenshot...", self.load_screenshot_file, t, padx=10, pady=5,
-        ).pack(side="left", padx=(0, 6))
-        self.overlay_btn = styled_button(
-            hdr_actions, f"Overlay: OFF [{self.hotkeys['toggle_overlay']}]", self.toggle_overlay, t, padx=10, pady=5,
+            primary=True, padx=10, pady=5, font_size=9,
         )
-        self.overlay_btn.pack(side="left", padx=(0, 6))
+        self.scan_btn.pack(side="left", padx=(0, 5))
         styled_button(
-            hdr_actions, "How to Use", self.show_how_to_use, t, padx=10, pady=5,
-        ).pack(side="left", padx=(0, 10))
+            hdr_actions, "Load Screenshot...", self.load_screenshot_file, t, padx=8, pady=5,
+        ).pack(side="left", padx=(0, 5))
+        self.overlay_btn = styled_button(
+            hdr_actions, f"Overlay: OFF [{self.hotkeys['toggle_overlay']}]", self.toggle_overlay, t, padx=8, pady=5,
+        )
+        self.overlay_btn.pack(side="left", padx=(0, 5))
+        styled_button(
+            hdr_actions, "Keybinds", self.show_keybinds, t, padx=8, pady=5,
+        ).pack(side="left", padx=(0, 5))
+        styled_button(
+            hdr_actions, "How to Use", self.show_how_to_use, t, padx=8, pady=5,
+        ).pack(side="left", padx=(0, 8))
 
         tk.Label(hdr_actions, text="Theme:", bg=t.panel, fg=t.muted, font=("Segoe UI", 8)).pack(side="left")
         tmenu = tk.OptionMenu(hdr_actions, self.theme_var, *APP_THEME_NAMES, command=self._on_theme_change)
@@ -999,8 +1164,9 @@ class VaalBattlesApp:
         status_bar = tk.Frame(self.root, bg=t.panel_2, padx=12, pady=4, highlightthickness=1, highlightbackground=t.line)
         status_bar.pack(fill="x")
         tk.Label(status_bar, textvariable=self.status_var, bg=t.panel_2, fg=t.muted, font=("Segoe UI", 8)).pack(side="left")
-        hk_txt = f"Hotkeys:  [{self.hotkeys['scan']}] Scan & Solve   |   [{self.hotkeys['toggle_overlay']}] Overlay   |   [{self.hotkeys['show_window']}] Show Window"
-        tk.Label(status_bar, text=hk_txt, bg=t.panel_2, fg=t.accent, font=("Segoe UI", 8, "bold")).pack(side="right")
+        self.status_hotkeys_lbl = tk.Label(status_bar, text="", bg=t.panel_2, fg=t.accent, font=("Segoe UI", 8, "bold"))
+        self.status_hotkeys_lbl.pack(side="right")
+        self._refresh_hotkey_labels()
 
         self._render_all()
 
@@ -1014,8 +1180,45 @@ class VaalBattlesApp:
         self.settings["live_battle_tracker"] = bool(self.live_battle_var.get())
         self.settings["minimize_to_tray"] = bool(self.minimize_to_tray_var.get())
         self.settings["mc_simulations"] = int(self.mc_simulations_var.get())
+        self.settings["hotkeys"] = dict(self.hotkeys)
         self.settings["saved_pool"] = _serialize_pool(self.saved_pool)
         _save_settings(self.settings)
+
+    def _refresh_hotkey_labels(self):
+        if hasattr(self, "scan_btn") and self.scan_btn.winfo_exists():
+            self.scan_btn.configure(text=f"Scan Live Game [{self.hotkeys['scan']}]")
+        self._update_overlay_button()
+        if hasattr(self, "status_hotkeys_lbl") and self.status_hotkeys_lbl.winfo_exists():
+            cat_h = format_catapult_keys_hint(self.hotkeys)
+            hk_txt = (
+                f"Hotkeys:  [{self.hotkeys['scan']}] Scan   |   [{cat_h}] Catapult B1\u2013B4   |   "
+                f"[{self.hotkeys['toggle_overlay']}] Overlay   |   [{self.hotkeys['show_window']}] Window"
+            )
+            self.status_hotkeys_lbl.configure(text=hk_txt)
+
+    def show_keybinds(self):
+        # Pause Win32 global hotkeys while capturing so currently-bound keys reach the dialog cleanly
+        self.hotkey_mgr.stop()
+        dlg = KeybindsDialog(self.root, self.theme, self.hotkeys, self._apply_hotkeys)
+        dlg.bind("<Destroy>", lambda e: self._resume_hotkeys_after_dialog(e, dlg), add="+")
+
+    def _resume_hotkeys_after_dialog(self, event, dlg):
+        if event.widget is dlg:
+            self.hotkey_mgr.update_bindings(self.hotkeys)
+
+    def _apply_hotkeys(self, new_hotkeys: dict[str, str]):
+        self.hotkeys = sanitize_hotkeys(new_hotkeys)
+        self._save_prefs()
+        self.hotkey_mgr.update_bindings(self.hotkeys)
+        self._digit_watcher.update_bindings(self.hotkeys)
+        self._refresh_hotkey_labels()
+        if self.overlay.visible:
+            self.overlay._last_hotkeys = dict(self.hotkeys)
+            self.overlay.show_existing()
+        self.status_var.set(
+            f"Keybinds updated: [{self.hotkeys['scan']}] Scan, [{format_catapult_keys_hint(self.hotkeys)}] Catapult B1\u2013B4, "
+            f"[{self.hotkeys['toggle_overlay']}] Overlay, [{self.hotkeys['show_window']}] Window."
+        )
 
     def _disarm_live_battle(self, *, clear_update: bool = True):
         self._watch_live_battle = False
@@ -1112,8 +1315,8 @@ class VaalBattlesApp:
         self.status_var.set(f"Catapult mapped to {target_label} — re-solving around Siege Weapon...")
         self.run_solver(show_overlay=self.overlay.visible)
 
-    def _on_app_digit_key(self, event, digit: int):
-        # Never hijack number typing inside search boxes, spinboxes, or modal dialogs
+    def _on_app_key_press(self, event):
+        # Never hijack typing inside search boxes, spinboxes, or modal dialogs
         w = getattr(event, "widget", None)
         if w is not None:
             if isinstance(w, (tk.Entry, tk.Spinbox, ttk.Entry, ttk.Spinbox, tk.Text)):
@@ -1125,7 +1328,13 @@ class VaalBattlesApp:
                 return
         if getattr(self, "_live_battle_active", False):
             return
-        self._set_catapult_lane(digit)
+        pressed = tk_event_to_hotkey(event)
+        if not pressed:
+            return
+        for digit, act in enumerate(CATAPULT_HOTKEY_ACTIONS, start=1):
+            if self.hotkeys.get(act) == pressed:
+                self._set_catapult_lane(digit)
+                return
 
     def _on_option_change(self):
         self._save_prefs()

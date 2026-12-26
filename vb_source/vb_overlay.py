@@ -43,7 +43,7 @@ from vb_solver import (
 )
 from vb_theme import AppTheme, TRANSPARENT_KEY, get_theme, hex_to_rgba
 from vb_troops import ARTWORK_REL, load_portrait_pil
-from vb_win32 import make_click_through
+from vb_win32 import format_catapult_keys_hint, make_click_through
 
 # High-contrast distinct colors per battlefield slot so players can match Roster -> Slot at a glance!
 SLOT_COLORS: tuple[str, ...] = (
@@ -737,7 +737,8 @@ class BattlefieldOverlay:
             if (mc is not None and 0 <= mc.focus_slot < NUM_SLOTS and mc.focus_troop_name)
             else ""
         )
-        cat_hint = "[1\u20134] Catapult B1\u2013B4   " if 0 <= best.siege_slot < NUM_SLOTS else "[1\u20134] Siege B1\u2013B4   "
+        cat_keys = format_catapult_keys_hint(self._last_hotkeys)
+        cat_hint = f"[{cat_keys}] Catapult B1\u2013B4   " if 0 <= best.siege_slot < NUM_SLOTS else f"[{cat_keys}] Siege B1\u2013B4   "
         sub_line = f"{focus_hint}{cat_hint}[{hk_scan}] Rescan   [{hk_hide}] Hide"
         self._draw_top_hud(c, scale, title_line, sub_line, status_col)
 
