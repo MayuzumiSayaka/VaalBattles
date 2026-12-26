@@ -2301,3 +2301,111 @@ def select_best_army_from_pool(
         has_siege_weapon=has_siege_weapon,
         siege_slot=report.best.siege_slot,
     )
+
+
+def reconcile_live_reserves(
+    loadout: LoadoutRecommendation,
+    live_army: dict[int, tuple[str, int, int | None]],
+    live_reserves: dict[int, tuple[str, int, int | None]],
+) -> LoadoutRecommendation:
+    """Recompute live KEEP / TAKE / SWAP OUT highlights as the player swaps cards on the Reserves tab.
+
+    `live_army` and `live_reserves` map slot index -> `(portrait_medium, tier, optional_count)`.
+    Optimal cards already in YOUR ARMY get `keep_army` (✓ CORRECT), missing optimal cards in Reserves
+    get `take_reserves` (green forward Glow 2), and non-optimal cards occupying YOUR ARMY get
+    `swap_out_army` (red reverse-rotating Glow 2).
+    """
+    target_entries: list[tuple[int, Squad]] = [
+        (slot, sq)
+        for slot, sq in enumerate(loadout.report.best.player_grid)
+        if sq is not None and sq.count > 0
+    ]
+    # Match highest-power target stacks first so larger stacks claim matching cards before smaller ones
+    target_entries.sort(key=lambda item: item[1].total_power, reverse=True)
+
+    def _pick_best_slot(
+        sq: Squad,
+        slots_map: dict[int, tuple[str, int, int | None]],
+        used: set[int],
+    ) -> int | None:
+        want_p = sq.troop.portrait_medium
+        want_t = sq.tier
+        cands: list[tuple[float, int]] = []
+        for idx, (fname, tier, cnt) in slots_map.items():
+            if idx in used or fname != want_p or tier != want_t:
+                continue
+            if cnt is not None:
+                # Avoid letting a tiny duplicate stack satisfy a massive target stack when counts were disambiguated
+                if cnt < max(1, int(sq.count * 0.45)):
+                    continue
+                diff = abs(cnt - sq.count) / max(1.0, float(sq.count))
+                cands.append((diff, idx))
+            else:
+                cands.append((0.0, idx))
+        if not cands:
+            return None
+        cands.sort(key=lambda x: (x[0], x[1]))
+        return cands[0][1]
+
+    keep_army: dict[int, int] = {}
+    take_reserves: dict[int, int] = {}
+    used_army: set[int] = set()
+    used_res: set[int] = set()
+    unmatched_targets: list[tuple[int, Squad]] = []
+
+    # 1. Mark every optimal unit currently sitting in YOUR ARMY as ✓ CORRECT
+    for t_slot, sq in target_entries:
+        a_idx = _pick_best_slot(sq, live_army, used_army)
+        if a_idx is not None:
+            used_army.add(a_idx)
+            keep_army[a_idx] = t_slot
+        else:
+            unmatched_targets.append((t_slot, sq))
+
+    # 2. Mark remaining optimal units found in RESERVE TROOPS as TAKE (green clockwise Glow 2)
+    for t_slot, sq in unmatched_targets:
+        r_idx = _pick_best_slot(sq, live_reserves, used_res)
+        if r_idx is not None:
+            used_res.add(r_idx)
+            take_reserves[r_idx] = t_slot
+
+    # 3. Any non-optimal cards currently in YOUR ARMY that must make room get SWAP OUT (red reverse Glow 2)
+    non_optimal_army = [idx for idx in sorted(live_army.keys()) if idx not in keep_army]
+    empty_army = [i for i in range(NUM_SLOTS) if i not in live_army]
+    need_swaps = max(0, len(take_reserves) - len(empty_army))
+
+    if loadout.has_siege_weapon and len(non_optimal_army) > need_swaps:
+        # In 7+1 Siege mode, up to 1 extra active squad can stay benched in YOUR ARMY once swaps are satisfied
+        swap_out_list = non_optimal_army[-need_swaps:] if need_swaps > 0 else []
+        for extra_idx in non_optimal_army:
+            if extra_idx not in swap_out_list:
+                keep_army[extra_idx] = -1  # ✓ BENCH
+        swap_out_army = tuple(sorted(swap_out_list))
+    else:
+        # Mark non-optimal units still in YOUR ARMY (even if user hasn't scrolled to the replacement yet)
+        if need_swaps > 0:
+            swap_out_army = tuple(non_optimal_army[:need_swaps])
+        elif unmatched_targets and not empty_army:
+            swap_out_army = tuple(non_optimal_army[:len(unmatched_targets)])
+        else:
+            swap_out_army = ()
+
+    free_army_slots = empty_army + list(swap_out_army)
+    reserve_to_army_slot: dict[int, int] = {}
+    for res_idx, free_slot in zip(sorted(take_reserves.keys()), free_army_slots):
+        reserve_to_army_slot[res_idx] = free_slot
+
+    return LoadoutRecommendation(
+        report=loadout.report,
+        required_power=loadout.required_power,
+        selected_power=loadout.selected_power,
+        meets_required_power=loadout.meets_required_power,
+        keep_army=keep_army,
+        swap_out_army=swap_out_army,
+        take_reserves=take_reserves,
+        reserve_to_army_slot=reserve_to_army_slot,
+        current_army_report=loadout.current_army_report,
+        pool_size=loadout.pool_size,
+        has_siege_weapon=loadout.has_siege_weapon,
+        siege_slot=loadout.siege_slot,
+    )

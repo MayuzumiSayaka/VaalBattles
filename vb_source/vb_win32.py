@@ -42,6 +42,8 @@ if sys.platform == "win32":
         wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT,
     ]
     _USER32.SetWindowPos.restype = wintypes.BOOL
+    _USER32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+    _USER32.SetWindowDisplayAffinity.restype = wintypes.BOOL
     _USER32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     _USER32.ShowWindow.restype = wintypes.BOOL
     _USER32.SetForegroundWindow.argtypes = [wintypes.HWND]
@@ -393,7 +395,17 @@ def capture_game_frame() -> tuple[np.ndarray, dict[str, int]]:
     return bgr, mon
 
 
-def make_click_through(window, *, no_activate: bool = True):
+def exclude_hwnd_from_capture(hwnd: int | None) -> bool:
+    """Best-effort Win32 WDA_EXCLUDEFROMCAPTURE so screen captures never read our own overlay."""
+    if _USER32 is None or not hwnd:
+        return False
+    try:
+        return bool(_USER32.SetWindowDisplayAffinity(int(hwnd), 0x00000011))
+    except Exception:
+        return False
+
+
+def make_click_through(window, *, no_activate: bool = True, exclude_from_capture: bool = True):
     """Configure a Tk Toplevel as a transparent click-through topmost Win32 overlay."""
     if _USER32 is None:
         return
@@ -407,6 +419,8 @@ def make_click_through(window, *, no_activate: bool = True):
             style |= 0x08000000  # WS_EX_NOACTIVATE
         _USER32.SetWindowLongW(hwnd, -20, style)
         _USER32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040)
+        if exclude_from_capture:
+            exclude_hwnd_from_capture(int(hwnd))
     except Exception:
         pass
 

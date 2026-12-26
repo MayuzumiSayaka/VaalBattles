@@ -39,6 +39,7 @@ from vb_solver import (
     SolveReport,
     Squad,
     damage_multiplier,
+    reconcile_live_reserves,
     select_best_army_from_pool,
     simulate_live_battle_state,
     solve_battle,
@@ -258,11 +259,12 @@ class HowToUseDialog(tk.Toplevel):
             ),
             (
                 "3",
-                "Grab the Glowing Troops in Reserves",
+                "Swap the Glowing Troops in Reserves (Live Sync)",
                 "#3df58b",
-                "Open your Reserves tab again — you do not even need to press a hotkey! Recommended Reserve cards "
-                "automatically light up with a rotating green glow (TAKE → slot), while Your Army marks which cards "
-                "to KEEP and which amber cards to SWAP OUT.",
+                "Open your Reserves tab again (works even with Inventory open!) — recommended Reserve cards light up "
+                "with a green rotating glow (TAKE → slot), while non-optimal cards in Your Army glow red in reverse "
+                "(SWAP OUT). As you swap units, VaalBattles detects every swap live and flips completed slots to "
+                "green ✓ CORRECT until your entire army is optimal!",
             ),
             (
                 "4",
@@ -692,12 +694,15 @@ class VaalBattlesApp:
         self._reserves_watch_busy = False
         self._reserves_screen_open = False
         self._last_reserves_poll_ts = 0.0
+        self._last_reserves_x_offset_ref = 0.0
+        self._last_reserves_live_sig: tuple | None = None
         self._watch_live_battle = False
         self._live_battle_active = False
         self._live_watch_busy = False
         self._live_sim_busy = False
         self._last_live_poll_ts = 0.0
         self._live_miss_polls = 0
+        self._live_start_streak = 0
         self._live_p_init = 0
         self._live_e_init = 0
         self._live_p_cap = 0
@@ -1224,6 +1229,7 @@ class VaalBattlesApp:
         self._watch_live_battle = False
         self._live_battle_active = False
         self._live_miss_polls = 0
+        self._live_start_streak = 0
         self._live_p_init = 0
         self._live_e_init = 0
         self._live_p_cap = 0
@@ -1479,6 +1485,8 @@ class VaalBattlesApp:
         # ── 1. Reserves / Army Management Screen ─────────────────────────────
         if scan.screen_type == "reserves":
             self._disarm_live_battle(clear_update=True)
+            self._last_reserves_x_offset_ref = float(getattr(scan, "reserves_x_offset_ref", 0.0))
+            self._last_reserves_live_sig = None
             self.saved_pool = scan.full_pool_squads()
             self._save_prefs()
             self.roster = [None] * NUM_SLOTS
@@ -1647,15 +1655,19 @@ class VaalBattlesApp:
         self.status_var.set(f"{scan_note}Loadout solved ({len(pool)} troops) in {solve_ms:.0f} ms  \u2022  {hint}")
         self._render_all()
 
-        # Arm lightweight Reserves auto-highlight watcher whenever Reserve swaps are recommended!
-        self._watch_reserves_overlay = bool(has_reserves and show_overlay and (take_n > 0 or overlay_mode == "reserves_highlight"))
+        # Arm live Reserves watcher whenever we have saved Reserves (dynamically tracks swaps + Inventory shifts!)
+        self._watch_reserves_overlay = bool(has_reserves and show_overlay)
+        self._last_reserves_live_sig = None
 
         if show_overlay or self.overlay.visible:
             mon = self.last_monitor or get_poe2_monitor_rect()
             self.last_monitor = mon
             self._overlay_manual_pin = show_overlay and not is_poe2_in_foreground()
             if overlay_mode == "reserves_highlight":
-                self.overlay.render_reserves_highlight(rec, pool, mon, hotkeys=self.hotkeys)
+                self.overlay.render_reserves_highlight(
+                    rec, pool, mon, hotkeys=self.hotkeys,
+                    reserves_x_offset_ref=self._last_reserves_x_offset_ref,
+                )
             else:
                 self.overlay.render_atlas_summary(
                     rec, pool, mon, scan=self.last_scan, has_reserves=has_reserves, hotkeys=self.hotkeys
@@ -1676,7 +1688,10 @@ class VaalBattlesApp:
         mon = self.last_monitor or get_poe2_monitor_rect()
         self.last_monitor = mon
         self._overlay_manual_pin = not is_poe2_in_foreground()
-        self.overlay.render_reserves_highlight(self.last_loadout, self.saved_pool, mon, hotkeys=self.hotkeys)
+        self.overlay.render_reserves_highlight(
+            self.last_loadout, self.saved_pool, mon, hotkeys=self.hotkeys,
+            reserves_x_offset_ref=self._last_reserves_x_offset_ref,
+        )
         self._update_overlay_button()
 
     def run_solver(self, *, show_overlay: bool = False, scan_time_s: float | None = None):
@@ -1779,7 +1794,10 @@ class VaalBattlesApp:
                 self._overlay_manual_pin = not is_poe2_in_foreground()
                 has_res = any(s.source == "reserve" for s in self.saved_pool)
                 if self._reserves_screen_open:
-                    self.overlay.render_reserves_highlight(self.last_loadout, self.saved_pool, mon, hotkeys=self.hotkeys)
+                    self.overlay.render_reserves_highlight(
+            self.last_loadout, self.saved_pool, mon, hotkeys=self.hotkeys,
+            reserves_x_offset_ref=self._last_reserves_x_offset_ref,
+        )
                 else:
                     self.overlay.render_atlas_summary(
                         self.last_loadout, self.saved_pool, mon,
@@ -2464,8 +2482,7 @@ class VaalBattlesApp:
                 except Exception:
                     self._report_tick_exception()
 
-            # Lightweight auto-highlight watcher: automatically glows recommended Reserve cards
-            # the instant the player switches back to the Reserves tab after scanning an Atlas Map!
+            # Live Reserves watcher: detects Reserves open (with or without Inventory!) AND live unit swaps!
             now_ts = time.monotonic()
             if (
                 self._watch_reserves_overlay
@@ -2477,19 +2494,22 @@ class VaalBattlesApp:
             ):
                 self._last_reserves_poll_ts = now_ts
                 self._reserves_watch_busy = True
+                target_sqs = tuple(sq for sq in self.last_loadout.report.best.player_grid if sq is not None)
 
                 def _poll_reserves():
                     try:
                         frame, mon = capture_game_frame()
-                        is_res = self.scanner.is_reserves_screen_fast(frame)
-                        self._ui_queue.put(lambda: self._on_reserves_watch_result(is_res, mon))
+                        x_off, live_army, live_res = self.scanner.scan_reserves_live_slots(
+                            frame, target_squads=target_sqs
+                        )
+                        self._ui_queue.put(lambda: self._on_reserves_watch_result(x_off, live_army, live_res, mon))
                     except Exception:
                         self._ui_queue.put(self._clear_reserves_watch_busy)
 
                 threading.Thread(target=_poll_reserves, daemon=True, name="vb-reserves-watch").start()
 
             # Dynamic Live In-Battle Win Probability tracker: polls remaining You vs Enemy power
-            # during combat and smoothly replaces placement circles with the compact Win % gauge!
+            # ONLY once START BATTLE disappears and combat genuinely starts!
             if (
                 getattr(self, "_watch_live_battle", False)
                 and bool(self.live_battle_var.get())
@@ -2505,8 +2525,9 @@ class VaalBattlesApp:
                 def _poll_live():
                     try:
                         frame, mon = capture_game_frame()
+                        in_prep = self.scanner.is_start_battle_button_visible(frame)
                         hud_ok, p_val, e_val = self.scanner.scan_live_battle_powers(frame)
-                        self._ui_queue.put(lambda: self._on_live_poll_result(hud_ok, p_val, e_val, mon))
+                        self._ui_queue.put(lambda: self._on_live_poll_result(hud_ok, p_val, e_val, in_prep, mon))
                     except Exception:
                         self._ui_queue.put(self._clear_live_watch_busy)
 
@@ -2543,18 +2564,42 @@ class VaalBattlesApp:
     def _clear_reserves_watch_busy(self):
         self._reserves_watch_busy = False
 
-    def _on_reserves_watch_result(self, is_reserves_open: bool, mon: dict[str, int]):
+    def _on_reserves_watch_result(
+        self,
+        x_offset_ref: float | None,
+        live_army: dict[int, tuple[str, int, int | None]],
+        live_reserves: dict[int, tuple[str, int, int | None]],
+        mon: dict[str, int],
+    ):
         self._reserves_watch_busy = False
         if not self._watch_reserves_overlay or self.last_loadout is None:
             return
-        if is_reserves_open and not self._reserves_screen_open:
+        if x_offset_ref is not None:
             self._reserves_screen_open = True
-            self.last_monitor = mon
-            self._overlay_manual_pin = False
-            self.overlay.render_reserves_highlight(self.last_loadout, self.saved_pool, mon, hotkeys=self.hotkeys)
-            self._update_overlay_button()
-        elif not is_reserves_open and self._reserves_screen_open:
+            self._last_reserves_x_offset_ref = float(x_offset_ref)
+            live_rec = reconcile_live_reserves(self.last_loadout, live_army, live_reserves)
+            sig = (
+                round(float(x_offset_ref), 1),
+                tuple(sorted(live_rec.take_reserves.items())),
+                tuple(sorted(live_rec.keep_army.items())),
+                tuple(live_rec.swap_out_army),
+                tuple(sorted(live_rec.reserve_to_army_slot.items())),
+            )
+            if sig != self._last_reserves_live_sig or not self.overlay.visible or self.overlay.mode != "reserves_highlight":
+                self._last_reserves_live_sig = sig
+                self.last_monitor = mon
+                self._overlay_manual_pin = False
+                self.overlay.render_reserves_highlight(
+                    live_rec,
+                    self.saved_pool,
+                    mon,
+                    hotkeys=self.hotkeys,
+                    reserves_x_offset_ref=float(x_offset_ref),
+                )
+                self._update_overlay_button()
+        elif self._reserves_screen_open:
             self._reserves_screen_open = False
+            self._last_reserves_live_sig = None
             if self.overlay.visible and self.overlay.mode == "reserves_highlight":
                 self.overlay.hide()
                 self._update_overlay_button()
@@ -2563,13 +2608,19 @@ class VaalBattlesApp:
         self._live_watch_busy = False
 
     def _on_live_poll_result(
-        self, hud_present: bool, p_val: int | None, e_val: int | None, mon: dict[str, int]
+        self,
+        hud_present: bool,
+        p_val: int | None,
+        e_val: int | None,
+        in_prep: bool,
+        mon: dict[str, int],
     ):
         self._live_watch_busy = False
         if not self._watch_live_battle or self.last_report is None:
             return
 
-        if not hud_present:
+        if not hud_present and not in_prep:
+            self._live_start_streak = 0
             self._live_miss_polls += 1
             if self._live_miss_polls >= 3:
                 was_active = self._live_battle_active
@@ -2587,45 +2638,60 @@ class VaalBattlesApp:
         init_e_troops = sum(sq.count for sq in best.enemy_grid if sq is not None)
 
         if not self._live_battle_active:
-            # Before hitting START BATTLE: track rising deployed power as the player places squads
+            # Track rising deployed power as the player places squads before clicking START BATTLE
             p_cap = max(self._live_p_cap, best.player_initial_power, 1)
             if p_val is not None and 0 < p_val <= int(p_cap * 1.15):
                 self._live_p_init = max(self._live_p_init, p_val)
             if self._live_e_init <= 0 and e_val is not None and e_val > 0:
                 self._live_e_init = e_val
 
-            # Check Case A: live HUD switched from Army Power to remaining Troop Counts on combat start
+            # Never enter live battle while the pre-battle START BATTLE button is still on screen!
+            if in_prep:
+                self._live_start_streak = 0
+                return
+
+            # Require actual deployed player troops (>0) before combat can begin
+            if self._live_p_init <= 0 or self._live_e_init <= 0:
+                self._live_start_streak = 0
+                return
+
+            # Check Case A: live HUD switched from Army Power to remaining Troop Counts once combat began
             switched_to_troops = (
                 p_val is not None
                 and e_val is not None
                 and init_p_troops > 0
                 and init_e_troops > 0
                 and self._live_e_init > int(init_e_troops * 1.8)
-                and 0 <= p_val <= int(init_p_troops * 1.15)
-                and 0 <= e_val <= int(init_e_troops * 1.15)
-                and (p_val < init_p_troops or e_val < init_e_troops)
+                and int(init_p_troops * 0.40) <= p_val <= int(init_p_troops * 1.15)
+                and int(init_e_troops * 0.40) <= e_val <= int(init_e_troops * 1.15)
             )
             if switched_to_troops:
-                self._live_metric = "troops"
-                self._live_p_init = max(init_p_troops, int(p_val))
-                self._live_e_init = max(init_e_troops, int(e_val))
-                self._live_p_last = int(p_val)
-                self._live_e_last = int(e_val)
-                self._live_battle_active = True
-                self._run_live_battle_sim(mon)
+                self._live_start_streak += 1
+                if self._live_start_streak >= 2:
+                    self._live_metric = "troops"
+                    self._live_p_init = max(init_p_troops, int(p_val))
+                    self._live_e_init = max(init_e_troops, int(e_val))
+                    self._live_p_last = int(p_val)
+                    self._live_e_last = int(e_val)
+                    self._live_battle_active = True
+                    self._run_live_battle_sim(mon)
                 return
 
-            # Check Case B: Army Power bar starts depleting on either side once deployed
-            p_ok = p_val is None or (0 <= p_val <= int(max(1, self._live_p_init) * 1.15))
+            # Check Case B: Army Power bar actively depletes after START BATTLE disappears (p_val must be > 0!)
+            p_ok = p_val is not None and (0 < p_val <= int(max(1, self._live_p_init) * 1.15))
             e_ok = e_val is None or (0 <= e_val <= int(max(1, self._live_e_init) * 1.15))
-            if self._live_p_init > 0 and self._live_e_init > 0 and p_ok and e_ok:
-                p_dropped = p_val is not None and p_val < int(self._live_p_init * 0.99)
+            if p_ok and e_ok:
+                p_dropped = p_val < int(self._live_p_init * 0.99)
                 e_dropped = e_val is not None and e_val < int(self._live_e_init * 0.99)
                 if p_dropped or e_dropped:
-                    self._live_battle_active = True
-                    self._live_p_last = min(self._live_p_init, p_val if p_val is not None else self._live_p_init)
-                    self._live_e_last = min(self._live_e_init, e_val if e_val is not None else self._live_e_init)
-                    self._run_live_battle_sim(mon)
+                    self._live_start_streak += 1
+                    if self._live_start_streak >= 2:
+                        self._live_battle_active = True
+                        self._live_p_last = min(self._live_p_init, p_val)
+                        self._live_e_last = min(self._live_e_init, e_val if e_val is not None else self._live_e_init)
+                        self._run_live_battle_sim(mon)
+                    return
+            self._live_start_streak = 0
             return
 
         # Active combat: clamp monotonically so explosion/flash OCR glitches never spike upward

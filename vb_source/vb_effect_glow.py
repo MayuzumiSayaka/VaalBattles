@@ -33,14 +33,19 @@ def _rounded_glow_geometry(width: int, height: int):
     return depth - 1.35, angle, taper
 
 
-@lru_cache(maxsize=256)
-def glow2_rgba_image(width: int, height: int, color: tuple[int, int, int], frame: int) -> Image.Image:
-    """Render one frame of VaalAuras 'Glow 2': two bright rotating arcs with opposite tails and white-hot tips."""
+@lru_cache(maxsize=512)
+def glow2_rgba_image(
+    width: int, height: int, color: tuple[int, int, int], frame: int, *, reverse: bool = False
+) -> Image.Image:
+    """Render one frame of VaalAuras 'Glow 2': two bright rotating arcs with opposite tails and white-hot tips.
+
+    When `reverse=True`, mirrors angular flow so the white-hot heads lead counter-clockwise (used for red SWAP OUT cards).
+    """
     depth, base_angle, taper = _rounded_glow_geometry(width, height)
     phase = (frame % GLOW_FRAMES) / float(GLOW_FRAMES)
     rotation = math.tau * phase
 
-    angle = base_angle + rotation
+    angle = (-base_angle + rotation) if reverse else (base_angle + rotation)
     front = (1.0 + np.cos(angle)) * 0.5
     back = (1.0 + np.cos(angle + math.pi + 0.4)) * 0.5
     arcs = front ** 7 + 0.73 * back ** 9
@@ -63,10 +68,12 @@ def glow2_rgba_image(width: int, height: int, color: tuple[int, int, int], frame
     return Image.fromarray(rgba, mode="RGBA").resize((width, height), Image.Resampling.BOX)
 
 
-@lru_cache(maxsize=256)
-def glow2_premultiplied_bgra(width: int, height: int, color: tuple[int, int, int], frame: int) -> bytes:
+@lru_cache(maxsize=512)
+def glow2_premultiplied_bgra(
+    width: int, height: int, color: tuple[int, int, int], frame: int, *, reverse: bool = False
+) -> bytes:
     """Return premultiplied BGRA bytes ready for Win32 UpdateLayeredWindow (ULW_ALPHA)."""
-    img = glow2_rgba_image(width, height, color, frame)
+    img = glow2_rgba_image(width, height, color, frame, reverse=reverse)
     arr = np.asarray(img, dtype=np.uint16)
     alpha = arr[:, :, 3:4]
     bgra = np.empty((height, width, 4), dtype=np.uint8)

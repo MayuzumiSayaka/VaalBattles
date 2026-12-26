@@ -43,7 +43,7 @@ from vb_solver import (
 )
 from vb_theme import AppTheme, TRANSPARENT_KEY, get_theme, hex_to_rgba
 from vb_troops import ARTWORK_REL, load_portrait_pil
-from vb_win32 import format_catapult_keys_hint, make_click_through
+from vb_win32 import exclude_hwnd_from_capture, format_catapult_keys_hint, make_click_through
 
 # High-contrast distinct colors per battlefield slot so players can match Roster -> Slot at a glance!
 SLOT_COLORS: tuple[str, ...] = (
@@ -60,8 +60,10 @@ SLOT_COLORS: tuple[str, ...] = (
 _ROSTER_CODES: tuple[str, ...] = ("I-1", "I-2", "I-3", "I-4", "II-1", "II-2", "II-3", "II-4")
 _TAKE_GREEN = "#3df58b"
 _TAKE_GLOW_RGB = (61, 245, 139)
-_KEEP_TEAL = "#58d4a2"
+_KEEP_TEAL = "#3df58b"
 _SWAP_AMBER = "#ff824d"
+_SWAP_RED = "#ff3b5c"
+_SWAP_RED_RGB = (255, 55, 82)
 _SIEGE_GOLD = "#f5c249"
 _FOCUS_RED = "#ff3b5c"
 
@@ -122,12 +124,23 @@ def _siege_badge_photo(size: int, ring_color: str, master: tk.Misc) -> ImageTk.P
 class _Win32LayeredGlowCard:
     """Hardware-composited per-pixel alpha Win32 layered window for smooth 30 FPS VaalAuras Glow 2."""
 
-    def __init__(self, owner_hwnd: int, x: int, y: int, width: int, height: int, color: tuple[int, int, int]):
+    def __init__(
+        self,
+        owner_hwnd: int,
+        x: int,
+        y: int,
+        width: int,
+        height: int,
+        color: tuple[int, int, int],
+        *,
+        reverse: bool = False,
+    ):
         self.x = int(x)
         self.y = int(y)
         self.width = max(16, int(width))
         self.height = max(16, int(height))
         self.color = color
+        self.reverse = bool(reverse)
         self._hwnd = None
         self._dc = None
         self._bitmap = None
@@ -173,6 +186,7 @@ class _Win32LayeredGlowCard:
         self._old_obj = old_obj
         self._bits = bits
         self._hwnd = hwnd
+        exclude_hwnd_from_capture(int(hwnd.value) if getattr(hwnd, "value", None) else None)
 
     @property
     def valid(self) -> bool:
@@ -181,7 +195,7 @@ class _Win32LayeredGlowCard:
     def update_frame(self, frame: int, *, show: bool = True):
         if not self.valid:
             return
-        buf = glow2_premultiplied_bgra(self.width, self.height, self.color, frame)
+        buf = glow2_premultiplied_bgra(self.width, self.height, self.color, frame, reverse=self.reverse)
         ctypes.memmove(self._bits, buf, len(buf))
         user = ctypes.windll.user32
         pt_dst = (ctypes.c_long * 2)(self.x, self.y)
@@ -250,12 +264,13 @@ class BattlefieldOverlay:
         self._last_loadout: LoadoutRecommendation | None = None
         self._last_live_update: LiveBattleUpdate | None = None
         self._last_pool: list[Squad] = []
+        self._last_reserves_x_offset_ref: float = 0.0
         self._last_saved_counts: tuple[int, int] = (0, 0)
         self._last_hotkeys: dict[str, str] = {"scan": "F7", "toggle_overlay": "F8"}
         # Rotating Glow 2 state (Win32 layered windows + Tk fallback canvas items)
         self._glow_cards: list[_Win32LayeredGlowCard] = []
-        self._fallback_glow_items: list[tuple[int, int, int, tuple[int, int, int]]] = []  # (item_id, w, h, rgb)
-        self._fallback_photos: dict[tuple[int, int, tuple[int, int, int], int], ImageTk.PhotoImage] = {}
+        self._fallback_glow_items: list[tuple[int, int, int, tuple[int, int, int], bool]] = []  # (item_id, w, h, rgb, reverse)
+        self._fallback_photos: dict[tuple[int, int, tuple[int, int, int], bool, int], ImageTk.PhotoImage] = {}
         self._glow_after_id: str | None = None
         self._last_glow_frame: int = -1
 
@@ -306,11 +321,11 @@ class BattlefieldOverlay:
                 for card in self._glow_cards:
                     card.update_frame(frame, show=True)
                 if self._fallback_glow_items and self.canvas is not None and self.canvas.winfo_exists():
-                    for item_id, gw, gh, rgb in self._fallback_glow_items:
-                        key = (gw, gh, rgb, frame)
+                    for item_id, gw, gh, rgb, rev in self._fallback_glow_items:
+                        key = (gw, gh, rgb, rev, frame)
                         ph = self._fallback_photos.get(key)
                         if ph is None:
-                            img = glow2_rgba_image(gw, gh, rgb, frame)
+                            img = glow2_rgba_image(gw, gh, rgb, frame, reverse=rev)
                             ph = ImageTk.PhotoImage(img, master=self.win)
                             self._fallback_photos[key] = ph
                         self.canvas.itemconfigure(item_id, image=ph)
@@ -395,7 +410,13 @@ class BattlefieldOverlay:
         if self._monitor is None:
             return
         if self._mode == "reserves_highlight" and self._last_loadout is not None:
-            self.render_reserves_highlight(self._last_loadout, self._last_pool, self._monitor, hotkeys=self._last_hotkeys)
+            self.render_reserves_highlight(
+                self._last_loadout,
+                self._last_pool,
+                self._monitor,
+                hotkeys=self._last_hotkeys,
+                reserves_x_offset_ref=self._last_reserves_x_offset_ref,
+            )
         elif self._mode == "reserves_saved":
             self.render_reserves_saved(
                 self._last_saved_counts[0], self._last_saved_counts[1], self._monitor, hotkeys=self._last_hotkeys
@@ -433,7 +454,18 @@ class BattlefieldOverlay:
             font=("Segoe UI", max(7, int(round(8 * scale)))),
         )
 
-    def _attach_glow2_card(self, c: tk.Canvas, x0: int, y0: int, x1: int, y1: int, scale: float, color: tuple[int, int, int]):
+    def _attach_glow2_card(
+        self,
+        c: tk.Canvas,
+        x0: int,
+        y0: int,
+        x1: int,
+        y1: int,
+        scale: float,
+        color: tuple[int, int, int],
+        *,
+        reverse: bool = False,
+    ):
         """Attach a constantly rotating VaalAuras 'Glow 2' border onto one card rectangle."""
         pad = max(4, int(round(5 * scale)))
         gw = max(24, (x1 - x0) + pad * 2)
@@ -443,18 +475,20 @@ class BattlefieldOverlay:
 
         if _IS_WIN and self.win is not None and self.win.winfo_exists():
             owner = ctypes.windll.user32.GetAncestor(self.win.winfo_id(), 2) or self.win.winfo_id()
-            card = _Win32LayeredGlowCard(owner, mon_left + x0 - pad, mon_top + y0 - pad, gw, gh, color)
+            card = _Win32LayeredGlowCard(
+                owner, mon_left + x0 - pad, mon_top + y0 - pad, gw, gh, color, reverse=reverse
+            )
             if card.valid:
                 card.update_frame(glow2_frame_index(time.monotonic()), show=True)
                 self._glow_cards.append(card)
                 return
 
         # Cross-platform / fallback Tk canvas glow item
-        img = glow2_rgba_image(gw, gh, color, glow2_frame_index(time.monotonic()))
+        img = glow2_rgba_image(gw, gh, color, glow2_frame_index(time.monotonic()), reverse=reverse)
         ph = ImageTk.PhotoImage(img, master=self.win)
         self._photos.append(ph)
         item_id = c.create_image((x0 + x1) * 0.5, (y0 + y1) * 0.5, image=ph)
-        self._fallback_glow_items.append((item_id, gw, gh, color))
+        self._fallback_glow_items.append((item_id, gw, gh, color, bool(reverse)))
 
     # ── Mode 1: Battlefield Placement Guide ──────────────────────────────────
 
@@ -751,24 +785,25 @@ class BattlefieldOverlay:
         monitor: dict[str, int] | None,
         *,
         hotkeys: dict[str, str] | None = None,
+        reserves_x_offset_ref: float = 0.0,
     ):
-        """Highlight TAKE Reserve cards with constantly rotating VaalAuras Glow 2 + KEEP/SWAP OUT on YOUR ARMY."""
+        """Highlight TAKE Reserve cards (green clockwise Glow 2), SWAP OUT Army cards (red reverse Glow 2), and ✓ CORRECT."""
         self._mode = "reserves_highlight"
         self._last_loadout = loadout
         self._last_pool = list(pool)
+        self._last_reserves_x_offset_ref = float(reserves_x_offset_ref)
         c, w, h, scale = self._begin_frame(monitor, hotkeys)
 
-        army_boxes = reserves_army_boxes_for_screen(w, h)
-        res_boxes = reserves_pool_boxes_for_screen(w, h)
+        army_boxes = reserves_army_boxes_for_screen(w, h, x_offset_ref=reserves_x_offset_ref)
+        res_boxes = reserves_pool_boxes_for_screen(w, h, x_offset_ref=reserves_x_offset_ref)
 
-        # 1. Highlight RESERVE TROOPS cards to TAKE with constantly rotating VaalAuras Glow 2!
+        # 1. Highlight RESERVE TROOPS cards to TAKE with forward-rotating green VaalAuras Glow 2!
         for res_idx, target_slot in sorted(loadout.take_reserves.items()):
             if not (0 <= res_idx < len(res_boxes)):
                 continue
             x0, y0, x1, y1 = res_boxes[res_idx]
-            self._attach_glow2_card(c, x0, y0, x1, y1, scale, _TAKE_GLOW_RGB)
+            self._attach_glow2_card(c, x0, y0, x1, y1, scale, _TAKE_GLOW_RGB, reverse=False)
 
-            # Crisp top-edge TAKE pill above the rotating glow so portrait & count stay crystal clear
             dst_army = loadout.reserve_to_army_slot.get(res_idx)
             tag_txt = (
                 f"TAKE \u2192 {_ROSTER_CODES[dst_army]}"
@@ -784,18 +819,18 @@ class BattlefieldOverlay:
                 font=("Segoe UI", max(7, int(round(8.0 * scale))), "bold"),
             )
 
-        # 2. Tag YOUR ARMY cards: KEEP (soft green check) vs SWAP OUT (warm amber dashed border)
+        # 2. Tag YOUR ARMY cards: ✓ CORRECT (optimal units in place) vs SWAP OUT (reverse-rotating RED Glow 2!)
         for army_idx, target_slot in sorted(loadout.keep_army.items()):
             if not (0 <= army_idx < len(army_boxes)):
                 continue
             x0, y0, x1, y1 = army_boxes[army_idx]
             c.create_rectangle(x0, y0, x1, y1, outline=_KEEP_TEAL, width=max(2, int(round(2.5 * scale))))
             ph = max(8, int(round(8.5 * scale)))
-            pw = max(30, int(round(34 * scale)))
+            pw = max(36, int(round(40 * scale)))
             px = (x0 + x1) * 0.5
             py = y0 + int(round(4 * scale))
-            lbl = "\u2713 BENCH" if target_slot < 0 else "\u2713 KEEP"
-            c.create_rectangle(px - pw, py - ph, px + pw, py + ph, fill="#0c1f19", outline=_KEEP_TEAL, width=1)
+            lbl = "\u2713 BENCH" if target_slot < 0 else "\u2713 CORRECT"
+            c.create_rectangle(px - pw, py - ph, px + pw, py + ph, fill="#092114", outline=_KEEP_TEAL, width=2)
             c.create_text(
                 px, py, text=lbl, fill=_KEEP_TEAL,
                 font=("Segoe UI", max(7, int(round(7.6 * scale))), "bold"),
@@ -805,13 +840,13 @@ class BattlefieldOverlay:
             if not (0 <= army_idx < len(army_boxes)):
                 continue
             x0, y0, x1, y1 = army_boxes[army_idx]
-            c.create_rectangle(x0, y0, x1, y1, outline=_SWAP_AMBER, width=max(2, int(round(2.5 * scale))), dash=(6, 4))
-            ph = max(8, int(round(8.5 * scale)))
-            py = y0 + int(round(4 * scale))
-            c.create_rectangle(x0 + 3, py - ph, x1 - 3, py + ph, fill="#29120c", outline=_SWAP_AMBER, width=1)
+            self._attach_glow2_card(c, x0, y0, x1, y1, scale, _SWAP_RED_RGB, reverse=True)
+            ph = max(9, int(round(9 * scale)))
+            py = y0 + int(round(3 * scale))
+            c.create_rectangle(x0 + 2, py - ph, x1 - 2, py + ph, fill="#2b0810", outline=_SWAP_RED, width=2)
             c.create_text(
-                (x0 + x1) * 0.5, py, text="\u21c4 SWAP OUT", fill=_SWAP_AMBER,
-                font=("Segoe UI", max(7, int(round(7.6 * scale))), "bold"),
+                (x0 + x1) * 0.5, py, text="\u21c4 SWAP OUT", fill="#ff94a6",
+                font=("Segoe UI", max(7, int(round(7.8 * scale))), "bold"),
             )
 
         # 3. Top-left floating summary HUD
@@ -835,10 +870,14 @@ class BattlefieldOverlay:
             if saved_p > 0:
                 save_txt = f"  \u2022  Saves +{saved_p:,} Pwr (+{saved_g:,}g)"
 
-        if take_n == 0:
-            action_txt = "YOUR CURRENT ARMY IS ALREADY OPTIMAL! (0 swaps needed)"
+        if take_n == 0 and swap_n == 0:
+            accent = _TAKE_GREEN
+            action_txt = "\u2713 ALL UNITS CORRECT! YOUR ARMY IS OPTIMAL — READY FOR BATTLE"
         else:
-            action_txt = f"TAKE {take_n} GLOWING Reserve card{'s' if take_n != 1 else ''}  \u2022  SWAP OUT {swap_n} AMBER Army card{'s' if swap_n != 1 else ''}"
+            action_txt = (
+                f"TAKE {take_n} GREEN Reserve card{'s' if take_n != 1 else ''}  \u2022  "
+                f"SWAP OUT {swap_n} RED Army card{'s' if swap_n != 1 else ''}"
+            )
 
         hk_scan = self._last_hotkeys.get("scan", "F7")
         hk_hide = self._last_hotkeys.get("toggle_overlay", "F8")
@@ -846,7 +885,7 @@ class BattlefieldOverlay:
         sub_line = f"{action_txt}   |   [{hk_scan}] Rescan   [{hk_hide}] Hide"
         self._draw_top_hud(c, scale, title_line, sub_line, accent)
 
-        # Kick off smooth 30 FPS constantly rotating VaalAuras Glow 2 animation!
+        # Kick off smooth 30 FPS constantly rotating VaalAuras Glow 2 animation (green forward, red reverse)!
         self._start_glow_animation()
 
     def render_reserves_saved(
