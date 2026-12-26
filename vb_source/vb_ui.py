@@ -288,8 +288,9 @@ class HowToUseDialog(tk.Toplevel):
                 f"Place Your Army & Catapult on the Battlefield  [{hk_scan} / {hk_cat}]",
                 "#f5c249",
                 f"Enter the battle and press [{hk_scan}] before starting. VaalBattles shows where to place each squad, "
-                "marks the deadliest enemy to focus first, and lines up your Catapult with the CHECKPOINT gate. "
-                f"Press [{hk_b1}], [{hk_b2}], [{hk_b3}], or [{hk_b4}] to move the Catapult to B1, B2, B3, or B4 anytime. "
+                "marks the deadliest enemy to focus first, and lines up your Catapult with the Gate. "
+                "In case of VaalBattles not recognizing correctly where to place the Catapult, "
+                f"press [{hk_b1}], [{hk_b2}], [{hk_b3}] or [{hk_b4}] to move the Catapult to B1, B2, B3 or B4 anytime. "
                 "Once the fight begins, the overlay switches to a live Win % tracker.",
             ),
         )
@@ -337,21 +338,22 @@ class HowToUseDialog(tk.Toplevel):
             tips,
             text=(
                 "Tips:\n"
+                "  \u2022 Allow Benching: lets VaalBattles leave a fragile or costly squad out of the battle if sitting it out saves troops and still wins.\n"
+                "  \u2022 Monte Carlo: runs thousands of simulated fights with random blue and yellow enemy modifiers to estimate your real Win % and losses.\n"
                 "  \u2022 Click Keybinds in the top bar to change keys (keys PoE2 normally uses are blocked).\n"
-                "  \u2022 Use Minimize Losses to save gold and power, or Max Win Margin for close fights.\n"
-                "  \u2022 Use the Simulations slider (10k to 1M) to adjust Magic and Rare enemy modifier accuracy."
+                "  \u2022 Use Minimize Losses to save gold and power, or Max Win Margin for close fights, and adjust the Simulations slider (10k to 1M)."
             ),
             bg=theme.panel_2, fg=theme.muted, font=("Segoe UI", 8),
             wraplength=wrap_w, justify="left", anchor="w",
         ).pack(fill="x", pady=(4, 0))
 
         self.update_idletasks()
-        win_w = 660
+        win_w = max(668, self.winfo_reqwidth() + 12)
         req_h = max(560, self.winfo_reqheight() + 14)
         max_h = max(560, int(self.winfo_screenheight() * 0.90))
         final_h = min(req_h, max_h)
         self.geometry(f"{win_w}x{final_h}")
-        self.minsize(620, min(final_h, 620))
+        self.minsize(min(win_w, 640), min(final_h, 620))
         self.bind("<Escape>", lambda _e: self.destroy())
         self.bind("<Return>", lambda _e: self.destroy())
 
