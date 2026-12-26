@@ -203,14 +203,22 @@ def reserves_pool_boxes_for_screen(
 
 
 def atlas_enemy_boxes_from_origin(
-    ox: float, oy: float, width: int, height: int
+    ox: float,
+    oy: float,
+    width: int,
+    height: int,
+    *,
+    card_w_ref: float = ATLAS_CARD_REF_W,
+    card_h_ref: float = ATLAS_CARD_REF_H,
+    col_step_ref: float = ATLAS_COL_REF_STEP,
+    row_step_ref: float = ATLAS_ROW_REF_STEP,
 ) -> tuple[tuple[int, int, int, int], ...]:
-    """Build the 8 Atlas Map enemy card boxes from arbitrary screen origin (ox, oy) of Row II col 0."""
+    """Build the 8 Atlas/Campaign enemy card boxes from arbitrary screen origin (ox, oy) of Row II col 0."""
     scale = height / REFERENCE_H
-    cw = ATLAS_CARD_REF_W * scale
-    ch = ATLAS_CARD_REF_H * scale
-    cs = ATLAS_COL_REF_STEP * scale
-    rs = ATLAS_ROW_REF_STEP * scale
+    cw = card_w_ref * scale
+    ch = card_h_ref * scale
+    cs = col_step_ref * scale
+    rs = row_step_ref * scale
 
     def _box(x0f: float, y0f: float) -> tuple[int, int, int, int]:
         x0 = max(0, min(width - 1, int(round(x0f))))
@@ -1549,13 +1557,13 @@ class BattlefieldScanner:
             return None, cp_box
         return NUM_COLS + best_col, cp_box
 
-    def _find_atlas_grid_anywhere(self, frame_bgr: np.ndarray, scale: float) -> tuple[float, float] | None:
-        """Locate an Atlas Map Node 2x4 enemy card grid ANYWHERE on the full captured screen!
+    def _find_atlas_grid_anywhere(self, frame_bgr: np.ndarray, scale: float) -> tuple[float, float, bool] | None:
+        """Locate an Endgame Atlas (75x65) OR Campaign MISSIONS (94x82) enemy popup anywhere on screen.
 
-        Returns (origin_x, origin_y) of Row II Col 0 in screen pixels, or None if no Atlas popup is visible.
+        Returns `(ox, oy, is_campaign)` of Row II Col 0, or `None` if no enemy popup is visible.
         """
         h, w = frame_bgr.shape[:2]
-        # 1. Fast path (~10ms): check canonical center position first
+        # 1. Fast path (~10ms): check canonical center position first (Endgame Atlas)
         canon_ox = w * 0.5 + (ATLAS_COLS_REF_X[0][0] - REFERENCE_W * 0.5) * scale
         canon_oy = ATLAS_ROW_BACK_REF_Y[0] * scale
         boxes0 = atlas_enemy_boxes_from_origin(canon_ox, canon_oy, w, h)
@@ -1565,10 +1573,10 @@ class BattlefieldScanner:
             if fname and score >= 0.58:
                 hits += 1
         if hits >= 2:
-            return (canon_ox, canon_oy)
+            return (canon_ox, canon_oy, False)
 
-        # 2. Full-screen 0.5x template search (~80ms): finds popups opened near ANY Atlas map node on screen!
-        # Exclude bottom 12% (skill bar & Battlefield roster) AND right-hand Inventory panel when open!
+        # 2. Full-screen 0.5x template search: finds popups opened near ANY Atlas OR Campaign node on screen!
+        # Exclude bottom 14% (skill bar & Battlefield/Campaign mini roster) AND right-hand Inventory panel when open!
         search_h = int(round(h * 0.86))
         search_w = w
         if self.is_inventory_panel_open(frame_bgr):
@@ -1580,149 +1588,164 @@ class BattlefieldScanner:
         ds = 0.5
         zone_s = cv2.resize(zone, None, fx=ds, fy=ds, interpolation=cv2.INTER_AREA)
 
-        cell_w = max(20, int(round(ATLAS_CARD_REF_W * scale)))
-        cell_h = max(20, int(round(ATLAS_CARD_REF_H * scale)))
-        crop_h = max(16, int(round(cell_h * 0.72)))
-        # Inner template offsets match _get_medium_templates(cell_w, crop_h)
-        tx_off = max(2, int(round(cell_w * 0.16)))
-        ty_off = max(2, int(round(crop_h * 0.10)))
-        templates = self._get_medium_templates(cell_w, crop_h)
+        # Test both Endgame Atlas (75x65, step 81x70) and Campaign MISSIONS (94x82, step 101x88) popup scales!
+        geom_presets = (
+            (False, ATLAS_CARD_REF_W, ATLAS_CARD_REF_H, ATLAS_COL_REF_STEP, ATLAS_ROW_REF_STEP,
+             ATLAS_ENEMY_POWER_REF[0] - ATLAS_COLS_REF_X[0][0],
+             ATLAS_ENEMY_POWER_REF[2] - ATLAS_COLS_REF_X[0][0],
+             ATLAS_ENEMY_POWER_REF[1] - ATLAS_ROW_BACK_REF_Y[0],
+             ATLAS_ENEMY_POWER_REF[3] - ATLAS_ROW_BACK_REF_Y[0]),
+            (True, 94.0, 82.0, 101.0, 88.0, 235.0, 360.0, -48.0, -12.0),
+        )
 
-        col_step = ATLAS_COL_REF_STEP * scale
-        row_step = ATLAS_ROW_REF_STEP * scale
-        nms_rad = max(10, int(round(28.0 * scale * ds)))
-        min_dist_sq = (42.0 * scale) ** 2
+        best_overall: tuple[int, int, float, float, float, bool] | None = None
+        for is_camp, cw_ref, ch_ref, cs_ref, rs_ref, ep0, ep1, epy0, epy1 in geom_presets:
+            cell_w = max(20, int(round(cw_ref * scale)))
+            cell_h = max(20, int(round(ch_ref * scale)))
+            crop_h = max(16, int(round(cell_h * 0.72)))
+            tx_off = max(2, int(round(cell_w * 0.16)))
+            ty_off = max(2, int(round(crop_h * 0.10)))
+            templates = self._get_medium_templates(cell_w, crop_h)
 
-        peaks: list[tuple[float, float, float]] = []  # (score, card_x0, card_y0)
-        for _fname, tmpl in templates:
-            tw_s = max(8, int(round(tmpl.shape[1] * ds)))
-            th_s = max(8, int(round(tmpl.shape[0] * ds)))
-            if zone_s.shape[0] < th_s or zone_s.shape[1] < tw_s:
+            col_step = cs_ref * scale
+            row_step = rs_ref * scale
+            nms_rad = max(10, int(round(28.0 * scale * ds)))
+            min_dist_sq = (42.0 * scale) ** 2
+
+            peaks: list[tuple[float, float, float]] = []
+            for _fname, tmpl in templates:
+                tw_s = max(8, int(round(tmpl.shape[1] * ds)))
+                th_s = max(8, int(round(tmpl.shape[0] * ds)))
+                if zone_s.shape[0] < th_s or zone_s.shape[1] < tw_s:
+                    continue
+                t_s = cv2.resize(tmpl, (tw_s, th_s), interpolation=cv2.INTER_AREA)
+                res = cv2.matchTemplate(zone_s, t_s, cv2.TM_CCOEFF_NORMED)
+                for _ in range(5):
+                    _, mv, _, ml = cv2.minMaxLoc(res)
+                    if mv < 0.70 or not np.isfinite(mv):
+                        break
+                    card_x0 = ml[0] / ds - tx_off
+                    card_y0 = ml[1] / ds - ty_off
+                    peaks.append((float(mv), card_x0, card_y0))
+                    sy0 = max(0, ml[1] - nms_rad)
+                    sy1 = min(res.shape[0], ml[1] + nms_rad + 1)
+                    sx0 = max(0, ml[0] - nms_rad)
+                    sx1 = min(res.shape[1], ml[0] + nms_rad + 1)
+                    res[sy0:sy1, sx0:sx1] = -1.0
+
+            if len(peaks) < 2:
                 continue
-            t_s = cv2.resize(tmpl, (tw_s, th_s), interpolation=cv2.INTER_AREA)
-            res = cv2.matchTemplate(zone_s, t_s, cv2.TM_CCOEFF_NORMED)
-            for _ in range(5):
-                _, mv, _, ml = cv2.minMaxLoc(res)
-                if mv < 0.68 or not np.isfinite(mv):
+
+            peaks.sort(key=lambda p: p[0], reverse=True)
+            unique_cards: list[tuple[float, float, float]] = []
+            for sc, px, py in peaks:
+                if any((px - ux) ** 2 + (py - uy) ** 2 < min_dist_sq for _, ux, uy in unique_cards):
+                    continue
+                unique_cards.append((sc, px, py))
+                if len(unique_cards) >= 24:
                     break
-                # Convert inner-template top-left back to Atlas card top-left (x0, y0)
-                card_x0 = ml[0] / ds - tx_off
-                card_y0 = ml[1] / ds - ty_off
-                peaks.append((float(mv), card_x0, card_y0))
-                sy0 = max(0, ml[1] - nms_rad)
-                sy1 = min(res.shape[0], ml[1] + nms_rad + 1)
-                sx0 = max(0, ml[0] - nms_rad)
-                sx1 = min(res.shape[1], ml[0] + nms_rad + 1)
-                res[sy0:sy1, sx0:sx1] = -1.0
 
-        if len(peaks) < 2:
-            return None
+            best_fit: tuple[int, int, float, float, float, tuple[int, ...]] | None = None
+            tol = 12.0 * scale
+            ep_dx0, ep_dx1 = ep0 * scale, ep1 * scale
+            ep_dy0, ep_dy1 = epy0 * scale, epy1 * scale
 
-        # Non-maximum suppression across all 71 templates
-        peaks.sort(key=lambda p: p[0], reverse=True)
-        unique_cards: list[tuple[float, float, float]] = []
-        for sc, px, py in peaks:
-            if any((px - ux) ** 2 + (py - uy) ** 2 < min_dist_sq for _, ux, uy in unique_cards):
+            def _has_header_ink(ox_f: float, oy_f: float) -> int:
+                x0 = max(0, min(w - 1, int(round(ox_f + ep_dx0))))
+                x1 = max(x0 + 1, min(w, int(round(ox_f + ep_dx1))))
+                y0 = max(0, min(h - 1, int(round(oy_f + ep_dy0))))
+                y1 = max(y0 + 1, min(h, int(round(oy_f + ep_dy1))))
+                patch = frame_bgr[y0:y1, x0:x1]
+                if patch.size == 0:
+                    return 0
+                bright = int((patch.min(axis=2) >= 135).sum())
+                return 1 if 18 <= bright <= int(patch.shape[0] * patch.shape[1] * 0.45) else 0
+
+            for _sc, ax, ay in unique_cards:
+                for a_row in (0, 1):
+                    for a_col in range(NUM_COLS):
+                        ox = ax - a_col * col_step
+                        oy = ay - a_row * row_step
+                        if ox < -10 or oy < -10 or ox + 3 * col_step + cell_w > w + 10 or oy + row_step + cell_h > search_h + 10:
+                            continue
+                        inliers: list[tuple[int, int, float, float, float]] = []
+                        used_cells: set[tuple[int, int]] = set()
+                        for sc, px, py in unique_cards:
+                            ci = int(round((px - ox) / col_step))
+                            ri = int(round((py - oy) / row_step))
+                            if 0 <= ci < NUM_COLS and ri in (0, 1) and (ci, ri) not in used_cells:
+                                ex = ox + ci * col_step
+                                ey = oy + ri * row_step
+                                if abs(px - ex) <= tol and abs(py - ey) <= tol:
+                                    used_cells.add((ci, ri))
+                                    inliers.append((ci, ri, px, py, sc))
+                        if len(inliers) >= 2:
+                            ref_ox = float(np.mean([px - ci * col_step for ci, _ri, px, _py, _sc in inliers]))
+                            ref_oy = float(np.mean([py - ri * row_step for _ci, ri, _px, py, _sc in inliers]))
+                            sc_sum = sum(s for *_, s in inliers)
+                            matched_slots = tuple(sorted((ci if ri == 1 else NUM_COLS + ci) for ci, ri, *_ in inliers))
+                            hdr_ok = _has_header_ink(ref_ox, ref_oy)
+                            cand = (len(inliers), hdr_ok, sc_sum, ref_ox, ref_oy, matched_slots)
+                            if best_fit is None or cand[:3] > best_fit[:3]:
+                                best_fit = cand
+
+            if best_fit is None:
                 continue
-            unique_cards.append((sc, px, py))
-            if len(unique_cards) >= 24:
-                break
 
-        # Fit exact 2-row x 4-col Atlas card lattice (col_step=81*scale, row_step=70*scale) to peaks
-        best_fit: tuple[int, int, float, float, float, tuple[int, ...]] | None = None
-        tol = 11.0 * scale
-        ep_dx0 = (ATLAS_ENEMY_POWER_REF[0] - ATLAS_COLS_REF_X[0][0]) * scale
-        ep_dx1 = (ATLAS_ENEMY_POWER_REF[2] - ATLAS_COLS_REF_X[0][0]) * scale
-        ep_dy0 = (ATLAS_ENEMY_POWER_REF[1] - ATLAS_ROW_BACK_REF_Y[0]) * scale
-        ep_dy1 = (ATLAS_ENEMY_POWER_REF[3] - ATLAS_ROW_BACK_REF_Y[0]) * scale
+            _, hdr_ok, _, raw_ox, raw_oy, matched_slots = best_fit
+            check_slots = matched_slots[:4] if len(matched_slots) >= 2 else tuple(range(NUM_SLOTS))
+            best_fine = (raw_ox, raw_oy)
+            best_fine_sc = -1.0
+            best_fine_good = 0
+            for dy in (-2, 0, 2):
+                for dx in (-2, 0, 2):
+                    cand_boxes = atlas_enemy_boxes_from_origin(
+                        raw_ox + dx, raw_oy + dy, w, h,
+                        card_w_ref=cw_ref, card_h_ref=ch_ref, col_step_ref=cs_ref, row_step_ref=rs_ref,
+                    )
+                    tot_sc = 0.0
+                    good = 0
+                    for idx in check_slots:
+                        fn, sc = self._match_card_cell(frame_bgr, cand_boxes[idx])
+                        if fn and sc >= 0.58:
+                            tot_sc += sc
+                            good += 1
+                    if good >= 2 and tot_sc > best_fine_sc:
+                        best_fine_sc = tot_sc
+                        best_fine_good = good
+                        best_fine = (raw_ox + dx, raw_oy + dy)
+            if best_fine_good >= 2 and (best_fine_sc / best_fine_good) >= 0.70:
+                mean_sc = best_fine_sc / best_fine_good
+                overall_cand = (len(matched_slots), hdr_ok, mean_sc, best_fine[0], best_fine[1], is_camp)
+                if best_overall is None or overall_cand[:3] > best_overall[:3]:
+                    best_overall = overall_cand
 
-        def _has_header_ink(ox_f: float, oy_f: float) -> int:
-            """Quick check (no OCR) whether bright ENEMY POWER text sits directly above Row II."""
-            x0 = max(0, min(w - 1, int(round(ox_f + ep_dx0))))
-            x1 = max(x0 + 1, min(w, int(round(ox_f + ep_dx1))))
-            y0 = max(0, min(h - 1, int(round(oy_f + ep_dy0))))
-            y1 = max(y0 + 1, min(h, int(round(oy_f + ep_dy1))))
-            patch = frame_bgr[y0:y1, x0:x1]
-            if patch.size == 0:
-                return 0
-            bright = int((patch.min(axis=2) >= 135).sum())
-            return 1 if 18 <= bright <= int(patch.shape[0] * patch.shape[1] * 0.45) else 0
-
-        for _sc, ax, ay in unique_cards:
-            for a_row in (0, 1):
-                for a_col in range(NUM_COLS):
-                    ox = ax - a_col * col_step
-                    oy = ay - a_row * row_step
-                    if ox < -10 or oy < -10 or ox + 3 * col_step + cell_w > w + 10 or oy + row_step + cell_h > search_h + 10:
-                        continue
-                    inliers: list[tuple[int, int, float, float, float]] = []
-                    used_cells: set[tuple[int, int]] = set()
-                    for sc, px, py in unique_cards:
-                        ci = int(round((px - ox) / col_step))
-                        ri = int(round((py - oy) / row_step))
-                        if 0 <= ci < NUM_COLS and ri in (0, 1) and (ci, ri) not in used_cells:
-                            ex = ox + ci * col_step
-                            ey = oy + ri * row_step
-                            if abs(px - ex) <= tol and abs(py - ey) <= tol:
-                                used_cells.add((ci, ri))
-                                inliers.append((ci, ri, px, py, sc))
-                    if len(inliers) >= 2:
-                        ref_ox = float(np.mean([px - ci * col_step for ci, _ri, px, _py, _sc in inliers]))
-                        ref_oy = float(np.mean([py - ri * row_step for _ci, ri, _px, py, _sc in inliers]))
-                        sc_sum = sum(s for *_, s in inliers)
-                        # Map lattice (ri=0 Back -> 4+ci, ri=1 Front -> ci) to solver slot indices for fine-tuning
-                        matched_slots = tuple(sorted((ci if ri == 1 else NUM_COLS + ci) for ci, ri, *_ in inliers))
-                        hdr_ok = _has_header_ink(ref_ox, ref_oy)
-                        cand = (len(inliers), hdr_ok, sc_sum, ref_ox, ref_oy, matched_slots)
-                        if best_fit is None or cand[:3] > best_fit[:3]:
-                            best_fit = cand
-
-        if best_fit is None:
+        if best_overall is None:
             return None
-
-        # Fine-tune (ox, oy) within +-2px using the actual matched slots (works for sparse & single-row maps!)
-        _, _, _, raw_ox, raw_oy, matched_slots = best_fit
-        check_slots = matched_slots[:4] if len(matched_slots) >= 2 else tuple(range(NUM_SLOTS))
-        best_fine = (raw_ox, raw_oy)
-        best_fine_sc = -1.0
-        for dy in (-2, 0, 2):
-            for dx in (-2, 0, 2):
-                cand_boxes = atlas_enemy_boxes_from_origin(raw_ox + dx, raw_oy + dy, w, h)
-                tot_sc = 0.0
-                good = 0
-                for idx in check_slots:
-                    fn, sc = self._match_card_cell(frame_bgr, cand_boxes[idx])
-                    if fn and sc >= 0.56:
-                        tot_sc += sc
-                        good += 1
-                if good >= 2 and tot_sc > best_fine_sc:
-                    best_fine_sc = tot_sc
-                    best_fine = (raw_ox + dx, raw_oy + dy)
-        return best_fine if best_fine_sc > 0.0 else None
+        return (best_overall[3], best_overall[4], best_overall[5])
 
     def _detect_atlas_siege_requirement(
-        self, frame_bgr: np.ndarray, ox: float, oy: float, scale: float
+        self, frame_bgr: np.ndarray, ox: float, oy: float, scale: float, *, is_campaign: bool = False
     ) -> bool:
-        """Detect whether the Atlas Map Node popup lists 'Required: Siege Weapon' below the enemy grid."""
+        """Detect whether the Atlas/Campaign Map Node popup lists 'Required: Siege Weapon' below the enemy grid."""
         h, w = frame_bgr.shape[:2]
-        # 1. Check the 'Siege Weapon' label text to the right of the Siege icon
-        tx0 = max(0, min(w - 1, int(round(ox + 138.0 * scale))))
-        tx1 = max(tx0 + 1, min(w, int(round(ox + 265.0 * scale))))
-        ty0 = max(0, min(h - 1, int(round(oy + 186.0 * scale))))
-        ty1 = max(ty0 + 1, min(h, int(round(oy + 220.0 * scale))))
+        y_base = 212.0 if is_campaign else 186.0
+        tx0 = max(0, min(w - 1, int(round(ox + (160.0 if is_campaign else 138.0) * scale))))
+        tx1 = max(tx0 + 1, min(w, int(round(ox + (320.0 if is_campaign else 265.0) * scale))))
+        ty0 = max(0, min(h - 1, int(round(oy + y_base * scale))))
+        ty1 = max(ty0 + 1, min(h, int(round(oy + (y_base + 36.0) * scale))))
         if tx1 - tx0 >= 16 and ty1 - ty0 >= 10:
             txt = self._ocr.read_text(frame_bgr[ty0:ty1, tx0:tx1]).lower()
             if any(k in txt for k in ("siege", "weapon", "catapult", "trebuchet")):
                 return True
 
-        # 2. Fallback: match the small Trebuchet/Catapult icon square beside 'Siege Weapon'
         if self._siege_template is not None:
-            ix0 = max(0, min(w - 1, int(round(ox + 100.0 * scale))))
-            ix1 = max(ix0 + 1, min(w, int(round(ox + 146.0 * scale))))
-            iy0 = max(0, min(h - 1, int(round(oy + 180.0 * scale))))
-            iy1 = max(iy0 + 1, min(h, int(round(oy + 222.0 * scale))))
+            ix0 = max(0, min(w - 1, int(round(ox + (115.0 if is_campaign else 100.0) * scale))))
+            ix1 = max(ix0 + 1, min(w, int(round(ox + (175.0 if is_campaign else 146.0) * scale))))
+            iy0 = max(0, min(h - 1, int(round(oy + (y_base - 6.0) * scale))))
+            iy1 = max(iy0 + 1, min(h, int(round(oy + (y_base + 38.0) * scale))))
             roi = frame_bgr[iy0:iy1, ix0:ix1]
-            sz = max(14, int(round(26.0 * scale)))
+            sz = max(14, int(round((30.0 if is_campaign else 26.0) * scale)))
             if roi.shape[0] >= sz and roi.shape[1] >= sz:
                 s_small = cv2.resize(self._siege_template, (sz, sz), interpolation=cv2.INTER_AREA)
                 res = cv2.matchTemplate(roi, s_small, cv2.TM_CCOEFF_NORMED)
@@ -1732,14 +1755,19 @@ class BattlefieldScanner:
         return False
 
     def _scan_atlas_map_screen(self, frame_bgr: np.ndarray, scale: float) -> ScanResult | None:
-        """Detect and scan an Atlas Map Node enemy preview popup anywhere on the full screen."""
-        origin = self._find_atlas_grid_anywhere(frame_bgr, scale)
-        if origin is None:
+        """Detect and scan an Endgame Atlas OR Campaign MISSIONS enemy preview popup anywhere on screen."""
+        found = self._find_atlas_grid_anywhere(frame_bgr, scale)
+        if found is None:
             return None
 
         h, w = frame_bgr.shape[:2]
-        ox, oy = origin
-        atlas_boxes = atlas_enemy_boxes_from_origin(ox, oy, w, h)
+        ox, oy, is_campaign = found
+        if is_campaign:
+            atlas_boxes = atlas_enemy_boxes_from_origin(
+                ox, oy, w, h, card_w_ref=94.0, card_h_ref=82.0, col_step_ref=101.0, row_step_ref=88.0
+            )
+        else:
+            atlas_boxes = atlas_enemy_boxes_from_origin(ox, oy, w, h)
         enemy_slots: dict[int, DetectedSlot] = {}
         warnings: list[str] = []
 
@@ -1766,31 +1794,49 @@ class BattlefieldScanner:
             return None
 
         # Read ENEMY POWER relative to discovered (ox, oy)
-        ep_x0 = max(0, min(w - 1, int(round(ox + (ATLAS_ENEMY_POWER_REF[0] - ATLAS_COLS_REF_X[0][0]) * scale))))
-        ep_x1 = max(ep_x0 + 1, min(w, int(round(ox + (ATLAS_ENEMY_POWER_REF[2] - ATLAS_COLS_REF_X[0][0]) * scale))))
-        ep_y0 = max(0, min(h - 1, int(round(oy + (ATLAS_ENEMY_POWER_REF[1] - ATLAS_ROW_BACK_REF_Y[0]) * scale))))
-        ep_y1 = max(ep_y0 + 1, min(h, int(round(oy + (ATLAS_ENEMY_POWER_REF[3] - ATLAS_ROW_BACK_REF_Y[0]) * scale))))
+        if is_campaign:
+            ep_x0 = max(0, min(w - 1, int(round(ox + 252.0 * scale))))
+            ep_x1 = max(ep_x0 + 1, min(w, int(round(ox + 365.0 * scale))))
+            ep_y0 = max(0, min(h - 1, int(round(oy - 48.0 * scale))))
+            ep_y1 = max(ep_y0 + 1, min(h, int(round(oy - 12.0 * scale))))
+        else:
+            ep_x0 = max(0, min(w - 1, int(round(ox + (ATLAS_ENEMY_POWER_REF[0] - ATLAS_COLS_REF_X[0][0]) * scale))))
+            ep_x1 = max(ep_x0 + 1, min(w, int(round(ox + (ATLAS_ENEMY_POWER_REF[2] - ATLAS_COLS_REF_X[0][0]) * scale))))
+            ep_y0 = max(0, min(h - 1, int(round(oy + (ATLAS_ENEMY_POWER_REF[1] - ATLAS_ROW_BACK_REF_Y[0]) * scale))))
+            ep_y1 = max(ep_y0 + 1, min(h, int(round(oy + (ATLAS_ENEMY_POWER_REF[3] - ATLAS_ROW_BACK_REF_Y[0]) * scale))))
         enemy_total = self._ocr.read_int(frame_bgr[ep_y0:ep_y1, ep_x0:ep_x1], has_plaque_box=False, scale=scale)
 
         # Detect Required: Siege Weapon
-        requires_siege = self._detect_atlas_siege_requirement(frame_bgr, ox, oy, scale)
+        requires_siege = self._detect_atlas_siege_requirement(frame_bgr, ox, oy, scale, is_campaign=is_campaign)
 
-        # Read Required Power relative to (ox, oy) — checks both with-Siege and without-Siege vertical offsets
+        # Read Required Power relative to (ox, oy)
         req_power: int | None = None
-        req_dx0 = (ATLAS_REQUIRED_POWER_REF[0] - ATLAS_COLS_REF_X[0][0]) * scale
-        req_dx1 = (ATLAS_REQUIRED_POWER_REF[2] - ATLAS_COLS_REF_X[0][0]) * scale
-        req_dy0 = (ATLAS_REQUIRED_POWER_REF[1] - ATLAS_ROW_BACK_REF_Y[0]) * scale
-        req_dy1 = (ATLAS_REQUIRED_POWER_REF[3] - ATLAS_ROW_BACK_REF_Y[0]) * scale
-        offsets = (0.0, -38.0, 32.0) if requires_siege else (-38.0, 0.0, 32.0)
-        for req_dy in offsets:
-            rx0 = max(0, min(w - 1, int(round(ox + req_dx0))))
-            rx1 = max(rx0 + 1, min(w, int(round(ox + req_dx1))))
-            ry0 = max(0, min(h - 1, int(round(oy + req_dy0 + req_dy * scale))))
-            ry1 = max(ry0 + 1, min(h, int(round(oy + req_dy1 + req_dy * scale))))
-            val = self._ocr.read_int(frame_bgr[ry0:ry1, rx0:rx1], has_plaque_box=False, scale=scale)
-            if val is not None and val >= 50:
-                req_power = val
-                break
+        if is_campaign:
+            req_offsets = (38.0, 0.0) if requires_siege else (0.0, 38.0)
+            for req_dy in req_offsets:
+                rx0 = max(0, min(w - 1, int(round(ox + 232.0 * scale))))
+                rx1 = max(rx0 + 1, min(w, int(round(ox + 368.0 * scale))))
+                ry0 = max(0, min(h - 1, int(round(oy + (218.0 + req_dy) * scale))))
+                ry1 = max(ry0 + 1, min(h, int(round(oy + (258.0 + req_dy) * scale))))
+                val = self._ocr.read_int(frame_bgr[ry0:ry1, rx0:rx1], has_plaque_box=False, scale=scale)
+                if val is not None and val >= 50:
+                    req_power = val
+                    break
+        else:
+            req_dx0 = (ATLAS_REQUIRED_POWER_REF[0] - ATLAS_COLS_REF_X[0][0]) * scale
+            req_dx1 = (ATLAS_REQUIRED_POWER_REF[2] - ATLAS_COLS_REF_X[0][0]) * scale
+            req_dy0 = (ATLAS_REQUIRED_POWER_REF[1] - ATLAS_ROW_BACK_REF_Y[0]) * scale
+            req_dy1 = (ATLAS_REQUIRED_POWER_REF[3] - ATLAS_ROW_BACK_REF_Y[0]) * scale
+            offsets = (0.0, -38.0, 32.0) if requires_siege else (-38.0, 0.0, 32.0)
+            for req_dy in offsets:
+                rx0 = max(0, min(w - 1, int(round(ox + req_dx0))))
+                rx1 = max(rx0 + 1, min(w, int(round(ox + req_dx1))))
+                ry0 = max(0, min(h - 1, int(round(oy + req_dy0 + req_dy * scale))))
+                ry1 = max(ry0 + 1, min(h, int(round(oy + req_dy1 + req_dy * scale))))
+                val = self._ocr.read_int(frame_bgr[ry0:ry1, rx0:rx1], has_plaque_box=False, scale=scale)
+                if val is not None and val >= 50:
+                    req_power = val
+                    break
 
         self._disambiguate_side(enemy_slots, enemy_total)
 

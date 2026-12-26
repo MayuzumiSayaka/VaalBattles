@@ -1040,7 +1040,8 @@ class BattlefieldOverlay:
         use_scan = scan or self._last_scan
         if use_scan is not None and use_scan.atlas_origin is not None:
             ox, oy = use_scan.atlas_origin
-            popup_right = ox + 365.0 * scale
+            grid_right = max((b[2] for b in use_scan.atlas_boxes), default=ox + 320.0 * scale)
+            popup_right = grid_right + 48.0 * scale
             popup_left = ox - 45.0 * scale
             if popup_right + card_w + 18 <= w:
                 card_x = int(round(popup_right + 16 * scale))
