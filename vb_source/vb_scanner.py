@@ -9,6 +9,7 @@ Auto-detects and reads all three PoE2 league screens:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from itertools import product
 import math
 import re
@@ -129,6 +130,15 @@ ATLAS_REQUIRED_POWER_REF = (945.0, 745.0, 1040.0, 776.0)
 
 # Bottom-left Battlefield Siege Weapon box (above roster slot I-1, bottom-left anchored)
 SIEGE_SLOT_REF_BOX = (4.0, 800.0, 104.0, 896.0)
+
+
+def _is_checkpoint_text(alpha: str) -> bool:
+    """Return True only when OCR letters match 'CHECKPOINT' (rejects quest tracker sentences)."""
+    if not (7 <= len(alpha) <= 14):
+        return False
+    if "checkpoint" in alpha:
+        return True
+    return len(alpha) <= 13 and SequenceMatcher(None, alpha, "checkpoint").ratio() >= 0.72
 
 
 def ref_center_to_screen(rx: float, ry: float, width: int, height: int) -> tuple[float, float]:
@@ -1514,16 +1524,15 @@ class BattlefieldScanner:
 
         if not cands:
             return None, None
-        # Darkest crisp nameplate first: CHECKPOINT typically scores ~0.75-0.85 and matches on the 1st OCR check.
-        cands.sort(key=lambda item: item[0], reverse=True)
+        # Deprioritize right-edge Quest Tracker lines (right-aligned near x >= 0.965*w) so CHECKPOINT hits first.
+        right_edge_x = int(round(w * 0.965))
+        cands.sort(key=lambda item: (item[3] >= right_edge_x, -item[0]))
 
         cp_box: tuple[int, int, int, int] | None = None
-        for _df, x0, y0, x1, y1, crop in cands[:8]:
+        for _df, x0, y0, x1, y1, crop in cands[:16]:
             txt = self._ocr.read_text(crop).strip()
             alpha = "".join(ch for ch in txt.lower() if ch.isalpha())
-            if not alpha:
-                continue
-            if "check" in alpha or "point" in alpha or (len(alpha) >= 7 and sum(1 for ch in "checkpoint" if ch in alpha) >= 7):
+            if _is_checkpoint_text(alpha):
                 cp_box = (int(x0), int(y0), int(x1), int(y1))
                 break
 
