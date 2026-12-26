@@ -1974,6 +1974,8 @@ class LoadoutRecommendation:
     pool_size: int = 0
     has_siege_weapon: bool = False
     siege_slot: int = -1
+    offscreen_take_up: tuple[Squad, ...] = ()
+    offscreen_take_down: tuple[Squad, ...] = ()
 
 
 def _squad_pool_score(sq: Squad, e_eff: dict[int, EffectiveSquad]) -> float:
@@ -1987,11 +1989,12 @@ def _squad_pool_score(sq: Squad, e_eff: dict[int, EffectiveSquad]) -> float:
 
     # Average offensive & defensive efficiency across all enemies weighted by enemy power
     e_total_p = sum(ef.squad.total_power for ef in e_eff.values()) or 1
+    base_hp, base_dmg = _calibrated_base_stats(tr)
     dummy_eff = EffectiveSquad(
         slot=0,
         squad=sq,
-        unit_hp=max(1.0, tr.life * sq.tier_mult),
-        unit_dps=max(0.0, tr.damage * sq.tier_mult * (2.0 if tr.hits_twice else 1.0)),
+        unit_hp=max(1.0, base_hp * sq.tier_mult),
+        unit_dps=max(0.0, base_dmg * sq.tier_mult * (2.0 if tr.hits_twice else 1.0)),
         elements=tuple(
             [e for e, f in (("fire", tr.dmg_fire), ("cold", tr.dmg_cold), ("lightning", tr.dmg_lightning)) if f]
             or ["physical"]
@@ -2346,17 +2349,137 @@ def select_best_army_from_pool(
     )
 
 
+def _row_cards_from_reserve_squads(squads: Sequence[Squad], visible_rows: int = 0) -> list[list[Squad | None]]:
+    """Arrange reserve squads (by `reserve_index`) into 4-column rows, preserving empty/occluded cells as None."""
+    by_idx = {sq.reserve_index: sq for sq in squads if sq is not None and sq.count > 0 and sq.reserve_index >= 0}
+    max_r = max((idx // NUM_COLS for idx in by_idx), default=-1)
+    n_rows = max(visible_rows, max_r + 1)
+    rows: list[list[Squad | None]] = []
+    for r in range(n_rows):
+        row = [by_idx.get(r * NUM_COLS + c) for c in range(NUM_COLS)]
+        rows.append(row)
+    while rows and all(cell is None for cell in rows[-1]):
+        rows.pop()
+    return rows
+
+
+def _rows_compatible(a: Sequence[Squad | None], b: Sequence[Squad | None]) -> tuple[bool, int]:
+    """Check whether two 4-slot reserve rows represent the same row (tolerating tooltip-occluded None cells)."""
+    matches = 0
+    for ca, cb in zip(a, b):
+        if ca is None or cb is None:
+            continue
+        if ca.troop.id != cb.troop.id or ca.tier != cb.tier:
+            return False, 0
+        # Allow minor count OCR noise only if exact or within 10% (exact strongly preferred)
+        if ca.count != cb.count:
+            return False, 0
+        matches += 1
+    return (matches >= 1), matches
+
+
+def merge_reserves_rows(
+    existing_rows: Sequence[Sequence[Squad | None]],
+    new_reserve_squads: Sequence[Squad],
+    *,
+    scroll_frac: float = 0.0,
+    prev_scroll_frac: float = 0.0,
+) -> tuple[list[list[Squad | None]], list[Squad]]:
+    """Stitch newly scanned Reserve rows into existing rows across scrolling and tooltip occlusions.
+
+    Matches overlapping rows on `(troop.id, tier, count)`, fills any tooltip-covered `None` gaps,
+    and appends/prepends non-overlapping scrolled rows using `scroll_frac` order.
+    """
+    old_rows = [list(r) for r in existing_rows if any(c is not None for c in r)]
+    new_rows = _row_cards_from_reserve_squads(new_reserve_squads)
+    if not new_rows:
+        return old_rows, _flatten_reserve_rows(old_rows)
+    if not old_rows:
+        return new_rows, _flatten_reserve_rows(new_rows)
+
+    n_old = len(old_rows)
+    n_new = len(new_rows)
+    best_align: tuple[int, int, int, int] | None = None  # (matched_cards, matched_rows, -abs_shift, shift)
+    for shift in range(-(n_new - 1), n_old):
+        ok = True
+        matched_rows = 0
+        matched_cards = 0
+        for j in range(n_new):
+            i = shift + j
+            if 0 <= i < n_old:
+                compat, m_cnt = _rows_compatible(old_rows[i], new_rows[j])
+                if not compat:
+                    ok = False
+                    break
+                matched_rows += 1
+                matched_cards += m_cnt
+        if ok and matched_rows >= 1 and matched_cards >= 2:
+            # Prefer larger overlap (cards, then rows), breaking ties toward shift aligned with scroll direction
+            cand = (matched_cards, matched_rows, -abs(shift), shift)
+            if best_align is None or cand[:3] > best_align[:3]:
+                best_align = cand
+
+    if best_align is not None:
+        shift = best_align[3]
+        start = min(0, shift)
+        end = max(n_old, shift + n_new)
+        merged: list[list[Squad | None]] = []
+        for idx in range(start, end):
+            row: list[Squad | None] = [None] * NUM_COLS
+            if 0 <= idx < n_old:
+                for c in range(NUM_COLS):
+                    if old_rows[idx][c] is not None:
+                        row[c] = old_rows[idx][c]
+            j = idx - shift
+            if 0 <= j < n_new:
+                for c in range(NUM_COLS):
+                    if new_rows[j][c] is not None:
+                        # Fill tooltip-covered None gaps (or keep fresh card)
+                        row[c] = new_rows[j][c]
+            if any(c is not None for c in row):
+                merged.append(row)
+        return merged, _flatten_reserve_rows(merged)
+
+    # Zero overlapping rows (e.g. user jumped straight from top to a far page): order by scrollbar position
+    if scroll_frac + 0.05 < prev_scroll_frac:
+        merged = new_rows + old_rows
+    else:
+        merged = old_rows + new_rows
+    return merged, _flatten_reserve_rows(merged)
+
+
+def _flatten_reserve_rows(rows: Sequence[Sequence[Squad | None]]) -> list[Squad]:
+    out: list[Squad] = []
+    for r_idx, row in enumerate(rows):
+        for c_idx, sq in enumerate(row):
+            if sq is None or sq.count <= 0:
+                continue
+            out.append(
+                Squad(
+                    troop=sq.troop,
+                    count=sq.count,
+                    tier=sq.tier,
+                    source="reserve",
+                    reserve_index=r_idx * NUM_COLS + c_idx,
+                )
+            )
+    return out
+
+
 def reconcile_live_reserves(
     loadout: LoadoutRecommendation,
     live_army: dict[int, tuple[str, int, int | None]],
     live_reserves: dict[int, tuple[str, int, int | None]],
+    *,
+    scroll_has_above: bool = False,
+    scroll_has_below: bool = False,
+    scroll_frac: float = 0.0,
+    saved_pool: Sequence[Squad] = (),
 ) -> LoadoutRecommendation:
-    """Recompute live KEEP / TAKE / SWAP OUT highlights as the player swaps cards on the Reserves tab.
+    """Recompute live KEEP / TAKE / SWAP OUT highlights as the player swaps or scrolls cards on Reserves.
 
-    `live_army` and `live_reserves` map slot index -> `(portrait_medium, tier, optional_count)`.
-    Optimal cards already in YOUR ARMY get `keep_army` (✓ CORRECT), missing optimal cards in Reserves
-    get `take_reserves` (green forward Glow 2), and non-optimal cards occupying YOUR ARMY get
-    `swap_out_army` (red reverse-rotating Glow 2).
+    Also detects any recommended TAKE squads currently scrolled off-screen and classifies them into
+    `offscreen_take_up` / `offscreen_take_down` so the overlay can show a SCROLL UP / SCROLL DOWN hint.
     """
     target_entries: list[tuple[int, Squad]] = [
         (slot, sq)
@@ -2395,6 +2518,7 @@ def reconcile_live_reserves(
     used_army: set[int] = set()
     used_res: set[int] = set()
     unmatched_targets: list[tuple[int, Squad]] = []
+    still_missing: list[Squad] = []
 
     # 1. Mark every optimal unit currently sitting in YOUR ARMY as ✓ CORRECT
     for t_slot, sq in target_entries:
@@ -2405,17 +2529,47 @@ def reconcile_live_reserves(
         else:
             unmatched_targets.append((t_slot, sq))
 
-    # 2. Mark remaining optimal units found in RESERVE TROOPS as TAKE (green clockwise Glow 2)
+    # 2. Mark remaining optimal units found in currently visible RESERVE TROOPS as TAKE (green clockwise Glow 2)
     for t_slot, sq in unmatched_targets:
         r_idx = _pick_best_slot(sq, live_reserves, used_res)
         if r_idx is not None:
             used_res.add(r_idx)
             take_reserves[r_idx] = t_slot
+        else:
+            still_missing.append(sq)
+
+    # 2b. Classify any off-screen recommended TAKE squads as SCROLL UP vs SCROLL DOWN
+    off_up: list[Squad] = []
+    off_down: list[Squad] = []
+    if still_missing:
+        # Estimate the saved row index currently centered in the viewport
+        max_saved_row = max(
+            (s.reserve_index // NUM_COLS for s in saved_pool if s.source == "reserve" and s.reserve_index >= 0),
+            default=0,
+        )
+        vis_rows = max(1, (max(live_reserves.keys(), default=0) // NUM_COLS) + 1)
+        est_top_row = scroll_frac * max(0.0, float(max_saved_row + 1 - vis_rows))
+        for sq in still_missing:
+            if sq.source == "reserve" and sq.reserve_index >= 0 and max_saved_row > 0:
+                sq_row = float(sq.reserve_index // NUM_COLS)
+                if sq_row < est_top_row - 0.25 and scroll_has_above:
+                    off_up.append(sq)
+                elif scroll_has_below:
+                    off_down.append(sq)
+                elif scroll_has_above:
+                    off_up.append(sq)
+            elif scroll_has_below and not scroll_has_above:
+                off_down.append(sq)
+            elif scroll_has_above and not scroll_has_below:
+                off_up.append(sq)
+            elif scroll_has_below:
+                off_down.append(sq)
 
     # 3. Any non-optimal cards currently in YOUR ARMY that must make room get SWAP OUT (red reverse Glow 2)
     non_optimal_army = [idx for idx in sorted(live_army.keys()) if idx not in keep_army]
     empty_army = [i for i in range(NUM_SLOTS) if i not in live_army]
-    need_swaps = max(0, len(take_reserves) - len(empty_army))
+    total_missing_from_army = len(take_reserves) + len(still_missing)
+    need_swaps = max(0, total_missing_from_army - len(empty_army))
 
     if loadout.has_siege_weapon and len(non_optimal_army) > need_swaps:
         # In 7+1 Siege mode, up to 1 extra active squad can stay benched in YOUR ARMY once swaps are satisfied
@@ -2425,7 +2579,6 @@ def reconcile_live_reserves(
                 keep_army[extra_idx] = -1  # ✓ BENCH
         swap_out_army = tuple(sorted(swap_out_list))
     else:
-        # Mark non-optimal units still in YOUR ARMY (even if user hasn't scrolled to the replacement yet)
         if need_swaps > 0:
             swap_out_army = tuple(non_optimal_army[:need_swaps])
         elif unmatched_targets and not empty_army:
@@ -2451,4 +2604,6 @@ def reconcile_live_reserves(
         pool_size=loadout.pool_size,
         has_siege_weapon=loadout.has_siege_weapon,
         siege_slot=loadout.siege_slot,
+        offscreen_take_up=tuple(off_up),
+        offscreen_take_down=tuple(off_down),
     )

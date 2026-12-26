@@ -30,7 +30,7 @@ from vb_log import (
     serialize_scan_details,
 )
 from vb_overlay import BattlefieldOverlay, SLOT_COLORS, _siege_badge_photo
-from vb_scanner import BattlefieldScanner, ScanResult
+from vb_scanner import BattlefieldScanner, ScanResult, reserves_pool_boxes_for_screen
 from vb_solver import (
     ADJACENT_SLOTS,
     ALIGNED_SLOTS,
@@ -48,7 +48,9 @@ from vb_solver import (
     SLOT_LABELS,
     SolveReport,
     Squad,
+    _row_cards_from_reserve_squads,
     damage_multiplier,
+    merge_reserves_rows,
     reconcile_live_reserves,
     select_best_army_from_pool,
     simulate_live_battle_state,
@@ -277,23 +279,23 @@ class HowToUseDialog(tk.Toplevel):
                 f"Scan Your Reserves  [{hk_scan}]",
                 "#3df58b",
                 f"Open your Reserves screen in Campaign or Endgame (works even with Inventory open) and press [{hk_scan}]. "
-                f"VaalBattles saves your active army and reserves, including Veteran and Elite ranks. Press [{hk_scan}] "
-                "again whenever you recruit or lose troops.",
+                "If your Reserves list has a scrollbar, scroll down and VaalBattles automatically merges and saves the rest of your troops. "
+                f"Press [{hk_scan}] again whenever you recruit or lose troops.",
             ),
             (
                 "2",
                 f"Scan a Map or Mission  [{hk_scan}]",
                 "#6eb5ff",
-                f"Click any mission or Atlas map to show the enemy troops, then press [{hk_scan}]. "
+                f"Hover or click any mission or Atlas map to show the enemy troops, then press [{hk_scan}]. "
                 "VaalBattles reads the enemies, Required Power, and Siege Weapon needs, then picks your strongest army.",
             ),
             (
                 "3",
                 "Swap Your Glowing Troops in Reserves",
                 "#3df58b",
-                "Open Reserves again and swap your troops. Green glowing cards in Reserves are the ones to take, "
-                "and red reverse-glowing cards in Your Army are the ones to swap out. As you swap them, completed "
-                "slots flip to green \u2713 CORRECT automatically.",
+                "Open Reserves again and swap your troops (hold Ctrl + Click in PoE2 to quick-move cards). "
+                "Green glowing cards in Reserves are the ones to take, red reverse-glowing cards in Your Army are the ones to swap out, "
+                "and completed slots flip to green \u2713 CORRECT automatically.",
             ),
             (
                 "4",
@@ -931,6 +933,9 @@ class VaalBattlesApp:
         self.enemy_grid: list[Squad | None] = [None] * NUM_SLOTS
         self.current_player_grid: list[Squad | None] = [None] * NUM_SLOTS
         self.saved_pool: list[Squad] = _deserialize_pool(self.settings.get("saved_pool"), self.catalog)
+        self._saved_reserve_rows: list[list[Squad | None]] = _row_cards_from_reserve_squads(
+            [s for s in self.saved_pool if s.source == "reserve"]
+        )
         self.last_scan: ScanResult | None = None
         self.last_monitor: dict[str, int] | None = None
         self.last_report: SolveReport | None = None
@@ -941,12 +946,19 @@ class VaalBattlesApp:
         self.view_mode: str = "optimal"  # "optimal" or "current"
         self._busy = False
         self._watch_reserves_overlay = False
+        self._watch_reserves_scan = False
+        self._reserves_scan_busy = False
+        self._last_reserves_scan_poll_ts = 0.0
+        self._last_reserves_scan_scroll_frac = 0.0
+        self._last_reserves_scan_sig: tuple | None = None
+        self._pending_reserves_scan_sig: tuple | None = None
         self._reserves_watch_busy = False
         self._reserves_screen_open = False
         self._last_reserves_poll_ts = 0.0
         self._last_reserves_x_offset_ref = 0.0
         self._last_reserves_y_offset_ref = 0.0
         self._last_reserves_max_rows = 8
+        self._last_reserves_scroll_dy_ref = 0.0
         self._last_reserves_live_sig: tuple | None = None
         self._watch_live_battle = False
         self._live_battle_active = False
@@ -1820,8 +1832,40 @@ class VaalBattlesApp:
             self._last_reserves_x_offset_ref = float(getattr(scan, "reserves_x_offset_ref", 0.0))
             self._last_reserves_y_offset_ref = float(getattr(scan, "reserves_y_offset_ref", 0.0))
             self._last_reserves_max_rows = int(getattr(scan, "reserves_max_rows", 8))
+            self._last_reserves_scroll_dy_ref = float(getattr(scan, "reserves_scroll_dy_ref", 0.0))
             self._last_reserves_live_sig = None
-            self.saved_pool = scan.full_pool_squads()
+
+            full_now = scan.full_pool_squads()
+            active_now = [s for s in full_now if s.source == "army"]
+            res_now = [s for s in full_now if s.source == "reserve"]
+            sb_has = bool(getattr(scan, "reserves_has_scrollbar", False))
+            sb_above = bool(getattr(scan, "reserves_scroll_has_above", False))
+            sb_below = bool(getattr(scan, "reserves_scroll_has_below", False))
+            sb_frac = float(getattr(scan, "reserves_scroll_frac", 0.0))
+
+            should_merge = bool(
+                self._watch_reserves_scan
+                and self._saved_reserve_rows
+                and (sb_above or sb_frac > 0.05 or abs(sb_frac - self._last_reserves_scan_scroll_frac) > 0.04)
+            )
+            if should_merge:
+                self._saved_reserve_rows, merged_res = merge_reserves_rows(
+                    self._saved_reserve_rows,
+                    res_now,
+                    scroll_frac=sb_frac,
+                    prev_scroll_frac=self._last_reserves_scan_scroll_frac,
+                )
+            else:
+                self._saved_reserve_rows = _row_cards_from_reserve_squads(res_now)
+                _, merged_res = merge_reserves_rows(self._saved_reserve_rows, ())
+            self._last_reserves_scan_scroll_frac = sb_frac
+            self._last_reserves_scan_sig = (
+                round(self._last_reserves_scroll_dy_ref, 1),
+                round(sb_frac, 2),
+                len(res_now),
+            )
+            self._pending_reserves_scan_sig = None
+            self.saved_pool = active_now + merged_res
             self._save_prefs()
             self.roster = [None] * NUM_SLOTS
             for idx, det in scan.roster_slots.items():
@@ -1830,11 +1874,12 @@ class VaalBattlesApp:
                         troop=det.troop, count=det.count, roster_index=idx, tier=det.tier, source="army"
                     )
             active_n = len(scan.roster_slots)
-            res_n = len(scan.reserve_slots)
+            res_n = len(merged_res)
 
             # If user already scanned an Atlas Map node, immediately recompute & highlight Reserves to take!
             if self._last_screen_was_atlas and any(self.enemy_grid):
                 self._reserves_screen_open = True
+                self._watch_reserves_scan = False
                 self._run_pool_solver(
                     show_overlay=show_overlay,
                     scan_time_s=scan_s,
@@ -1842,20 +1887,30 @@ class VaalBattlesApp:
                 )
                 return
 
+            # Keep passive scroll-merge armed while Reserves stays open so scrolling down or moving cursor off a tooltip auto-merges!
+            self._watch_reserves_scan = True
+            scroll_note = " Scroll down to auto-save remaining rows!" if (sb_has and sb_below) else f" Hover or click a Map/Mission & press {self.hotkeys['scan']}!"
             self.status_var.set(
-                f"Saved {active_n} Active + {res_n} Reserves ({_format_seconds(scan_s)}). Click a Map or Mission & press {self.hotkeys['scan']}!"
+                f"Saved {active_n} Active + {res_n} Reserves ({_format_seconds(scan_s)}).{scroll_note}"
             )
             self._render_all()
             if show_overlay:
                 mon = self.last_monitor or get_poe2_monitor_rect()
                 self.last_monitor = mon
                 self._overlay_manual_pin = not is_poe2_in_foreground()
-                self.overlay.render_reserves_saved(active_n, res_n, mon, hotkeys=self.hotkeys)
+                self.overlay.render_reserves_saved(
+                    active_n, res_n, mon,
+                    hotkeys=self.hotkeys,
+                    has_scrollbar=sb_has,
+                    scroll_has_above=sb_above,
+                    scroll_has_below=sb_below,
+                )
                 self._update_overlay_button()
             return
 
         # ── 2. Atlas Map Node Preview Screen ─────────────────────────────────
         if scan.screen_type == "atlas_map":
+            self._watch_reserves_scan = False
             self._disarm_live_battle(clear_update=True)
             self.enemy_grid = scan.enemy_grid()
             self.current_player_grid = [None] * NUM_SLOTS
@@ -1882,6 +1937,7 @@ class VaalBattlesApp:
 
         self._last_screen_was_atlas = False
         self._watch_reserves_overlay = False
+        self._watch_reserves_scan = False
         self._disarm_live_battle(clear_update=True)
         self.last_loadout = None
         self.last_required_power = 0
@@ -2016,6 +2072,7 @@ class VaalBattlesApp:
                     reserves_x_offset_ref=self._last_reserves_x_offset_ref,
                     reserves_y_offset_ref=self._last_reserves_y_offset_ref,
                     reserves_max_rows=self._last_reserves_max_rows,
+                    reserves_scroll_dy_ref=self._last_reserves_scroll_dy_ref,
                 )
             else:
                 self.overlay.render_atlas_summary(
@@ -2889,14 +2946,14 @@ class VaalBattlesApp:
                 except Exception:
                     self._report_tick_exception()
 
-            # Live Reserves watcher: detects Reserves open (with or without Inventory!) AND live unit swaps!
+            # Live Reserves watcher: detects Reserves open (with or without Inventory!), scrolling, AND live unit swaps!
             now_ts = time.monotonic()
             if (
                 self._watch_reserves_overlay
                 and self.last_loadout is not None
                 and not self._busy
                 and not self._reserves_watch_busy
-                and (now_ts - self._last_reserves_poll_ts) >= 0.65
+                and (now_ts - self._last_reserves_poll_ts) >= 0.55
                 and is_poe2_in_foreground()
             ):
                 self._last_reserves_poll_ts = now_ts
@@ -2906,14 +2963,59 @@ class VaalBattlesApp:
                 def _poll_reserves():
                     try:
                         frame, mon = capture_game_frame()
-                        layout, live_army, live_res = self.scanner.scan_reserves_live_slots(
+                        layout, scroll_dy, sb_info, live_army, live_res = self.scanner.scan_reserves_live_state(
                             frame, target_squads=target_sqs
                         )
-                        self._ui_queue.put(lambda: self._on_reserves_watch_result(layout, live_army, live_res, mon))
+                        self._ui_queue.put(
+                            lambda: self._on_reserves_watch_result(layout, scroll_dy, sb_info, live_army, live_res, mon)
+                        )
                     except Exception:
                         self._ui_queue.put(self._clear_reserves_watch_busy)
 
                 threading.Thread(target=_poll_reserves, daemon=True, name="vb-reserves-watch").start()
+
+            # Passive Reserves scroll-merge watcher: after pressing [F7] on Reserves, scrolling down or moving cursor
+            # off a tooltip automatically merges remaining Reserve rows once the scroll animation settles (~250ms)!
+            if (
+                getattr(self, "_watch_reserves_scan", False)
+                and not self._watch_reserves_overlay
+                and not self._busy
+                and not getattr(self, "_reserves_scan_busy", False)
+                and (now_ts - getattr(self, "_last_reserves_scan_poll_ts", 0.0)) >= 0.45
+                and is_poe2_in_foreground()
+            ):
+                self._last_reserves_scan_poll_ts = now_ts
+                self._reserves_scan_busy = True
+                last_sig = self._last_reserves_scan_sig
+                pending_sig = self._pending_reserves_scan_sig
+
+                def _poll_reserves_scroll_scan():
+                    try:
+                        frame, mon = capture_game_frame()
+                        layout = self.scanner.detect_reserves_layout_fast(frame)
+                        if layout is None:
+                            self._ui_queue.put(lambda: self._on_reserves_scroll_scan_result(None, None, None, mon))
+                            return
+                        x_off, y_off, max_rows = layout
+                        scroll_dy = self.scanner._detect_reserves_scroll_shift(frame, x_off, y_off, max_rows)
+                        sb_info = self.scanner._detect_reserves_scrollbar(frame, x_off, y_off, max_rows)
+                        # Quick template count of visible non-tooltip-covered reserve cards
+                        h, w = frame.shape[:2]
+                        r_boxes = reserves_pool_boxes_for_screen(
+                            w, h, x_offset_ref=x_off, y_offset_ref=y_off, max_rows=max_rows, scroll_dy_ref=scroll_dy
+                        )
+                        vis_cnt = sum(1 for b in r_boxes if (self.scanner._match_card_cell(frame, b)[1] >= 0.54))
+                        cur_sig = (round(scroll_dy, 1), round(sb_info[3], 2), vis_cnt)
+                        if cur_sig != last_sig and cur_sig == pending_sig:
+                            # Scroll has settled cleanly on a new view (or uncovered cards): run full Reserves OCR & merge!
+                            scan = self.scanner._scan_reserves_screen(frame, h / 1080.0)
+                            self._ui_queue.put(lambda: self._on_reserves_scroll_scan_result(layout, cur_sig, scan, mon))
+                        else:
+                            self._ui_queue.put(lambda: self._on_reserves_scroll_scan_result(layout, cur_sig, None, mon))
+                    except Exception:
+                        self._ui_queue.put(self._clear_reserves_scan_busy)
+
+                threading.Thread(target=_poll_reserves_scroll_scan, daemon=True, name="vb-reserves-scroll").start()
 
             # Dynamic Live In-Battle Win Probability tracker: polls remaining You vs Enemy power
             # ONLY once START BATTLE disappears and combat genuinely starts!
@@ -2968,12 +3070,79 @@ class VaalBattlesApp:
             except tk.TclError:
                 pass
 
+    def _clear_reserves_scan_busy(self):
+        self._reserves_scan_busy = False
+
+    def _on_reserves_scroll_scan_result(
+        self,
+        layout: tuple[float, float, int] | None,
+        cur_sig: tuple | None,
+        scan: ScanResult | None,
+        mon: dict[str, int],
+    ):
+        self._reserves_scan_busy = False
+        if not self._watch_reserves_scan:
+            return
+        if layout is None:
+            self._watch_reserves_scan = False
+            self._pending_reserves_scan_sig = None
+            return
+        if scan is None:
+            self._pending_reserves_scan_sig = cur_sig
+            return
+        self._pending_reserves_scan_sig = None
+        self._last_reserves_scan_sig = cur_sig
+        full_now = scan.full_pool_squads()
+        active_now = [s for s in full_now if s.source == "army"]
+        res_now = [s for s in full_now if s.source == "reserve"]
+        sb_has = bool(scan.reserves_has_scrollbar)
+        sb_above = bool(scan.reserves_scroll_has_above)
+        sb_below = bool(scan.reserves_scroll_has_below)
+        sb_frac = float(scan.reserves_scroll_frac)
+
+        prev_n = sum(1 for s in self.saved_pool if s.source == "reserve")
+        self._saved_reserve_rows, merged_res = merge_reserves_rows(
+            self._saved_reserve_rows,
+            res_now,
+            scroll_frac=sb_frac,
+            prev_scroll_frac=self._last_reserves_scan_scroll_frac,
+        )
+        self._last_reserves_scan_scroll_frac = sb_frac
+        self.saved_pool = (active_now or [s for s in self.saved_pool if s.source == "army"]) + merged_res
+        self._save_prefs()
+
+        active_n = len(active_now) if active_now else sum(1 for s in self.saved_pool if s.source == "army")
+        res_n = len(merged_res)
+        if res_n != prev_n:
+            self.session_log.record(
+                "reserves_scroll_merge",
+                f"Auto-merged scrolled Reserves: {prev_n} -> {res_n} squads (scroll_frac={sb_frac:.2f})",
+                prev_reserves=prev_n,
+                total_reserves=res_n,
+                scroll_frac=round(sb_frac, 2),
+                scroll_has_below=sb_below,
+            )
+        scroll_note = " Scroll down to auto-save remaining rows!" if (sb_has and sb_below) else f" All scrolled rows saved! Hover/click a Map & press {self.hotkeys['scan']}."
+        self.status_var.set(f"Saved {active_n} Active + {res_n} Reserves.{scroll_note}")
+        self._render_all()
+        if self.overlay.visible and self.overlay.mode == "reserves_saved":
+            self.last_monitor = mon
+            self.overlay.render_reserves_saved(
+                active_n, res_n, mon,
+                hotkeys=self.hotkeys,
+                has_scrollbar=sb_has,
+                scroll_has_above=sb_above,
+                scroll_has_below=sb_below,
+            )
+
     def _clear_reserves_watch_busy(self):
         self._reserves_watch_busy = False
 
     def _on_reserves_watch_result(
         self,
         layout: tuple[float, float, int] | None,
+        scroll_dy_ref: float,
+        sb_info: tuple[bool, bool, bool, float],
         live_army: dict[int, tuple[str, int, int | None]],
         live_reserves: dict[int, tuple[str, int, int | None]],
         mon: dict[str, int],
@@ -2983,19 +3152,32 @@ class VaalBattlesApp:
             return
         if layout is not None:
             x_offset_ref, y_offset_ref, max_rows = layout
+            _sb_has, sb_above, sb_below, sb_frac = sb_info
             self._reserves_screen_open = True
             self._last_reserves_x_offset_ref = float(x_offset_ref)
             self._last_reserves_y_offset_ref = float(y_offset_ref)
             self._last_reserves_max_rows = int(max_rows)
-            live_rec = reconcile_live_reserves(self.last_loadout, live_army, live_reserves)
+            self._last_reserves_scroll_dy_ref = float(scroll_dy_ref)
+            live_rec = reconcile_live_reserves(
+                self.last_loadout,
+                live_army,
+                live_reserves,
+                scroll_has_above=sb_above,
+                scroll_has_below=sb_below,
+                scroll_frac=sb_frac,
+                saved_pool=self.saved_pool,
+            )
             sig = (
                 round(float(x_offset_ref), 1),
                 round(float(y_offset_ref), 1),
                 int(max_rows),
+                round(float(scroll_dy_ref), 1),
                 tuple(sorted(live_rec.take_reserves.items())),
                 tuple(sorted(live_rec.keep_army.items())),
                 tuple(live_rec.swap_out_army),
                 tuple(sorted(live_rec.reserve_to_army_slot.items())),
+                tuple((s.troop.id, s.count) for s in live_rec.offscreen_take_up),
+                tuple((s.troop.id, s.count) for s in live_rec.offscreen_take_down),
             )
             if sig != self._last_reserves_live_sig or not self.overlay.visible or self.overlay.mode != "reserves_highlight":
                 self._last_reserves_live_sig = sig
@@ -3009,6 +3191,7 @@ class VaalBattlesApp:
                     reserves_x_offset_ref=float(x_offset_ref),
                     reserves_y_offset_ref=float(y_offset_ref),
                     reserves_max_rows=int(max_rows),
+                    reserves_scroll_dy_ref=float(scroll_dy_ref),
                 )
                 self._update_overlay_button()
         elif self._reserves_screen_open:

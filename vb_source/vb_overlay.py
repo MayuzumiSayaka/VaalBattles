@@ -267,7 +267,9 @@ class BattlefieldOverlay:
         self._last_reserves_x_offset_ref: float = 0.0
         self._last_reserves_y_offset_ref: float = 0.0
         self._last_reserves_max_rows: int = 8
+        self._last_reserves_scroll_dy_ref: float = 0.0
         self._last_saved_counts: tuple[int, int] = (0, 0)
+        self._last_saved_scroll_flags: tuple[bool, bool, bool] = (False, False, False)
         self._last_hotkeys: dict[str, str] = {"scan": "F7", "toggle_overlay": "F8"}
         # Rotating Glow 2 state (Win32 layered windows + Tk fallback canvas items)
         self._glow_cards: list[_Win32LayeredGlowCard] = []
@@ -420,10 +422,18 @@ class BattlefieldOverlay:
                 reserves_x_offset_ref=self._last_reserves_x_offset_ref,
                 reserves_y_offset_ref=self._last_reserves_y_offset_ref,
                 reserves_max_rows=self._last_reserves_max_rows,
+                reserves_scroll_dy_ref=self._last_reserves_scroll_dy_ref,
             )
         elif self._mode == "reserves_saved":
+            sb_has, sb_up, sb_dn = self._last_saved_scroll_flags
             self.render_reserves_saved(
-                self._last_saved_counts[0], self._last_saved_counts[1], self._monitor, hotkeys=self._last_hotkeys
+                self._last_saved_counts[0],
+                self._last_saved_counts[1],
+                self._monitor,
+                hotkeys=self._last_hotkeys,
+                has_scrollbar=sb_has,
+                scroll_has_above=sb_up,
+                scroll_has_below=sb_dn,
             )
         elif self._mode == "atlas_map" and self._last_loadout is not None:
             self.render_atlas_summary(
@@ -792,6 +802,7 @@ class BattlefieldOverlay:
         reserves_x_offset_ref: float = 0.0,
         reserves_y_offset_ref: float = 0.0,
         reserves_max_rows: int = 8,
+        reserves_scroll_dy_ref: float = 0.0,
     ):
         """Highlight TAKE Reserve cards (green clockwise Glow 2), SWAP OUT Army cards (red reverse Glow 2), and ✓ CORRECT."""
         self._mode = "reserves_highlight"
@@ -800,12 +811,20 @@ class BattlefieldOverlay:
         self._last_reserves_x_offset_ref = float(reserves_x_offset_ref)
         self._last_reserves_y_offset_ref = float(reserves_y_offset_ref)
         self._last_reserves_max_rows = int(reserves_max_rows)
+        self._last_reserves_scroll_dy_ref = float(reserves_scroll_dy_ref)
         c, w, h, scale = self._begin_frame(monitor, hotkeys)
 
         army_boxes = reserves_army_boxes_for_screen(
             w, h, x_offset_ref=reserves_x_offset_ref, y_offset_ref=reserves_y_offset_ref
         )
         res_boxes = reserves_pool_boxes_for_screen(
+            w, h,
+            x_offset_ref=reserves_x_offset_ref,
+            y_offset_ref=reserves_y_offset_ref,
+            max_rows=reserves_max_rows,
+            scroll_dy_ref=reserves_scroll_dy_ref,
+        )
+        base_res_boxes = reserves_pool_boxes_for_screen(
             w, h, x_offset_ref=reserves_x_offset_ref, y_offset_ref=reserves_y_offset_ref, max_rows=reserves_max_rows
         )
 
@@ -861,10 +880,42 @@ class BattlefieldOverlay:
                 font=("Segoe UI", max(7, int(round(7.8 * scale))), "bold"),
             )
 
+        # 2b. Off-screen SCROLL UP / SCROLL DOWN hints when recommended TAKE squads are scrolled out of view!
+        if base_res_boxes:
+            panel_x0 = base_res_boxes[0][0]
+            panel_x1 = base_res_boxes[min(3, len(base_res_boxes) - 1)][2]
+            panel_cx = (panel_x0 + panel_x1) * 0.5
+            panel_y0 = base_res_boxes[0][1]
+            panel_y1 = base_res_boxes[-1][3]
+            if loadout.offscreen_take_up:
+                names = ", ".join(f"{sq.troop.name} x{sq.count}" for sq in loadout.offscreen_take_up[:2])
+                extra = f" +{len(loadout.offscreen_take_up) - 2} more" if len(loadout.offscreen_take_up) > 2 else ""
+                pill = f"\u25b2 SCROLL UP for {len(loadout.offscreen_take_up)} TAKE: {names}{extra}"
+                bh = max(13, int(round(13 * scale)))
+                by = max(bh + 6, panel_y0 - int(round(14 * scale)))
+                c.create_rectangle(panel_x0, by - bh, panel_x1, by + bh, fill="#241908", outline=_SIEGE_GOLD, width=2)
+                c.create_text(
+                    panel_cx, by, text=pill, fill="#ffe08a",
+                    font=("Segoe UI", max(8, int(round(8.5 * scale))), "bold"),
+                )
+            if loadout.offscreen_take_down:
+                names = ", ".join(f"{sq.troop.name} x{sq.count}" for sq in loadout.offscreen_take_down[:2])
+                extra = f" +{len(loadout.offscreen_take_down) - 2} more" if len(loadout.offscreen_take_down) > 2 else ""
+                pill = f"\u25bc SCROLL DOWN for {len(loadout.offscreen_take_down)} TAKE: {names}{extra}"
+                bh = max(13, int(round(13 * scale)))
+                by = min(h - bh - 6, panel_y1 + int(round(16 * scale)))
+                c.create_rectangle(panel_x0, by - bh, panel_x1, by + bh, fill="#241908", outline=_SIEGE_GOLD, width=2)
+                c.create_text(
+                    panel_cx, by, text=pill, fill="#ffe08a",
+                    font=("Segoe UI", max(8, int(round(8.5 * scale))), "bold"),
+                )
+
         # 3. Top-left floating summary HUD
         best = loadout.report.best
         mc = loadout.report.monte_carlo
         take_n = len(loadout.take_reserves)
+        off_up_n = len(loadout.offscreen_take_up)
+        off_dn_n = len(loadout.offscreen_take_down)
         swap_n = len(loadout.swap_out_army)
         if mc is not None:
             pct = mc.win_rate * 100.0
@@ -882,14 +933,20 @@ class BattlefieldOverlay:
             if saved_p > 0:
                 save_txt = f"  \u2022  Saves +{saved_p:,} Pwr (+{saved_g:,}g)"
 
-        if take_n == 0 and swap_n == 0:
+        if take_n == 0 and swap_n == 0 and off_up_n == 0 and off_dn_n == 0:
             accent = _TAKE_GREEN
             action_txt = "\u2713 ALL UNITS CORRECT! YOUR ARMY IS READY FOR BATTLE"
         else:
-            action_txt = (
-                f"TAKE {take_n} GREEN Reserve card{'s' if take_n != 1 else ''}  \u2022  "
-                f"SWAP OUT {swap_n} RED Army card{'s' if swap_n != 1 else ''}"
-            )
+            parts = []
+            if take_n > 0:
+                parts.append(f"TAKE {take_n} GREEN Reserve card{'s' if take_n != 1 else ''}")
+            if off_dn_n > 0:
+                parts.append(f"SCROLL DOWN for {off_dn_n} more")
+            if off_up_n > 0:
+                parts.append(f"SCROLL UP for {off_up_n} more")
+            if swap_n > 0:
+                parts.append(f"SWAP OUT {swap_n} RED Army card{'s' if swap_n != 1 else ''}")
+            action_txt = "  \u2022  ".join(parts)
 
         hk_scan = self._last_hotkeys.get("scan", "F7")
         hk_hide = self._last_hotkeys.get("toggle_overlay", "F8")
@@ -907,16 +964,28 @@ class BattlefieldOverlay:
         monitor: dict[str, int] | None,
         *,
         hotkeys: dict[str, str] | None = None,
+        has_scrollbar: bool = False,
+        scroll_has_above: bool = False,
+        scroll_has_below: bool = False,
     ):
-        """Show a clean confirmation banner when the player scans Reserves before picking an Atlas Map."""
+        """Show a clean confirmation banner when the player scans Reserves (with live scroll-to-scan status)."""
         self._mode = "reserves_saved"
         self._last_saved_counts = (active_count, reserve_count)
+        self._last_saved_scroll_flags = (bool(has_scrollbar), bool(scroll_has_above), bool(scroll_has_below))
         c, _w, _h, scale = self._begin_frame(monitor, hotkeys)
         hk_scan = self._last_hotkeys.get("scan", "F7")
         hk_hide = self._last_hotkeys.get("toggle_overlay", "F8")
         title_line = f"VAALBATTLES  \u2022  RESERVES SAVED  ({active_count} Active + {reserve_count} Reserves = {active_count + reserve_count} Squads)"
-        sub_line = f"Next: click any map or mission and press [{hk_scan}] to see glowing Reserve picks.   [{hk_hide}] Hide"
-        self._draw_top_hud(c, scale, title_line, sub_line, _TAKE_GREEN)
+        if has_scrollbar and scroll_has_below:
+            sub_line = f"Scroll down to auto-save remaining rows! Or click a map/mission and press [{hk_scan}].   [{hk_hide}] Hide"
+            accent = _SIEGE_GOLD
+        elif has_scrollbar:
+            sub_line = f"All scrolled rows captured! Next: hover or click a map/mission and press [{hk_scan}].   [{hk_hide}] Hide"
+            accent = _TAKE_GREEN
+        else:
+            sub_line = f"Next: hover or click any map/mission and press [{hk_scan}] to see glowing Reserve picks.   [{hk_hide}] Hide"
+            accent = _TAKE_GREEN
+        self._draw_top_hud(c, scale, title_line, sub_line, accent)
 
     # ── Mode 3: Atlas Map Node Summary Overlay (anchored beside popup anywhere on screen) ─
 
