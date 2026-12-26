@@ -74,8 +74,16 @@ CENTER_ENEMY_POWER_REF = (982.0, 920.0, 1085.0, 954.0)  # Anchored center & bott
 CENTER_POWER_BAR_REF = (812.0, 956.0, 1108.0, 976.0)    # Tug-of-war gold/red bar below power numbers
 START_BATTLE_BTN_REF = (842.0, 1006.0, 1078.0, 1072.0)  # Pre-battle START BATTLE button below power bar
 
-# When PoE2's right-hand Inventory panel (~666px at 1080p) is open, the Reserves modal shifts left by -333px!
+# Reserves modal layouts as (x_offset_ref, y_offset_ref, max_pool_rows) at 1920x1080:
+# - Endgame WORLD modal: centered (0, 0) or left-shifted (-333, 0) when Inventory is open on the right (8x4 reserves)
+# - Campaign MISSIONS modal: compact centered (-95, +245) or left-shifted (-428, +245) with Inventory open (4x4 reserves)
 RESERVES_X_OFFSETS_REF: tuple[float, ...] = (0.0, -333.0)
+RESERVES_LAYOUTS_REF: tuple[tuple[float, float, int], ...] = (
+    (0.0, 0.0, 8),
+    (-333.0, 0.0, 8),
+    (-95.0, 245.0, 4),
+    (-428.0, 245.0, 4),
+)
 INVENTORY_PANEL_REF_W = 664.0
 
 # Army Management / Reserves modal boxes (1920x1080, horizontally center-anchored, vertically scaled).
@@ -168,23 +176,28 @@ def ref_bottom_center_box_to_screen(
 
 
 def reserves_army_boxes_for_screen(
-    width: int, height: int, *, x_offset_ref: float = 0.0
+    width: int, height: int, *, x_offset_ref: float = 0.0, y_offset_ref: float = 0.0
 ) -> tuple[tuple[int, int, int, int], ...]:
-    """Return the 8 YOUR ARMY card rectangles on the Reserves modal (centered or left-shifted when Inventory is open)."""
+    """Return the 8 YOUR ARMY card rectangles on the Reserves modal (Endgame or Campaign, with or without Inventory)."""
     return tuple(
-        ref_center_box_to_screen(x0 + x_offset_ref, y0, x1 + x_offset_ref, y1, width, height)
+        ref_center_box_to_screen(
+            x0 + x_offset_ref, y0 + y_offset_ref, x1 + x_offset_ref, y1 + y_offset_ref, width, height
+        )
         for (y0, y1) in RESERVES_ARMY_ROWS_REF_Y
         for (x0, x1) in RESERVES_ARMY_COLS_REF_X
     )
 
 
 def reserves_pool_boxes_for_screen(
-    width: int, height: int, *, x_offset_ref: float = 0.0
+    width: int, height: int, *, x_offset_ref: float = 0.0, y_offset_ref: float = 0.0, max_rows: int = 8
 ) -> tuple[tuple[int, int, int, int], ...]:
-    """Return the 32 RESERVE TROOPS card rectangles (8x4) on the Reserves modal for any screen size."""
+    """Return visible RESERVE TROOPS card rectangles (8x4 Endgame or 4x4 Campaign) for any screen size."""
+    rows = RESERVES_POOL_ROWS_REF_Y[:max(1, min(len(RESERVES_POOL_ROWS_REF_Y), int(max_rows)))]
     return tuple(
-        ref_center_box_to_screen(x0 + x_offset_ref, y0, x1 + x_offset_ref, y1, width, height)
-        for (y0, y1) in RESERVES_POOL_ROWS_REF_Y
+        ref_center_box_to_screen(
+            x0 + x_offset_ref, y0 + y_offset_ref, x1 + x_offset_ref, y1 + y_offset_ref, width, height
+        )
+        for (y0, y1) in rows
         for (x0, x1) in RESERVES_POOL_COLS_REF_X
     )
 
@@ -254,6 +267,8 @@ class ScanResult:
     army_boxes: tuple[tuple[int, int, int, int], ...] = ()
     reserve_boxes: tuple[tuple[int, int, int, int], ...] = ()
     reserves_x_offset_ref: float = 0.0
+    reserves_y_offset_ref: float = 0.0
+    reserves_max_rows: int = 8
     atlas_boxes: tuple[tuple[int, int, int, int], ...] = ()
     atlas_origin: tuple[float, float] | None = None
     atlas_dy_ref: float = 0.0
@@ -1171,48 +1186,64 @@ class BattlefieldScanner:
         txt = self._ocr.read_text(crop).lower()
         return "invent" in txt
 
-    def detect_reserves_offset_fast(self, frame_bgr: np.ndarray) -> float | None:
-        """Ultra-fast (~15ms, zero OCR) Reserves detector supporting both centered and Inventory-open layouts.
+    def detect_reserves_layout_fast(self, frame_bgr: np.ndarray) -> tuple[float, float, int] | None:
+        """Ultra-fast (~20ms, zero OCR) Reserves detector supporting Endgame & Campaign, with or without Inventory.
 
-        Returns `0.0` (Inventory closed), `-333.0` (Inventory open on right), or `None` if Reserves is closed.
+        Returns `(x_offset_ref, y_offset_ref, max_pool_rows)` or `None` if Reserves is closed.
         """
         if frame_bgr is None or frame_bgr.size == 0:
             return None
         h, w = frame_bgr.shape[:2]
-        for x_off in RESERVES_X_OFFSETS_REF:
-            army_boxes = reserves_army_boxes_for_screen(w, h, x_offset_ref=x_off)
-            res_boxes = reserves_pool_boxes_for_screen(w, h, x_offset_ref=x_off)
-            hits = 0
-            for box in res_boxes[:12] + army_boxes[:4]:
+        for x_off, y_off, max_rows in RESERVES_LAYOUTS_REF:
+            army_boxes = reserves_army_boxes_for_screen(w, h, x_offset_ref=x_off, y_offset_ref=y_off)
+            res_boxes = reserves_pool_boxes_for_screen(w, h, x_offset_ref=x_off, y_offset_ref=y_off, max_rows=max_rows)
+            army_hits = 0
+            res_hits = 0
+            for box in army_boxes[:4]:
                 fname, score = self._match_card_cell(frame_bgr, box)
                 if fname and score >= 0.58:
-                    hits += 1
-                    if hits >= 2:
-                        return x_off
+                    army_hits += 1
+            for box in res_boxes[:min(12, len(res_boxes))]:
+                fname, score = self._match_card_cell(frame_bgr, box)
+                if fname and score >= 0.58:
+                    res_hits += 1
+                    if res_hits >= 2:
+                        return (x_off, y_off, max_rows)
+            if (army_hits >= 1 and res_hits >= 1) or army_hits >= 3:
+                return (x_off, y_off, max_rows)
         return None
 
+    def detect_reserves_offset_fast(self, frame_bgr: np.ndarray) -> float | None:
+        """Return horizontal offset (`0.0`, `-333.0`, `-95.0`, `-428.0`) if Reserves is open, else `None`."""
+        layout = self.detect_reserves_layout_fast(frame_bgr)
+        return layout[0] if layout is not None else None
+
     def is_reserves_screen_fast(self, frame_bgr: np.ndarray) -> bool:
-        """Ultra-fast (~15ms, zero OCR) check whether PoE2's Reserves modal is currently open."""
-        return self.detect_reserves_offset_fast(frame_bgr) is not None
+        """Ultra-fast (~20ms, zero OCR) check whether PoE2's Reserves modal is currently open."""
+        return self.detect_reserves_layout_fast(frame_bgr) is not None
 
     def scan_reserves_live_slots(
         self,
         frame_bgr: np.ndarray,
         *,
         target_squads: Sequence[Squad] = (),
-    ) -> tuple[float | None, dict[int, tuple[str, int, int | None]], dict[int, tuple[str, int, int | None]]]:
-        """Fast (~25ms) live scan of YOUR ARMY (8) and RESERVE TROOPS (32) slots for real-time swap detection.
+    ) -> tuple[
+        tuple[float, float, int] | None,
+        dict[int, tuple[str, int, int | None]],
+        dict[int, tuple[str, int, int | None]],
+    ]:
+        """Fast (~25ms) live scan of YOUR ARMY (8) and visible RESERVE TROOPS slots for real-time swap detection.
 
-        Returns `(x_offset_ref, live_army, live_reserves)` where each slot entry is `(portrait_medium, tier, count_or_None)`.
-        Only reads card counts when multiple cards share the same `(portrait_medium, tier)` as a target squad.
+        Returns `(layout, live_army, live_reserves)` where `layout = (x_off, y_off, max_rows)` or `None`.
         """
-        x_off = self.detect_reserves_offset_fast(frame_bgr)
-        if x_off is None:
+        layout = self.detect_reserves_layout_fast(frame_bgr)
+        if layout is None:
             return None, {}, {}
+        x_off, y_off, max_rows = layout
         h, w = frame_bgr.shape[:2]
         scale = h / REFERENCE_H
-        army_boxes = reserves_army_boxes_for_screen(w, h, x_offset_ref=x_off)
-        res_boxes = reserves_pool_boxes_for_screen(w, h, x_offset_ref=x_off)
+        army_boxes = reserves_army_boxes_for_screen(w, h, x_offset_ref=x_off, y_offset_ref=y_off)
+        res_boxes = reserves_pool_boxes_for_screen(w, h, x_offset_ref=x_off, y_offset_ref=y_off, max_rows=max_rows)
 
         raw_army: dict[int, tuple[str, int, tuple[int, int, int, int]]] = {}
         raw_res: dict[int, tuple[str, int, tuple[int, int, int, int]]] = {}
@@ -1244,20 +1275,20 @@ class BattlefieldScanner:
             cnt = self._read_card_count(frame_bgr, box, scale) if (fname, tier) in dup_keys else None
             live_res[idx] = (fname, tier, cnt)
 
-        return x_off, live_army, live_res
+        return layout, live_army, live_res
 
     def _scan_reserves_screen(self, frame_bgr: np.ndarray, scale: float) -> ScanResult | None:
-        """Detect and scan the Army Management / Reserves screen (centered OR left-shifted with Inventory open)."""
+        """Detect and scan the Reserves screen (Endgame WORLD or Campaign MISSIONS, with or without Inventory)."""
         h, w = frame_bgr.shape[:2]
 
-        matched_offset: float | None = None
+        matched_layout: tuple[float, float, int] | None = None
         army_boxes: tuple[tuple[int, int, int, int], ...] = ()
         reserve_boxes: tuple[tuple[int, int, int, int], ...] = ()
         probe_cache: dict[tuple[str, int], tuple[str | None, float]] = {}
 
-        for x_off in RESERVES_X_OFFSETS_REF:
-            cand_army = reserves_army_boxes_for_screen(w, h, x_offset_ref=x_off)
-            cand_res = reserves_pool_boxes_for_screen(w, h, x_offset_ref=x_off)
+        for x_off, y_off, max_rows in RESERVES_LAYOUTS_REF:
+            cand_army = reserves_army_boxes_for_screen(w, h, x_offset_ref=x_off, y_offset_ref=y_off)
+            cand_res = reserves_pool_boxes_for_screen(w, h, x_offset_ref=x_off, y_offset_ref=y_off, max_rows=max_rows)
             cand_cache: dict[tuple[str, int], tuple[str | None, float]] = {}
             army_hits = 0
             res_hits = 0
@@ -1272,14 +1303,15 @@ class BattlefieldScanner:
                 if m[0] and m[1] >= 0.58:
                     res_hits += 1
             if res_hits >= 2 or (army_hits >= 1 and res_hits >= 1) or army_hits >= 3:
-                matched_offset = x_off
+                matched_layout = (x_off, y_off, max_rows)
                 army_boxes = cand_army
                 reserve_boxes = cand_res
                 probe_cache = cand_cache
                 break
 
-        if matched_offset is None:
+        if matched_layout is None:
             return None
+        matched_x_off, matched_y_off, matched_max_rows = matched_layout
 
         roster_slots: dict[int, DetectedSlot] = {}
         reserve_slots: dict[int, DetectedSlot] = {}
@@ -1329,10 +1361,10 @@ class BattlefieldScanner:
             return None
 
         pwr_box = ref_center_box_to_screen(
-            RESERVES_ARMY_POWER_REF[0] + matched_offset,
-            RESERVES_ARMY_POWER_REF[1],
-            RESERVES_ARMY_POWER_REF[2] + matched_offset,
-            RESERVES_ARMY_POWER_REF[3],
+            RESERVES_ARMY_POWER_REF[0] + matched_x_off,
+            RESERVES_ARMY_POWER_REF[1] + matched_y_off,
+            RESERVES_ARMY_POWER_REF[2] + matched_x_off,
+            RESERVES_ARMY_POWER_REF[3] + matched_y_off,
             w,
             h,
         )
@@ -1361,7 +1393,9 @@ class BattlefieldScanner:
             roster_centers=tuple(((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5) for b in army_boxes),
             army_boxes=army_boxes,
             reserve_boxes=reserve_boxes,
-            reserves_x_offset_ref=matched_offset,
+            reserves_x_offset_ref=matched_x_off,
+            reserves_y_offset_ref=matched_y_off,
+            reserves_max_rows=matched_max_rows,
             roster_total_power=army_total_power,
             warnings=warnings,
         )

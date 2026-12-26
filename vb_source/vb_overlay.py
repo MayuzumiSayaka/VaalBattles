@@ -265,6 +265,8 @@ class BattlefieldOverlay:
         self._last_live_update: LiveBattleUpdate | None = None
         self._last_pool: list[Squad] = []
         self._last_reserves_x_offset_ref: float = 0.0
+        self._last_reserves_y_offset_ref: float = 0.0
+        self._last_reserves_max_rows: int = 8
         self._last_saved_counts: tuple[int, int] = (0, 0)
         self._last_hotkeys: dict[str, str] = {"scan": "F7", "toggle_overlay": "F8"}
         # Rotating Glow 2 state (Win32 layered windows + Tk fallback canvas items)
@@ -416,6 +418,8 @@ class BattlefieldOverlay:
                 self._monitor,
                 hotkeys=self._last_hotkeys,
                 reserves_x_offset_ref=self._last_reserves_x_offset_ref,
+                reserves_y_offset_ref=self._last_reserves_y_offset_ref,
+                reserves_max_rows=self._last_reserves_max_rows,
             )
         elif self._mode == "reserves_saved":
             self.render_reserves_saved(
@@ -786,16 +790,24 @@ class BattlefieldOverlay:
         *,
         hotkeys: dict[str, str] | None = None,
         reserves_x_offset_ref: float = 0.0,
+        reserves_y_offset_ref: float = 0.0,
+        reserves_max_rows: int = 8,
     ):
         """Highlight TAKE Reserve cards (green clockwise Glow 2), SWAP OUT Army cards (red reverse Glow 2), and ✓ CORRECT."""
         self._mode = "reserves_highlight"
         self._last_loadout = loadout
         self._last_pool = list(pool)
         self._last_reserves_x_offset_ref = float(reserves_x_offset_ref)
+        self._last_reserves_y_offset_ref = float(reserves_y_offset_ref)
+        self._last_reserves_max_rows = int(reserves_max_rows)
         c, w, h, scale = self._begin_frame(monitor, hotkeys)
 
-        army_boxes = reserves_army_boxes_for_screen(w, h, x_offset_ref=reserves_x_offset_ref)
-        res_boxes = reserves_pool_boxes_for_screen(w, h, x_offset_ref=reserves_x_offset_ref)
+        army_boxes = reserves_army_boxes_for_screen(
+            w, h, x_offset_ref=reserves_x_offset_ref, y_offset_ref=reserves_y_offset_ref
+        )
+        res_boxes = reserves_pool_boxes_for_screen(
+            w, h, x_offset_ref=reserves_x_offset_ref, y_offset_ref=reserves_y_offset_ref, max_rows=reserves_max_rows
+        )
 
         # 1. Highlight RESERVE TROOPS cards to TAKE with forward-rotating green VaalAuras Glow 2!
         for res_idx, target_slot in sorted(loadout.take_reserves.items()):

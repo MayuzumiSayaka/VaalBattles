@@ -695,6 +695,8 @@ class VaalBattlesApp:
         self._reserves_screen_open = False
         self._last_reserves_poll_ts = 0.0
         self._last_reserves_x_offset_ref = 0.0
+        self._last_reserves_y_offset_ref = 0.0
+        self._last_reserves_max_rows = 8
         self._last_reserves_live_sig: tuple | None = None
         self._watch_live_battle = False
         self._live_battle_active = False
@@ -1486,6 +1488,8 @@ class VaalBattlesApp:
         if scan.screen_type == "reserves":
             self._disarm_live_battle(clear_update=True)
             self._last_reserves_x_offset_ref = float(getattr(scan, "reserves_x_offset_ref", 0.0))
+            self._last_reserves_y_offset_ref = float(getattr(scan, "reserves_y_offset_ref", 0.0))
+            self._last_reserves_max_rows = int(getattr(scan, "reserves_max_rows", 8))
             self._last_reserves_live_sig = None
             self.saved_pool = scan.full_pool_squads()
             self._save_prefs()
@@ -1667,6 +1671,8 @@ class VaalBattlesApp:
                 self.overlay.render_reserves_highlight(
                     rec, pool, mon, hotkeys=self.hotkeys,
                     reserves_x_offset_ref=self._last_reserves_x_offset_ref,
+                    reserves_y_offset_ref=self._last_reserves_y_offset_ref,
+                    reserves_max_rows=self._last_reserves_max_rows,
                 )
             else:
                 self.overlay.render_atlas_summary(
@@ -1691,6 +1697,8 @@ class VaalBattlesApp:
         self.overlay.render_reserves_highlight(
             self.last_loadout, self.saved_pool, mon, hotkeys=self.hotkeys,
             reserves_x_offset_ref=self._last_reserves_x_offset_ref,
+            reserves_y_offset_ref=self._last_reserves_y_offset_ref,
+            reserves_max_rows=self._last_reserves_max_rows,
         )
         self._update_overlay_button()
 
@@ -1797,6 +1805,8 @@ class VaalBattlesApp:
                     self.overlay.render_reserves_highlight(
             self.last_loadout, self.saved_pool, mon, hotkeys=self.hotkeys,
             reserves_x_offset_ref=self._last_reserves_x_offset_ref,
+            reserves_y_offset_ref=self._last_reserves_y_offset_ref,
+            reserves_max_rows=self._last_reserves_max_rows,
         )
                 else:
                     self.overlay.render_atlas_summary(
@@ -2499,10 +2509,10 @@ class VaalBattlesApp:
                 def _poll_reserves():
                     try:
                         frame, mon = capture_game_frame()
-                        x_off, live_army, live_res = self.scanner.scan_reserves_live_slots(
+                        layout, live_army, live_res = self.scanner.scan_reserves_live_slots(
                             frame, target_squads=target_sqs
                         )
-                        self._ui_queue.put(lambda: self._on_reserves_watch_result(x_off, live_army, live_res, mon))
+                        self._ui_queue.put(lambda: self._on_reserves_watch_result(layout, live_army, live_res, mon))
                     except Exception:
                         self._ui_queue.put(self._clear_reserves_watch_busy)
 
@@ -2566,7 +2576,7 @@ class VaalBattlesApp:
 
     def _on_reserves_watch_result(
         self,
-        x_offset_ref: float | None,
+        layout: tuple[float, float, int] | None,
         live_army: dict[int, tuple[str, int, int | None]],
         live_reserves: dict[int, tuple[str, int, int | None]],
         mon: dict[str, int],
@@ -2574,12 +2584,17 @@ class VaalBattlesApp:
         self._reserves_watch_busy = False
         if not self._watch_reserves_overlay or self.last_loadout is None:
             return
-        if x_offset_ref is not None:
+        if layout is not None:
+            x_offset_ref, y_offset_ref, max_rows = layout
             self._reserves_screen_open = True
             self._last_reserves_x_offset_ref = float(x_offset_ref)
+            self._last_reserves_y_offset_ref = float(y_offset_ref)
+            self._last_reserves_max_rows = int(max_rows)
             live_rec = reconcile_live_reserves(self.last_loadout, live_army, live_reserves)
             sig = (
                 round(float(x_offset_ref), 1),
+                round(float(y_offset_ref), 1),
+                int(max_rows),
                 tuple(sorted(live_rec.take_reserves.items())),
                 tuple(sorted(live_rec.keep_army.items())),
                 tuple(live_rec.swap_out_army),
@@ -2595,6 +2610,8 @@ class VaalBattlesApp:
                     mon,
                     hotkeys=self.hotkeys,
                     reserves_x_offset_ref=float(x_offset_ref),
+                    reserves_y_offset_ref=float(y_offset_ref),
+                    reserves_max_rows=int(max_rows),
                 )
                 self._update_overlay_button()
         elif self._reserves_screen_open:
