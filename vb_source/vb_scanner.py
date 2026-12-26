@@ -1983,7 +1983,7 @@ class BattlefieldScanner:
         """Detect whether the Atlas/Campaign Map Node popup lists 'Required: Siege Weapon' (red X or green check)."""
         h, w = frame_bgr.shape[:2]
         # Campaign MISSIONS renders 'Required:' at oy+180..215 and 'Siege Weapon' at oy+242..282 (Endgame: oy+186..222).
-        y_bands = ((240.0, 286.0), (210.0, 250.0)) if is_campaign else ((186.0, 224.0),)
+        y_bands = [(240.0, 286.0), (210.0, 250.0)] if is_campaign else [(186.0, 224.0)]
         x0_ref = 110.0 if is_campaign else 138.0
         x1_ref = 350.0 if is_campaign else 265.0
         for yb0, yb1 in y_bands:
