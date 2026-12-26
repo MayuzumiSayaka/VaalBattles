@@ -967,6 +967,7 @@ class VaalBattlesApp:
         self._last_live_poll_ts = 0.0
         self._live_miss_polls = 0
         self._live_start_streak = 0
+        self._live_saw_prep = False
         self._live_p_init = 0
         self._live_e_init = 0
         self._live_p_cap = 0
@@ -1499,6 +1500,7 @@ class VaalBattlesApp:
         self._live_battle_active = False
         self._live_miss_polls = 0
         self._live_start_streak = 0
+        self._live_saw_prep = False
         self._live_p_init = 0
         self._live_e_init = 0
         self._live_p_cap = 0
@@ -2217,17 +2219,19 @@ class VaalBattlesApp:
             self._overlay_manual_pin = show_overlay and not is_poe2_in_foreground()
             self.overlay.render(report, self.last_scan, mon, hotkeys=self.hotkeys)
             self._update_overlay_button()
-            # Arm dynamic Live Battle Win % watcher once a live Battlefield scan is solved
+            # Arm Battlefield combat watcher on every live Battlefield scan so battle-planning clutter
+            # (F1-F4, B1-B4, arrows, gate) always clears the moment START BATTLE disappears!
             if (
                 self.last_scan is not None
                 and self.last_scan.screen_type == "battlefield"
-                and bool(self.live_battle_var.get())
                 and any(report.best.player_grid)
                 and any(report.best.enemy_grid)
             ):
                 self._watch_live_battle = True
                 self._live_battle_active = False
                 self._live_miss_polls = 0
+                self._live_start_streak = 0
+                self._live_saw_prep = False
                 self._live_metric = "power"
                 self._live_e_init = int(self.last_scan.enemy_total_power or report.best.enemy_initial_power or 0)
                 self._live_p_init = int(self.last_scan.player_deployed_power or 0)
@@ -3017,15 +3021,15 @@ class VaalBattlesApp:
 
                 threading.Thread(target=_poll_reserves_scroll_scan, daemon=True, name="vb-reserves-scroll").start()
 
-            # Dynamic Live In-Battle Win Probability tracker: polls remaining You vs Enemy power
-            # ONLY once START BATTLE disappears and combat genuinely starts!
+            # Dynamic Live In-Battle watcher: polls fast (0.50s) during prep so F1-F4/B1-B4 planning clutter
+            # disappears as soon as START BATTLE vanishes, then tracks live Win % every 0.90s during combat.
+            live_interval = 0.90 if getattr(self, "_live_battle_active", False) else 0.50
             if (
                 getattr(self, "_watch_live_battle", False)
-                and bool(self.live_battle_var.get())
                 and self.last_report is not None
                 and not self._busy
                 and not self._live_watch_busy
-                and (now_ts - self._last_live_poll_ts) >= 0.90
+                and (now_ts - self._last_live_poll_ts) >= live_interval
                 and is_poe2_in_foreground()
             ):
                 self._last_live_poll_ts = now_ts
@@ -3204,6 +3208,83 @@ class VaalBattlesApp:
     def _clear_live_watch_busy(self):
         self._live_watch_busy = False
 
+    def _enter_live_battle(
+        self,
+        mon: dict[str, int],
+        *,
+        metric: str,
+        p_init: int,
+        e_init: int,
+        p_now: int,
+        e_now: int,
+    ):
+        """Transition out of Battlefield planning (hiding F1-F4 / B1-B4 clutter) into Live Battle mode."""
+        self._live_metric = metric
+        self._live_p_init = max(1, int(p_init))
+        self._live_e_init = max(1, int(e_init))
+        self._live_p_last = max(0, min(self._live_p_init, int(p_now)))
+        self._live_e_last = max(0, min(self._live_e_init, int(e_now)))
+        self._live_battle_active = True
+        self._live_miss_polls = 0
+
+        slog = getattr(self, "session_log", None)
+        if slog is not None:
+            slog.mark_live_battle_start(metric=self._live_metric, p_init=self._live_p_init, e_init=self._live_e_init)
+            slog.record(
+                "live_battle_start",
+                f"Live combat started ({self._live_metric}: {self._live_p_init:,} vs {self._live_e_init:,})",
+                metric=self._live_metric, p_init=self._live_p_init, e_init=self._live_e_init,
+            )
+
+        live_var = getattr(self, "live_battle_var", None)
+        show_live_hud = True if live_var is None else bool(live_var.get())
+        if not show_live_hud:
+            # User disabled Live Battle Win %, so simply clear all F1-F4 / B1-B4 planning graphics!
+            self._watch_live_battle = False
+            ov = getattr(self, "overlay", None)
+            if ov is not None and getattr(ov, "visible", False) and getattr(ov, "mode", None) == "battlefield":
+                ov.hide()
+                if hasattr(self, "_update_overlay_button"):
+                    self._update_overlay_button()
+            return
+
+        # Immediately replace the F1-F4 / B1-B4 planning overlay with the compact Live Battle Win % HUD
+        # (zero delay waiting for the async MC sim thread!).
+        ov = getattr(self, "overlay", None)
+        if ov is not None and self.last_report is not None:
+            mc = getattr(self.last_report, "monte_carlo", None)
+            init_wr = float(mc.win_rate) if mc is not None else (1.0 if self.last_report.best.victory else 0.0)
+            init_ci = float(mc.ci99_half_width) if mc is not None else 0.0
+            init_focus_slot = int(mc.focus_slot) if mc is not None else -1
+            init_focus_name = str(mc.focus_troop_name) if mc is not None else ""
+            init_focus_share = float(mc.focus_kill_share) if mc is not None else 0.0
+            init_upd = LiveBattleUpdate(
+                player_power_now=self._live_p_last,
+                player_power_init=self._live_p_init,
+                enemy_power_now=self._live_e_last,
+                enemy_power_init=self._live_e_init,
+                player_pct=self._live_p_last / float(self._live_p_init),
+                enemy_pct=self._live_e_last / float(self._live_e_init),
+                win_rate=init_wr,
+                ci99_half_width=init_ci,
+                focus_slot=init_focus_slot,
+                focus_troop_name=init_focus_name,
+                focus_kill_share=init_focus_share,
+                status="fighting",
+                simulations=int(mc.simulations) if mc is not None else 0,
+            )
+            self.last_live_update = init_upd
+            self.last_monitor = mon
+            self._overlay_manual_pin = False
+            ov.render_live_battle(init_upd, mon, hotkeys=getattr(self, "hotkeys", None))
+            if hasattr(self, "_update_overlay_button"):
+                self._update_overlay_button()
+            if hasattr(self, "_render_outcome_banner"):
+                self._render_outcome_banner()
+
+        if self._live_p_last < self._live_p_init or self._live_e_last < self._live_e_init:
+            self._run_live_battle_sim(mon)
+
     def _on_live_poll_result(
         self,
         hud_present: bool,
@@ -3217,9 +3298,29 @@ class VaalBattlesApp:
             return
 
         if not hud_present and not in_prep:
+            # If we already saw START BATTLE with deployed troops and both vanished, combat just began!
+            if (
+                not self._live_battle_active
+                and getattr(self, "_live_saw_prep", False)
+                and self._live_p_init > 0
+                and self._live_e_init > 0
+            ):
+                self._live_start_streak += 1
+                if self._live_start_streak >= 2:
+                    self._enter_live_battle(
+                        mon,
+                        metric=self._live_metric,
+                        p_init=self._live_p_init,
+                        e_init=self._live_e_init,
+                        p_now=self._live_p_init,
+                        e_now=self._live_e_init,
+                    )
+                return
+
             self._live_start_streak = 0
             self._live_miss_polls += 1
-            if self._live_miss_polls >= 3:
+            miss_limit = 5 if self._live_battle_active else 3
+            if self._live_miss_polls >= miss_limit:
                 was_active = self._live_battle_active
                 slog = getattr(self, "session_log", None)
                 if was_active and slog is not None:
@@ -3232,10 +3333,12 @@ class VaalBattlesApp:
                         )
                         self._save_prefs()
                 self._disarm_live_battle(clear_update=True)
-                if was_active and self.overlay.visible and self.overlay.mode == "live_battle":
-                    self.overlay.hide()
-                    self._update_overlay_button()
-                if was_active:
+                ov = getattr(self, "overlay", None)
+                if ov is not None and getattr(ov, "visible", False) and getattr(ov, "mode", None) in ("live_battle", "battlefield"):
+                    ov.hide()
+                    if hasattr(self, "_update_overlay_button"):
+                        self._update_overlay_button()
+                if was_active and hasattr(self, "_render_outcome_banner"):
                     self._render_outcome_banner()
             return
 
@@ -3254,6 +3357,7 @@ class VaalBattlesApp:
 
             # Never enter live battle while the pre-battle START BATTLE button is still on screen!
             if in_prep:
+                self._live_saw_prep = True
                 self._live_start_streak = 0
                 return
 
@@ -3275,48 +3379,35 @@ class VaalBattlesApp:
             if switched_to_troops:
                 self._live_start_streak += 1
                 if self._live_start_streak >= 2:
-                    self._live_metric = "troops"
-                    self._live_p_init = max(init_p_troops, int(p_val))
-                    self._live_e_init = max(init_e_troops, int(e_val))
-                    self._live_p_last = int(p_val)
-                    self._live_e_last = int(e_val)
-                    self._live_battle_active = True
-                    slog = getattr(self, "session_log", None)
-                    if slog is not None:
-                        slog.mark_live_battle_start(
-                            metric=self._live_metric, p_init=self._live_p_init, e_init=self._live_e_init
-                        )
-                        slog.record(
-                            "live_battle_start",
-                            f"Live combat started (troops: {self._live_p_init:,} vs {self._live_e_init:,})",
-                            metric=self._live_metric, p_init=self._live_p_init, e_init=self._live_e_init,
-                        )
-                    self._run_live_battle_sim(mon)
+                    self._enter_live_battle(
+                        mon,
+                        metric="troops",
+                        p_init=max(init_p_troops, int(p_val)),
+                        e_init=max(init_e_troops, int(e_val)),
+                        p_now=int(p_val),
+                        e_now=int(e_val),
+                    )
                 return
 
-            # Check Case B: Army Power bar actively depletes after START BATTLE disappears (p_val must be > 0!)
+            # Check Case B: START BATTLE button disappeared after prep with troops deployed (even before first casualty!)
+            # OR Army Power bar actively depletes after START BATTLE disappears.
             p_ok = p_val is not None and (0 < p_val <= int(max(1, self._live_p_init) * 1.15))
             e_ok = e_val is None or (0 <= e_val <= int(max(1, self._live_e_init) * 1.15))
             if p_ok and e_ok:
                 p_dropped = p_val < int(self._live_p_init * 0.99)
                 e_dropped = e_val is not None and e_val < int(self._live_e_init * 0.99)
-                if p_dropped or e_dropped:
+                prep_ended = bool(getattr(self, "_live_saw_prep", False))
+                if prep_ended or p_dropped or e_dropped:
                     self._live_start_streak += 1
                     if self._live_start_streak >= 2:
-                        self._live_battle_active = True
-                        self._live_p_last = min(self._live_p_init, p_val)
-                        self._live_e_last = min(self._live_e_init, e_val if e_val is not None else self._live_e_init)
-                        slog = getattr(self, "session_log", None)
-                        if slog is not None:
-                            slog.mark_live_battle_start(
-                                metric=self._live_metric, p_init=self._live_p_init, e_init=self._live_e_init
-                            )
-                            slog.record(
-                                "live_battle_start",
-                                f"Live combat started (power: {self._live_p_init:,} vs {self._live_e_init:,})",
-                                metric=self._live_metric, p_init=self._live_p_init, e_init=self._live_e_init,
-                            )
-                        self._run_live_battle_sim(mon)
+                        self._enter_live_battle(
+                            mon,
+                            metric=self._live_metric,
+                            p_init=self._live_p_init,
+                            e_init=self._live_e_init,
+                            p_now=min(self._live_p_init, p_val),
+                            e_now=min(self._live_e_init, e_val if e_val is not None else self._live_e_init),
+                        )
                     return
             self._live_start_streak = 0
             return
