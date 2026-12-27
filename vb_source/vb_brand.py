@@ -261,6 +261,14 @@ class EyeAnimationController:
         except Exception:
             return False
 
+    def _viewable(self) -> bool:
+        if not self._alive():
+            return False
+        try:
+            return bool(self._widget.winfo_viewable())
+        except Exception:
+            return True
+
     def _emit(self, dx: int, dy: int, blink: float = 0.0):
         quantized = (int(dx), int(dy), round(max(0.0, min(1.0, float(blink))), 2))
         if quantized == self._last_rendered or not self._alive():
@@ -303,7 +311,7 @@ class EyeAnimationController:
         self._blink_job = None
         if not self._alive():
             return
-        if self._mode == "idle":
+        if self._mode == "idle" and self._viewable():
             self.trigger_blink()
         self._schedule_next_blink()
 
@@ -311,7 +319,7 @@ class EyeAnimationController:
         self._twitch_job = None
         if not self._alive():
             return
-        if self._mode == "idle":
+        if self._mode == "idle" and self._viewable():
             self.trigger_twitch_lock()
         self._schedule_next_twitch()
 
@@ -365,6 +373,9 @@ class EyeAnimationController:
     def _tick(self, now: float | None = None):
         self._anim_job = None
         if not self._alive():
+            return
+        if not self._viewable():
+            self._mode = "idle"
             return
         t = time.perf_counter() if now is None else now
         elapsed = max(0.0, t - self._phase_started)

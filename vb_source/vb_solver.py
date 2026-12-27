@@ -1105,6 +1105,25 @@ _MC_BACK_ORDERS = np.array(
 )
 
 
+_MC_POOL: ThreadPoolExecutor | None = None
+
+
+def _mc_pool_init():
+    try:
+        from vb_win32 import lower_current_thread_priority
+        lower_current_thread_priority()
+    except Exception:
+        pass
+
+
+def _get_mc_pool() -> ThreadPoolExecutor:
+    global _MC_POOL
+    if _MC_POOL is None:
+        n_workers = max(1, min(4, (os.cpu_count() or 4) // 2))
+        _MC_POOL = ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="vb-mc", initializer=_mc_pool_init)
+    return _MC_POOL
+
+
 def _mc_chunk_worker(
     m: int,
     seed: int,
@@ -1186,17 +1205,26 @@ def _mc_chunk_worker(
     e_kill_cnt = np.zeros((m, NUM_SLOTS), dtype=np.float32)
     has_any_daze = bool(p_daze_close.any() or p_daze_dist.any() or e_daze_close.any() or e_daze_dist.any())
 
+    # Pre-allocate per-tick scratch buffers once per chunk to eliminate hundreds of temporary arrays
+    dmg_e = np.empty((m, NUM_SLOTS), dtype=np.float32)
+    dmg_p = np.empty((m, NUM_SLOTS), dtype=np.float32)
+    p_alive = np.empty((m, NUM_SLOTS), dtype=bool)
+    e_alive = np.empty((m, NUM_SLOTS), dtype=bool)
+    dazer_p = np.empty(m, dtype=np.float32) if has_any_daze else None
+    inv_p_init_hp = (1.0 / np.maximum(1.0, p_init_hp)).astype(np.float32) if has_any_daze else None
+    inv_e_init_hp = (1.0 / np.maximum(1.0, e_init_hp)).astype(np.float32) if has_any_daze else None
+
     dt = np.float32(1.0)
     max_ticks = 52
     for tick in range(1, max_ticks + 1):
         sim_t = float(tick)
-        p_alive = p_hp > 0.0
-        e_alive = e_hp > 0.0
+        np.greater(p_hp, 0.0, out=p_alive)
+        np.greater(e_hp, 0.0, out=e_alive)
         if not (p_alive.any(axis=1) & e_alive.any(axis=1)).any():
             break
 
-        dmg_e = np.zeros((m, NUM_SLOTS), dtype=np.float32)
-        dmg_p = np.zeros((m, NUM_SLOTS), dtype=np.float32)
+        dmg_e.fill(0.0)
+        dmg_p.fill(0.0)
 
         # Player attacks
         for s in p_active_slots:
@@ -1211,17 +1239,17 @@ def _mc_chunk_worker(
             d_factor = np.float32(1.0)
             if has_any_daze and not p_unstop[s]:
                 col = s & 3
-                dazer_p = np.zeros(m, dtype=np.float32)
+                dazer_p.fill(0.0)
                 if s < NUM_COLS:
                     if e_daze_close[col]:
-                        dazer_p += np.where(e_alive[:, col], (e_hp[:, col] / np.maximum(1.0, e_init_hp[:, col])) * e_init_pwr[col], 0.0)
+                        dazer_p += np.where(e_alive[:, col], e_hp[:, col] * inv_e_init_hp[:, col] * e_init_pwr[col], 0.0)
                 else:
                     for os_i in (col, NUM_COLS + col):
                         if e_daze_dist[os_i]:
-                            dazer_p += np.where(e_alive[:, os_i], (e_hp[:, os_i] / np.maximum(1.0, e_init_hp[:, os_i])) * e_init_pwr[os_i], 0.0)
+                            dazer_p += np.where(e_alive[:, os_i], e_hp[:, os_i] * inv_e_init_hp[:, os_i] * e_init_pwr[os_i], 0.0)
                 if dazer_p.any():
-                    own_p = np.maximum(1.0, (p_hp[:, s] / max(1.0, float(p_init_hp[s]))) * p_init_pwr[s])
-                    d_factor = np.maximum(0.0, 1.0 - np.minimum(1.0, (dazer_p / own_p) / 0.25))
+                    own_p = np.maximum(1.0, p_hp[:, s] * inv_p_init_hp[s] * p_init_pwr[s])
+                    d_factor = np.maximum(0.0, 1.0 - np.minimum(1.0, (dazer_p / own_p) * np.float32(4.0)))
             dealt = np.where(has_t, p_hp[:, s] * p_dps_rate[:, s] * p_mult[s, t_slot] * e_dr[rows, t_slot] * d_factor * dt, 0.0)
             dmg_e[rows, t_slot] += dealt
 
@@ -1238,17 +1266,17 @@ def _mc_chunk_worker(
             d_factor = np.float32(1.0)
             if has_any_daze:
                 col = s & 3
-                dazer_p = np.zeros(m, dtype=np.float32)
+                dazer_p.fill(0.0)
                 if s < NUM_COLS:
                     if p_daze_close[col]:
-                        dazer_p += np.where(p_alive[:, col], (p_hp[:, col] / max(1.0, float(p_init_hp[col]))) * p_init_pwr[col], 0.0)
+                        dazer_p += np.where(p_alive[:, col], p_hp[:, col] * inv_p_init_hp[col] * p_init_pwr[col], 0.0)
                 else:
                     for os_i in (col, NUM_COLS + col):
                         if p_daze_dist[os_i]:
-                            dazer_p += np.where(p_alive[:, os_i], (p_hp[:, os_i] / max(1.0, float(p_init_hp[os_i]))) * p_init_pwr[os_i], 0.0)
+                            dazer_p += np.where(p_alive[:, os_i], p_hp[:, os_i] * inv_p_init_hp[os_i] * p_init_pwr[os_i], 0.0)
                 if dazer_p.any():
-                    own_p = np.maximum(1.0, (e_hp[:, s] / np.maximum(1.0, e_init_hp[:, s])) * e_init_pwr[s])
-                    raw_df = np.maximum(0.0, 1.0 - np.minimum(1.0, (dazer_p / own_p) / 0.25))
+                    own_p = np.maximum(1.0, e_hp[:, s] * inv_e_init_hp[:, s] * e_init_pwr[s])
+                    raw_df = np.maximum(0.0, 1.0 - np.minimum(1.0, (dazer_p / own_p) * np.float32(4.0)))
                     d_factor = np.where(e_unstop_run[:, s], 1.0, raw_df)
             dealt = np.where(has_t, e_hp[:, s] * e_dps_rate[:, s] * e_mult[s, t_slot] * d_factor * dt, 0.0)
             # Cap effective attributed kill damage by target's remaining HP so overkill never inflates threat
@@ -1257,8 +1285,10 @@ def _mc_chunk_worker(
             e_kill_cnt[:, s] += eff_dealt * p_cnt_per_hp[t_slot]
             dmg_p[rows, t_slot] += dealt
 
-        np.maximum(0.0, e_hp - dmg_e, out=e_hp)
-        np.maximum(0.0, p_hp - dmg_p, out=p_hp)
+        np.subtract(e_hp, dmg_e, out=e_hp)
+        np.maximum(e_hp, 0.0, out=e_hp)
+        np.subtract(p_hp, dmg_p, out=p_hp)
+        np.maximum(p_hp, 0.0, out=p_hp)
 
     # Victory & Siege Weapon safety tally
     e_dead = (e_hp <= 0.0).all(axis=1)
@@ -1417,13 +1447,12 @@ def simulate_battle_monte_carlo(
     )
 
     if len(chunk_sizes) >= 2:
-        n_workers = min(len(chunk_sizes), max(2, min(8, (os.cpu_count() or 4))))
-        with ThreadPoolExecutor(max_workers=n_workers) as pool:
-            futs = [
-                pool.submit(_mc_chunk_worker, sz, seed + i * 7919, *shared_args)
-                for i, sz in enumerate(chunk_sizes)
-            ]
-            chunk_out = [f.result() for f in futs]
+        pool = _get_mc_pool()
+        futs = [
+            pool.submit(_mc_chunk_worker, sz, seed + i * 7919, *shared_args)
+            for i, sz in enumerate(chunk_sizes)
+        ]
+        chunk_out = [f.result() for f in futs]
     else:
         chunk_out = [_mc_chunk_worker(chunk_sizes[0], seed, *shared_args)]
 
@@ -1514,7 +1543,7 @@ def simulate_live_battle_state(
     enemy_power_now: int,
     enemy_power_init: int,
     siege_slot: int = -1,
-    n_simulations: int = 10_000,
+    n_simulations: int = 3_000,
 ) -> LiveBattleUpdate:
     """Dynamically estimate live Win Probability as player & enemy armies deplete mid-battle!"""
     t0 = time.perf_counter()
@@ -1580,7 +1609,7 @@ def simulate_live_battle_state(
     live_p = _deplete_grid(initial_player_grid, p_pct)
     live_e = _deplete_grid(initial_enemy_grid, e_pct)
     mc = simulate_battle_monte_carlo(
-        live_p, live_e, n_simulations=max(4_000, min(25_000, int(n_simulations))), siege_slot=siege_slot, seed=2026
+        live_p, live_e, n_simulations=max(2_000, min(25_000, int(n_simulations))), siege_slot=siege_slot, seed=2026
     )
     return LiveBattleUpdate(
         player_power_now=p_now,

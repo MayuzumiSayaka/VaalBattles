@@ -250,6 +250,16 @@ def main(argv: list[str] | None = None):
     multiprocessing.freeze_support()
     _ensure_stdio()
     _enable_dpi_awareness()
+    try:
+        import cv2
+        cv2.setNumThreads(1)
+    except Exception:
+        pass
+    try:
+        from vb_win32 import lower_process_priority
+        lower_process_priority()
+    except Exception:
+        pass
 
     raw_args = sys.argv[1:] if argv is None else list(argv)
     cleaned_argv = [sys.argv[0]]

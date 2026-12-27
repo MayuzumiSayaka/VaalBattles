@@ -277,6 +277,10 @@ class BattlefieldOverlay:
         self._fallback_photos: dict[tuple[int, int, tuple[int, int, int], bool, int], ImageTk.PhotoImage] = {}
         self._glow_after_id: str | None = None
         self._last_glow_frame: int = -1
+        self._last_geom: str | None = None
+        self._live_hud_geom: str | None = None
+        self._live_hud_items: dict[str, int] = {}
+        self._live_hud_bar_bounds: tuple[int, int, int, int] = (0, 0, 0, 0)
 
     @property
     def visible(self) -> bool:
@@ -288,6 +292,7 @@ class BattlefieldOverlay:
 
     def set_theme(self, theme: AppTheme):
         self.theme = theme
+        self._live_hud_items.clear()
         if self._visible:
             self.show_existing()
 
@@ -336,11 +341,13 @@ class BattlefieldOverlay:
         interval_ms = max(25, int(round(1000.0 / EFFECT_GLOW_FPS)))
         self._glow_after_id = self.root.after(interval_ms, self._tick_glow_animation)
 
-    def _ensure_window(self, monitor: dict[str, int]):
+    def _ensure_window(self, monitor: dict[str, int], *, geom: str | None = None):
         left = int(monitor.get("left", 0))
         top = int(monitor.get("top", 0))
         width = int(monitor.get("width", 1920))
         height = int(monitor.get("height", 1080))
+        target_geom = geom or f"{width}x{height}+{left}+{top}"
+        created = False
         if self.win is None or not self.win.winfo_exists():
             win = tk.Toplevel(self.root)
             win.overrideredirect(True)
@@ -351,23 +358,31 @@ class BattlefieldOverlay:
             canvas.pack(fill="both", expand=True)
             self.win = win
             self.canvas = canvas
-        self.win.geometry(f"{width}x{height}+{left}+{top}")
-        self.win.update_idletasks()
-        make_click_through(self.win, no_activate=True)
+            self._last_geom = None
+            created = True
+        if created or self._last_geom != target_geom:
+            self.win.geometry(target_geom)
+            self.win.update_idletasks()
+            self._last_geom = target_geom
+            make_click_through(self.win, no_activate=True)
 
     def _begin_frame(
         self, monitor: dict[str, int] | None, hotkeys: dict[str, str] | None
     ) -> tuple[tk.Canvas, int, int, float]:
         self._clear_glow_cards()
+        self._live_hud_items.clear()
+        self._live_hud_geom = None
         if monitor is None:
             monitor = {"left": 0, "top": 0, "width": 1920, "height": 1080}
         self._monitor = dict(monitor)
         if hotkeys:
             self._last_hotkeys = dict(hotkeys)
+        was_hidden = (not self._visible) or (not self._fg_shown)
         self._ensure_window(self._monitor)
         assert self.win is not None and self.canvas is not None
-        self.win.deiconify()
-        make_click_through(self.win, no_activate=True)
+        if was_hidden:
+            self.win.deiconify()
+            make_click_through(self.win, no_activate=True)
         self._visible = True
         self._fg_shown = True
         c = self.canvas
@@ -397,6 +412,8 @@ class BattlefieldOverlay:
         self._visible = False
         self._fg_shown = False
         self._clear_glow_cards()
+        self._live_hud_items.clear()
+        self._live_hud_geom = None
         if self.win is not None and self.win.winfo_exists():
             self.win.withdraw()
 
@@ -404,6 +421,9 @@ class BattlefieldOverlay:
         self._visible = False
         self._fg_shown = False
         self._clear_glow_cards()
+        self._live_hud_items.clear()
+        self._live_hud_geom = None
+        self._last_geom = None
         if self.win is not None and self.win.winfo_exists():
             self.win.destroy()
         self.win = None
@@ -1181,12 +1201,18 @@ class BattlefieldOverlay:
         *,
         hotkeys: dict[str, str] | None = None,
     ):
-        """Render a compact, uncluttered live combat Win Probability gauge as troops deplete."""
+        """Render a compact, in-place updated live combat Win % HUD without a full-screen layered overlay."""
         self._mode = "live_battle"
         self._last_live_update = update
-        c, _w, _h, scale = self._begin_frame(monitor, hotkeys)
+        if monitor is None:
+            monitor = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+        self._monitor = dict(monitor)
+        if hotkeys:
+            self._last_hotkeys = dict(hotkeys)
         t = self.theme
         hk_hide = self._last_hotkeys.get("toggle_overlay", "F8")
+        h = int(self._monitor["height"])
+        scale = h / REFERENCE_H
 
         pct = update.win_rate * 100.0
         if update.status == "victory":
@@ -1199,54 +1225,8 @@ class BattlefieldOverlay:
             accent = _TAKE_GREEN if pct >= 85.0 else (t.gold if pct >= 55.0 else _FOCUS_RED)
             verdict_txt = f"{pct:.1f}% WIN"
 
-        hud_x = int(round(22 * scale))
-        hud_y = int(round(20 * scale))
-        hud_w = int(round(460 * scale))
-        hud_h = int(round(118 * scale))
-
-        c.create_rectangle(
-            hud_x, hud_y, hud_x + hud_w, hud_y + hud_h,
-            fill=t.panel, outline=accent, width=2,
-        )
-        c.create_rectangle(
-            hud_x, hud_y, hud_x + int(round(6 * scale)), hud_y + hud_h,
-            fill=accent, outline="",
-        )
-
-        c.create_text(
-            hud_x + int(round(16 * scale)), hud_y + int(round(18 * scale)),
-            anchor="w", text="VAALBATTLES  \u2022  LIVE BATTLE", fill=t.accent_hi,
-            font=("Segoe UI", max(8, int(round(9.0 * scale))), "bold"),
-        )
-        c.create_text(
-            hud_x + hud_w - int(round(14 * scale)), hud_y + int(round(19 * scale)),
-            anchor="e", text=verdict_txt, fill=accent,
-            font=("Segoe UI", max(10, int(round(12.0 * scale))), "bold"),
-        )
-
-        bx0 = hud_x + int(round(16 * scale))
-        bx1 = hud_x + hud_w - int(round(14 * scale))
-        by0 = hud_y + int(round(34 * scale))
-        by1 = hud_y + int(round(48 * scale))
-        c.create_rectangle(bx0, by0, bx1, by1, fill="#1a1518", outline=t.line, width=1)
-        fill_w = max(0, int(round((bx1 - bx0 - 2) * max(0.0, min(1.0, update.win_rate)))))
-        if fill_w > 0:
-            c.create_rectangle(bx0 + 1, by0 + 1, bx0 + 1 + fill_w, by1 - 1, fill=accent, outline="")
-        mid_x = (bx0 + bx1) * 0.5
-        c.create_line(mid_x, by0 - 1, mid_x, by1 + 1, fill="#e8dfd4", width=1)
-
         p_txt = f"YOU {update.player_power_now:,}/{update.player_power_init:,} ({update.player_pct * 100:.0f}%)"
         e_txt = f"ENEMY {update.enemy_power_now:,}/{update.enemy_power_init:,} ({update.enemy_pct * 100:.0f}%)"
-        c.create_text(
-            bx0, hud_y + int(round(65 * scale)),
-            anchor="w", text=p_txt, fill="#f5d57a",
-            font=("Segoe UI", max(7, int(round(8.0 * scale))), "bold"),
-        )
-        c.create_text(
-            bx1, hud_y + int(round(65 * scale)),
-            anchor="e", text=e_txt, fill="#ff8f8f",
-            font=("Segoe UI", max(7, int(round(8.0 * scale))), "bold"),
-        )
 
         if update.status == "fighting" and 0 <= update.focus_slot < NUM_SLOTS and update.focus_troop_name:
             sh = f" ({update.focus_kill_share * 100:.0f}%)" if update.focus_kill_share > 0.01 else ""
@@ -1262,13 +1242,117 @@ class BattlefieldOverlay:
             f_line = "Tracking live troop depletion..."
             f_col = t.muted
 
-        c.create_text(
-            bx0, hud_y + int(round(92 * scale)),
+        hud_x = int(round(22 * scale))
+        hud_y = int(round(20 * scale))
+        hud_w = max(120, int(round(460 * scale)))
+        hud_h = max(60, int(round(118 * scale)))
+        mon_left = int(self._monitor.get("left", 0))
+        mon_top = int(self._monitor.get("top", 0))
+        target_geom = f"{hud_w}x{hud_h}+{mon_left + hud_x}+{mon_top + hud_y}"
+
+        # Fast path: update existing compact HUD canvas items in place with zero Win32 window churn!
+        if (
+            self._visible
+            and self._live_hud_geom == target_geom
+            and self._live_hud_items
+            and self.win is not None
+            and self.win.winfo_exists()
+            and self.canvas is not None
+            and self.canvas.winfo_exists()
+        ):
+            c = self.canvas
+            items = self._live_hud_items
+            bx0, by0, bx1, by1 = self._live_hud_bar_bounds
+            fill_w = max(0, int(round((bx1 - bx0 - 2) * max(0.0, min(1.0, update.win_rate)))))
+            c.itemconfigure(items["bg"], fill=t.panel, outline=accent)
+            c.itemconfigure(items["stripe"], fill=accent)
+            c.itemconfigure(items["title"], fill=t.accent_hi)
+            c.itemconfigure(items["verdict"], text=verdict_txt, fill=accent)
+            c.itemconfigure(items["bar_fill"], fill=accent, state=("normal" if fill_w > 0 else "hidden"))
+            if fill_w > 0:
+                c.coords(items["bar_fill"], bx0 + 1, by0 + 1, bx0 + 1 + fill_w, by1 - 1)
+            c.itemconfigure(items["p_txt"], text=p_txt)
+            c.itemconfigure(items["e_txt"], text=e_txt)
+            c.itemconfigure(items["focus"], text=f_line, fill=f_col)
+            c.itemconfigure(items["hint"], text=f"[{hk_hide}] Hide", fill=t.muted)
+            return
+
+        # Full creation (only once when entering live_battle mode or when monitor/theme changes)
+        self._clear_glow_cards()
+        was_hidden = (not self._visible) or (not self._fg_shown)
+        self._ensure_window(self._monitor, geom=target_geom)
+        assert self.win is not None and self.canvas is not None
+        if was_hidden:
+            self.win.deiconify()
+            make_click_through(self.win, no_activate=True)
+        self._visible = True
+        self._fg_shown = True
+        c = self.canvas
+        c.delete("all")
+        self._photos.clear()
+
+        bx0 = int(round(16 * scale))
+        bx1 = hud_w - int(round(14 * scale))
+        by0 = int(round(34 * scale))
+        by1 = int(round(48 * scale))
+        fill_w = max(0, int(round((bx1 - bx0 - 2) * max(0.0, min(1.0, update.win_rate)))))
+        mid_x = (bx0 + bx1) * 0.5
+
+        bg_id = c.create_rectangle(
+            1, 1, hud_w - 1, hud_h - 1,
+            fill=t.panel, outline=accent, width=2,
+        )
+        stripe_id = c.create_rectangle(
+            1, 1, max(4, int(round(6 * scale))), hud_h - 1,
+            fill=accent, outline="",
+        )
+        title_id = c.create_text(
+            int(round(16 * scale)), int(round(18 * scale)),
+            anchor="w", text="VAALBATTLES  \u2022  LIVE BATTLE", fill=t.accent_hi,
+            font=("Segoe UI", max(8, int(round(9.0 * scale))), "bold"),
+        )
+        verdict_id = c.create_text(
+            hud_w - int(round(14 * scale)), int(round(19 * scale)),
+            anchor="e", text=verdict_txt, fill=accent,
+            font=("Segoe UI", max(10, int(round(12.0 * scale))), "bold"),
+        )
+        c.create_rectangle(bx0, by0, bx1, by1, fill="#1a1518", outline=t.line, width=1)
+        bar_fill_id = c.create_rectangle(
+            bx0 + 1, by0 + 1, bx0 + 1 + max(1, fill_w), by1 - 1,
+            fill=accent, outline="", state=("normal" if fill_w > 0 else "hidden"),
+        )
+        c.create_line(mid_x, by0 - 1, mid_x, by1 + 1, fill="#e8dfd4", width=1)
+
+        p_id = c.create_text(
+            bx0, int(round(65 * scale)),
+            anchor="w", text=p_txt, fill="#f5d57a",
+            font=("Segoe UI", max(7, int(round(8.0 * scale))), "bold"),
+        )
+        e_id = c.create_text(
+            bx1, int(round(65 * scale)),
+            anchor="e", text=e_txt, fill="#ff8f8f",
+            font=("Segoe UI", max(7, int(round(8.0 * scale))), "bold"),
+        )
+        focus_id = c.create_text(
+            bx0, int(round(92 * scale)),
             anchor="w", text=f_line, fill=f_col,
             font=("Segoe UI", max(7, int(round(8.3 * scale))), "bold"),
         )
-        c.create_text(
-            bx1, hud_y + int(round(94 * scale)),
+        hint_id = c.create_text(
+            bx1, int(round(94 * scale)),
             anchor="e", text=f"[{hk_hide}] Hide", fill=t.muted,
             font=("Segoe UI", max(7, int(round(7.5 * scale)))),
         )
+        self._live_hud_geom = target_geom
+        self._live_hud_bar_bounds = (bx0, by0, bx1, by1)
+        self._live_hud_items = {
+            "bg": bg_id,
+            "stripe": stripe_id,
+            "title": title_id,
+            "verdict": verdict_id,
+            "bar_fill": bar_fill_id,
+            "p_txt": p_id,
+            "e_txt": e_id,
+            "focus": focus_id,
+            "hint": hint_id,
+        }

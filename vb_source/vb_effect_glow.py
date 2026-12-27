@@ -8,8 +8,8 @@ import math
 import numpy as np
 from PIL import Image
 
-EFFECT_GLOW_FPS = 30
-GLOW_FRAMES = 84
+EFFECT_GLOW_FPS = 24
+GLOW_FRAMES = 48
 _SAMPLES = 2
 
 

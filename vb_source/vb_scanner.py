@@ -459,6 +459,13 @@ class _FastDigitOcr:
             if self._reader is not None or self._init_error is not None:
                 return self._reader
             try:
+                cv2.setNumThreads(1)
+                import torch
+                try:
+                    torch.set_num_threads(1)
+                    torch.set_num_interop_threads(1)
+                except RuntimeError:
+                    pass
                 import easyocr
                 self._reader = easyocr.Reader(
                     ["en"],
@@ -644,9 +651,93 @@ class BattlefieldScanner:
         self._chevron_templates: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         self._siege_template: np.ndarray | None = None
         self._scaled_small_cache: dict[int, list[tuple[str, np.ndarray, np.ndarray]]] = {}
-        self._scaled_med_cache: dict[tuple[int, int], list[tuple[str, np.ndarray]]] = {}
+        self._scaled_med_cache: dict[tuple[int, int], tuple[list[tuple[str, np.ndarray]], np.ndarray]] = {}
         self._scaled_chevron_cache: dict[int, dict[int, tuple[np.ndarray, np.ndarray]]] = {}
+        self._live_ocr_cache: dict[str, tuple[np.ndarray, object]] = {}
+        self._reserves_roi_thumbs: dict[str, np.ndarray] = {}
+        self._reserves_frame_buf: np.ndarray | None = None
         self._load_templates()
+
+    def reset_live_ocr_cache(self):
+        self._live_ocr_cache.clear()
+
+    def reset_reserves_watch_cache(self, key: str | None = None):
+        if key is None:
+            self._reserves_roi_thumbs.clear()
+        else:
+            self._reserves_roi_thumbs.pop(key, None)
+
+    def capture_reserves_frame_if_changed(
+        self, mon: dict[str, int], *, key: str = "reserves_watch"
+    ) -> np.ndarray | None:
+        """Grab only the Reserves modal ROI (~50% of screen) and skip scanning when pixels are unchanged."""
+        from vb_win32 import capture_game_frame, capture_game_region
+
+        w = int(mon.get("width", 0))
+        h = int(mon.get("height", 0))
+        if w <= 0 or h <= 0:
+            return None
+        rx0, ry0, rx1, ry1 = ref_center_box_to_screen(170.0, 88.0, 1510.0, 865.0, w, h)
+        roi = capture_game_region(mon, (rx0, ry0, rx1, ry1))
+        if roi.size == 0 or (not roi[::8, ::8].any() and not roi.any()):
+            frame, _ = capture_game_frame()
+            roi = frame[ry0:ry1, rx0:rx1]
+            full_frame = frame
+        else:
+            full_frame = None
+
+        if roi.size == 0:
+            return None
+        thumb = cv2.resize(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), (64, 40), interpolation=cv2.INTER_AREA)
+        prev = self._reserves_roi_thumbs.get(key)
+        if prev is not None and prev.shape == thumb.shape:
+            diff = np.abs(thumb.astype(np.int16) - prev.astype(np.int16))
+            if float(diff.mean()) < 1.5 and int(diff.max()) < 14:
+                return None
+        self._reserves_roi_thumbs[key] = thumb
+        if full_frame is not None:
+            return full_frame
+        if self._reserves_frame_buf is None or self._reserves_frame_buf.shape != (h, w, 3):
+            self._reserves_frame_buf = np.zeros((h, w, 3), dtype=np.uint8)
+        self._reserves_frame_buf[ry0:ry1, rx0:rx1] = roi
+        return self._reserves_frame_buf
+
+    @staticmethod
+    def _crop_thumb(crop: np.ndarray) -> np.ndarray | None:
+        if crop is None or crop.size == 0:
+            return None
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        return cv2.resize(gray, (20, 10), interpolation=cv2.INTER_AREA)
+
+    def _read_cached_live_int(self, key: str, crop: np.ndarray, scale: float) -> int | None:
+        thumb = self._crop_thumb(crop)
+        if thumb is None:
+            return None
+        prev = self._live_ocr_cache.get(key)
+        if prev is not None and prev[0].shape == thumb.shape:
+            diff = np.abs(thumb.astype(np.int16) - prev[0].astype(np.int16))
+            if float(diff.mean()) < 1.5 and int(diff.max()) < 12:
+                return prev[1]  # type: ignore[return-value]
+        val = self._ocr.read_int(crop, has_plaque_box=False, scale=scale)
+        self._live_ocr_cache[key] = (thumb, val)
+        return val
+
+    def _read_cached_start_btn(self, crop: np.ndarray) -> bool:
+        if crop is None or crop.size == 0 or int(crop.max()) < 95:
+            self._live_ocr_cache.pop("start_btn", None)
+            return False
+        thumb = self._crop_thumb(crop)
+        if thumb is not None:
+            prev = self._live_ocr_cache.get("start_btn")
+            if prev is not None and prev[0].shape == thumb.shape:
+                diff = np.abs(thumb.astype(np.int16) - prev[0].astype(np.int16))
+                if float(diff.mean()) < 2.0 and int(diff.max()) < 16:
+                    return bool(prev[1])
+        txt = self._ocr.read_text(crop).lower()
+        visible = ("start" in txt) or ("battle" in txt)
+        if thumb is not None:
+            self._live_ocr_cache["start_btn"] = (thumb, visible)
+        return visible
 
     def warmup_ocr_async(self):
         self._ocr.warmup_async()
@@ -693,12 +784,24 @@ class BattlefieldScanner:
         self._scaled_small_cache[sz] = out
         return out
 
-    def _get_medium_templates(self, cell_w: int, crop_h: int) -> list[tuple[str, np.ndarray]]:
+    @staticmethod
+    def _card_feature_vec(bgr: np.ndarray) -> np.ndarray | None:
+        if bgr.size == 0:
+            return None
+        small = cv2.resize(bgr, (12, 8), interpolation=cv2.INTER_AREA).astype(np.float32).ravel()
+        small -= small.mean()
+        norm = float(np.linalg.norm(small))
+        if norm < 1e-4:
+            return None
+        return small / norm
+
+    def _get_medium_templates(self, cell_w: int, crop_h: int) -> tuple[list[tuple[str, np.ndarray]], np.ndarray]:
         key = (cell_w, crop_h)
         cached = self._scaled_med_cache.get(key)
         if cached is not None:
             return cached
         out: list[tuple[str, np.ndarray]] = []
+        vecs: list[np.ndarray] = []
         # Skip top-left rank chevrons (left 20%) and top-right placed checkmark (right 26%)!
         x0 = max(2, int(round(cell_w * 0.16)))
         x1 = max(x0 + 8, int(round(cell_w * 0.76)))
@@ -708,9 +811,14 @@ class BattlefieldScanner:
             th, tw = bgr.shape[:2]
             scaled_h = max(crop_h, int(round(th * cell_w / max(1, tw))))
             resized = cv2.resize(bgr, (cell_w, scaled_h), interpolation=cv2.INTER_AREA)
-            out.append((fname, resized[y0:y1, x0:x1]))
-        self._scaled_med_cache[key] = out
-        return out
+            crop = resized[y0:y1, x0:x1]
+            out.append((fname, crop))
+            vec = self._card_feature_vec(crop)
+            vecs.append(vec if vec is not None else np.zeros(288, dtype=np.float32))
+        mat = np.stack(vecs, axis=0) if vecs else np.empty((0, 288), dtype=np.float32)
+        pair = (out, mat)
+        self._scaled_med_cache[key] = pair
+        return pair
 
     def _get_chevron_templates(self, scale: float) -> dict[int, tuple[np.ndarray, np.ndarray]]:
         key = max(10, int(round(scale * 100)))
@@ -834,10 +942,28 @@ class BattlefieldScanner:
         sx1 = min(cell_w, int(round(cell_w * 0.80)))
         sub_roi = cell_roi[:, sx0:sx1]
 
-        templates = self._get_medium_templates(cell_w, crop_h)
+        templates, vec_mat = self._get_medium_templates(cell_w, crop_h)
+        # Fast vectorized cosine shortlist (~6x faster than running cv2.matchTemplate on all 71 portraits!)
+        sh, sw = sub_roi.shape[:2]
+        if len(templates) > 14 and vec_mat.shape[0] == len(templates) and sh >= 12 and sw >= 12:
+            iy0 = max(0, int(round(sh * 0.10)))
+            iy1 = max(iy0 + 4, int(round(sh * 0.90)))
+            ix0 = max(0, int(round(sw * 0.06)))
+            ix1 = max(ix0 + 4, int(round(sw * 0.94)))
+            qvec = self._card_feature_vec(sub_roi[iy0:iy1, ix0:ix1])
+            if qvec is not None:
+                pre_scores = vec_mat @ qvec
+                top_k = 14
+                cand_idx = np.argpartition(pre_scores, -top_k)[-top_k:]
+                candidates = [templates[int(i)] for i in cand_idx]
+            else:
+                candidates = templates
+        else:
+            candidates = templates
+
         best_score = -1.0
         best_fname: str | None = None
-        for fname, tmpl in templates:
+        for fname, tmpl in candidates:
             if sub_roi.shape[0] < tmpl.shape[0] or sub_roi.shape[1] < tmpl.shape[1]:
                 continue
             res = cv2.matchTemplate(sub_roi, tmpl, cv2.TM_CCOEFF_NORMED)
@@ -1115,18 +1241,13 @@ class BattlefieldScanner:
             inferred=True,
         )
 
-    def _detect_bar_and_powers_at_top(
-        self, frame_bgr: np.ndarray, scale: float
+    def _detect_bar_and_powers_in_top_band(
+        self, band: np.ndarray, scale: float, *, use_cache: bool = False
     ) -> tuple[bool, int | None, int | None]:
-        """Fallback live-combat detector if PoE2 places the gold/crimson tug-of-war bar at top-center."""
-        h, w = frame_bgr.shape[:2]
-        x0 = max(0, int(round(w * 0.5 - 260.0 * scale)))
-        x1 = min(w, int(round(w * 0.5 + 260.0 * scale)))
-        y0 = max(0, int(round(6.0 * scale)))
-        y1 = min(h, int(round(125.0 * scale)))
-        band = frame_bgr[y0:y1, x0:x1]
-        if band.size == 0:
+        """Detect a top-center tug-of-war bar and read flanking power integers within a pre-cropped top band."""
+        if band is None or band.size == 0:
             return False, None, None
+        bh, bw = band.shape[:2]
         b = band[:, :, 0].astype(np.int16)
         g = band[:, :, 1].astype(np.int16)
         r = band[:, :, 2].astype(np.int16)
@@ -1143,12 +1264,11 @@ class BattlefieldScanner:
         col_hits = np.where(bar_mask[ry0:ry1, :].any(axis=0))[0]
         if col_hits.size < min_span:
             return False, None, None
-        bx0 = x0 + int(col_hits[0])
-        bx1 = x0 + int(col_hits[-1]) + 1
-        by0 = y0 + ry0
-        by1 = y0 + ry1
+        bx0 = int(col_hits[0])
+        bx1 = int(col_hits[-1]) + 1
+        by0 = ry0
+        by1 = ry1
 
-        # Try reading left & right integers above, below, or flanking the detected top bar
         dy = int(round(32.0 * scale))
         dx = int(round(105.0 * scale))
         candidates = (
@@ -1159,16 +1279,103 @@ class BattlefieldScanner:
             ((bx0 - dx, by0 - int(round(8 * scale)), bx0 - 4, by1 + int(round(8 * scale))),
              (bx1 + 4, by0 - int(round(8 * scale)), bx1 + dx, by1 + int(round(8 * scale)))),
         )
-        for lp, rp in candidates:
-            lx0, ly0, lx1, ly1 = max(0, lp[0]), max(0, lp[1]), min(w, lp[2]), min(h, lp[3])
-            rx0, ry0c, rx1, ry1c = max(0, rp[0]), max(0, rp[1]), min(w, rp[2]), min(h, rp[3])
+        for idx, (lp, rp) in enumerate(candidates):
+            lx0, ly0, lx1, ly1 = max(0, lp[0]), max(0, lp[1]), min(bw, lp[2]), min(bh, lp[3])
+            rx0, ry0c, rx1, ry1c = max(0, rp[0]), max(0, rp[1]), min(bw, rp[2]), min(bh, rp[3])
             if lx1 <= lx0 + 10 or ly1 <= ly0 + 8 or rx1 <= rx0 + 10 or ry1c <= ry0c + 8:
                 continue
-            p_pwr = self._ocr.read_int(frame_bgr[ly0:ly1, lx0:lx1], has_plaque_box=False, scale=scale)
-            e_pwr = self._ocr.read_int(frame_bgr[ry0c:ry1c, rx0:rx1], has_plaque_box=False, scale=scale)
+            p_crop = band[ly0:ly1, lx0:lx1]
+            e_crop = band[ry0c:ry1c, rx0:rx1]
+            if use_cache:
+                p_pwr = self._read_cached_live_int(f"top_p_{idx}", p_crop, scale)
+                e_pwr = self._read_cached_live_int(f"top_e_{idx}", e_crop, scale)
+            else:
+                p_pwr = self._ocr.read_int(p_crop, has_plaque_box=False, scale=scale)
+                e_pwr = self._ocr.read_int(e_crop, has_plaque_box=False, scale=scale)
             if p_pwr is not None and e_pwr is not None:
                 return True, p_pwr, e_pwr
         return False, None, None
+
+    def _detect_bar_and_powers_at_top(
+        self, frame_bgr: np.ndarray, scale: float
+    ) -> tuple[bool, int | None, int | None]:
+        """Fallback live-combat detector if PoE2 places the gold/crimson tug-of-war bar at top-center."""
+        h, w = frame_bgr.shape[:2]
+        x0 = max(0, int(round(w * 0.5 - 260.0 * scale)))
+        x1 = min(w, int(round(w * 0.5 + 260.0 * scale)))
+        y0 = max(0, int(round(6.0 * scale)))
+        y1 = min(h, int(round(125.0 * scale)))
+        return self._detect_bar_and_powers_in_top_band(frame_bgr[y0:y1, x0:x1], scale, use_cache=False)
+
+    def scan_live_battle_roi(
+        self,
+        mon: dict[str, int],
+        *,
+        check_prep: bool = True,
+        grab_region=None,
+        grab_full=None,
+    ) -> tuple[bool, int | None, int | None, bool]:
+        """Low-overhead ROI live poll (grabs ~1-3% of screen + caches unchanged OCR crops to prevent PoE2 stutter).
+
+        Returns `(hud_present, player_value, enemy_value, in_prep)`.
+        """
+        if grab_region is None or grab_full is None:
+            from vb_win32 import capture_game_frame, capture_game_region
+            grab_region = grab_region or capture_game_region
+            grab_full = grab_full or capture_game_frame
+
+        w = int(mon.get("width", 0))
+        h = int(mon.get("height", 0))
+        if w <= 0 or h <= 0:
+            return False, None, None, False
+        scale = h / REFERENCE_H
+
+        bar_box = ref_bottom_center_box_to_screen(*CENTER_POWER_BAR_REF, w, h)
+        p_box = ref_bottom_center_box_to_screen(*CENTER_PLAYER_POWER_REF, w, h)
+        e_box = ref_bottom_center_box_to_screen(*CENTER_ENEMY_POWER_REF, w, h)
+        btn_box = ref_bottom_center_box_to_screen(*START_BATTLE_BTN_REF, w, h) if check_prep else None
+
+        boxes = (bar_box, p_box, e_box, btn_box) if btn_box is not None else (bar_box, p_box, e_box)
+        ux0 = min(b[0] for b in boxes)
+        uy0 = min(b[1] for b in boxes)
+        ux1 = max(b[2] for b in boxes)
+        uy1 = max(b[3] for b in boxes)
+
+        roi = grab_region(mon, (ux0, uy0, ux1, uy1))
+        if roi.size == 0 or (not roi[::4, ::4].any() and not roi.any()):
+            # Exclusive Fullscreen / MPO can return an all-black GDI ROI; fall back to full capture once.
+            frame, _ = grab_full()
+            in_prep = self.is_start_battle_button_visible(frame) if check_prep else False
+            hud_ok, p_val, e_val = self.scan_live_battle_powers(frame)
+            return hud_ok, p_val, e_val, in_prep
+
+        def _sub(box: tuple[int, int, int, int]) -> np.ndarray:
+            return roi[box[1] - uy0:box[3] - uy0, box[0] - ux0:box[2] - ux0]
+
+        in_prep = self._read_cached_start_btn(_sub(btn_box)) if btn_box is not None else False
+
+        bar = _sub(bar_box)
+        if bar.size > 0:
+            b = bar[:, :, 0].astype(np.int16)
+            g = bar[:, :, 1].astype(np.int16)
+            r = bar[:, :, 2].astype(np.int16)
+            crimson = (r >= 70) & (r - g >= 24) & (r - b >= 24)
+            gold = (r >= 95) & (g >= 70) & (r - b >= 35)
+            bar_mask = crimson | gold
+            if float(bar_mask.mean()) >= 0.08 and float(bar_mask.any(axis=0).mean()) >= 0.45:
+                p_pwr = self._read_cached_live_int("live_p", _sub(p_box), scale)
+                e_pwr = self._read_cached_live_int("live_e", _sub(e_box), scale)
+                if p_pwr is not None or e_pwr is not None:
+                    return True, p_pwr, e_pwr, in_prep
+
+        # Only grab the small top-center fallback strip when bottom bar is absent
+        tx0 = max(0, int(round(w * 0.5 - 260.0 * scale)))
+        tx1 = min(w, int(round(w * 0.5 + 260.0 * scale)))
+        ty0 = max(0, int(round(6.0 * scale)))
+        ty1 = min(h, int(round(125.0 * scale)))
+        top_band = grab_region(mon, (tx0, ty0, tx1, ty1))
+        hud_ok, p_pwr, e_pwr = self._detect_bar_and_powers_in_top_band(top_band, scale, use_cache=True)
+        return hud_ok, p_pwr, e_pwr, in_prep
 
     def scan_live_battle_powers(self, frame_bgr: np.ndarray) -> tuple[bool, int | None, int | None]:
         """Ultra-fast (~15ms) live combat poll of Player vs Enemy remaining Army Power / Troop counts.
@@ -1858,7 +2065,7 @@ class BattlefieldScanner:
             crop_h = max(16, int(round(cell_h * 0.72)))
             tx_off = max(2, int(round(cell_w * 0.16)))
             ty_off = max(2, int(round(crop_h * 0.10)))
-            templates = self._get_medium_templates(cell_w, crop_h)
+            templates, _ = self._get_medium_templates(cell_w, crop_h)
 
             col_step = cs_ref * scale
             row_step = rs_ref * scale

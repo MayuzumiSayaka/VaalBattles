@@ -59,10 +59,46 @@ if sys.platform == "win32":
     _KERNEL32 = ctypes.windll.kernel32
     _KERNEL32.GetCurrentThreadId.argtypes = []
     _KERNEL32.GetCurrentThreadId.restype = wintypes.DWORD
+    _KERNEL32.GetCurrentProcess.argtypes = []
+    _KERNEL32.GetCurrentProcess.restype = wintypes.HANDLE
+    _KERNEL32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _KERNEL32.SetPriorityClass.restype = wintypes.BOOL
+    _KERNEL32.GetCurrentThread.argtypes = []
+    _KERNEL32.GetCurrentThread.restype = wintypes.HANDLE
+    _KERNEL32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+    _KERNEL32.SetThreadPriority.restype = wintypes.BOOL
 else:
     wintypes = None
     _USER32 = None
     _KERNEL32 = None
+
+_BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+_THREAD_PRIORITY_BELOW_NORMAL = -1
+_REAL_MSS_FACTORY = mss.mss
+_MSS_LOCAL = threading.local()
+_FG_POE2_CACHE: tuple[int, float, bool] = (0, 0.0, False)
+_FG_APP_OR_POE2_CACHE: tuple[int, float, bool] = (0, 0.0, True)
+_MON_CACHE: tuple[float, int | None, dict[str, int] | None] = (0.0, None, None)
+
+
+def lower_process_priority() -> bool:
+    """Keep VaalBattles below normal priority on Windows so PoE2 never gets preempted mid-battle."""
+    if _KERNEL32 is None:
+        return False
+    try:
+        return bool(_KERNEL32.SetPriorityClass(_KERNEL32.GetCurrentProcess(), _BELOW_NORMAL_PRIORITY_CLASS))
+    except Exception:
+        return False
+
+
+def lower_current_thread_priority() -> bool:
+    """Lower the current worker thread priority so background OCR/Monte Carlo yields to PoE2."""
+    if _KERNEL32 is None:
+        return False
+    try:
+        return bool(_KERNEL32.SetThreadPriority(_KERNEL32.GetCurrentThread(), _THREAD_PRIORITY_BELOW_NORMAL))
+    except Exception:
+        return False
 
 _POE2_TITLES = frozenset(("path of exile 2", "path of exile"))
 _WM_HOTKEY = 0x0312
@@ -267,32 +303,49 @@ def find_poe2_window_rect() -> tuple[int, int, int, int] | None:
 
 
 def is_poe2_in_foreground() -> bool:
+    global _FG_POE2_CACHE
     if _USER32 is None:
         return False
-    hwnd = _USER32.GetForegroundWindow()
+    hwnd = int(_USER32.GetForegroundWindow() or 0)
     if not hwnd:
         return False
+    now = time.monotonic()
+    c_hwnd, c_ts, c_res = _FG_POE2_CACHE
+    if hwnd == c_hwnd and (now - c_ts) < 0.25:
+        return c_res
     cls_buf = ctypes.create_unicode_buffer(64)
     if _USER32.GetClassNameW(hwnd, cls_buf, len(cls_buf)) and cls_buf.value == "POEWindowClass":
-        return True
-    length = _USER32.GetWindowTextLengthW(hwnd)
-    if length:
-        buf = ctypes.create_unicode_buffer(length + 1)
-        _USER32.GetWindowTextW(hwnd, buf, len(buf))
-        return buf.value.strip().lower() in _POE2_TITLES
-    return False
+        result = True
+    else:
+        length = _USER32.GetWindowTextLengthW(hwnd)
+        if length:
+            buf = ctypes.create_unicode_buffer(length + 1)
+            _USER32.GetWindowTextW(hwnd, buf, len(buf))
+            result = buf.value.strip().lower() in _POE2_TITLES
+        else:
+            result = False
+    _FG_POE2_CACHE = (hwnd, now, result)
+    return result
 
 
 def is_app_or_poe2_in_foreground() -> bool:
+    global _FG_APP_OR_POE2_CACHE
     if _USER32 is None:
         return True
-    hwnd = _USER32.GetForegroundWindow()
+    hwnd = int(_USER32.GetForegroundWindow() or 0)
     if not hwnd:
         return False
+    now = time.monotonic()
+    c_hwnd, c_ts, c_res = _FG_APP_OR_POE2_CACHE
+    if hwnd == c_hwnd and (now - c_ts) < 0.25:
+        return c_res
     pid = wintypes.DWORD()
     if _USER32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)) and pid.value == os.getpid():
-        return True
-    return is_poe2_in_foreground()
+        result = True
+    else:
+        result = is_poe2_in_foreground()
+    _FG_APP_OR_POE2_CACHE = (hwnd, now, result)
+    return result
 
 
 def activate_main_window(window) -> None:
@@ -308,29 +361,75 @@ def activate_main_window(window) -> None:
         pass
 
 
-def get_poe2_monitor_rect() -> dict[str, int]:
-    """Return the mss monitor dict covering Path of Exile 2 (or primary monitor fallback)."""
-    poe_rc = find_poe2_window_rect()
+def _get_thread_mss():
+    sct = getattr(_MSS_LOCAL, "sct", None)
+    if sct is None:
+        sct = _REAL_MSS_FACTORY()
+        _MSS_LOCAL.sct = sct
+    return sct
+
+
+def _grab_mss_region(region: dict[str, int]) -> np.ndarray:
+    if mss.mss is _REAL_MSS_FACTORY:
+        sct = _get_thread_mss()
+        try:
+            return np.asarray(sct.grab(region), dtype=np.uint8)
+        except Exception:
+            try:
+                sct.close()
+            except Exception:
+                pass
+            _MSS_LOCAL.sct = None
+            sct = _get_thread_mss()
+            return np.asarray(sct.grab(region), dtype=np.uint8)
     with mss.mss() as sct:
-        monitors = sct.monitors[1:] or sct.monitors
-        if poe_rc is not None:
-            rl, rt, rr, rb = poe_rc
-            cx = (rl + rr) * 0.5
-            cy = (rt + rb) * 0.5
-            best_mon = None
-            best_area = 0
-            for mon in monitors:
-                ml, mt = int(mon["left"]), int(mon["top"])
-                mr, mb = ml + int(mon["width"]), mt + int(mon["height"])
-                if ml <= cx < mr and mt <= cy < mb:
-                    return dict(mon)
-                area = max(0, min(rr, mr) - max(rl, ml)) * max(0, min(rb, mb) - max(rt, mt))
-                if area > best_area:
-                    best_area = area
-                    best_mon = mon
-            if best_mon is not None:
-                return dict(best_mon)
-        return dict(monitors[0])
+        return np.asarray(sct.grab(region), dtype=np.uint8)
+
+
+def get_poe2_monitor_rect(*, max_age: float = 2.0) -> dict[str, int]:
+    """Return the mss monitor dict covering Path of Exile 2 (or primary monitor fallback)."""
+    global _MON_CACHE
+    poe_hwnd = find_poe2_hwnd()
+    now = time.monotonic()
+    c_ts, c_hwnd, c_mon = _MON_CACHE
+    if (
+        max_age > 0.0
+        and c_mon is not None
+        and c_hwnd == poe_hwnd
+        and (now - c_ts) < max_age
+        and mss.mss is _REAL_MSS_FACTORY
+    ):
+        return dict(c_mon)
+
+    poe_rc = find_poe2_window_rect()
+    if mss.mss is _REAL_MSS_FACTORY:
+        monitors = _get_thread_mss().monitors
+        monitors = monitors[1:] or monitors
+    else:
+        with mss.mss() as sct:
+            monitors = sct.monitors[1:] or sct.monitors
+    result = dict(monitors[0])
+    if poe_rc is not None:
+        rl, rt, rr, rb = poe_rc
+        cx = (rl + rr) * 0.5
+        cy = (rt + rb) * 0.5
+        best_mon = None
+        best_area = 0
+        for mon in monitors:
+            ml, mt = int(mon["left"]), int(mon["top"])
+            mr, mb = ml + int(mon["width"]), mt + int(mon["height"])
+            if ml <= cx < mr and mt <= cy < mb:
+                result = dict(mon)
+                best_mon = None
+                break
+            area = max(0, min(rr, mr) - max(rl, ml)) * max(0, min(rb, mb) - max(rt, mt))
+            if area > best_area:
+                best_area = area
+                best_mon = mon
+        if best_mon is not None:
+            result = dict(best_mon)
+    _MON_CACHE = (now, poe_hwnd, dict(result))
+    return result
 
 
 def _grab_dxcam_monitor_bgr(mon: dict[str, int]) -> np.ndarray | None:
@@ -380,14 +479,34 @@ def _grab_dxcam_monitor_bgr(mon: dict[str, int]) -> np.ndarray | None:
     return None
 
 
+def capture_game_region(mon: dict[str, int], box: tuple[int, int, int, int]) -> np.ndarray:
+    """Grab only a small monitor-relative (x0, y0, x1, y1) ROI to avoid full-screen BitBlt stalls."""
+    mw = int(mon.get("width", 0))
+    mh = int(mon.get("height", 0))
+    x0 = max(0, min(mw, int(box[0])))
+    y0 = max(0, min(mh, int(box[1])))
+    x1 = max(x0, min(mw, int(box[2])))
+    y1 = max(y0, min(mh, int(box[3])))
+    if x1 <= x0 or y1 <= y0:
+        return np.empty((0, 0, 3), dtype=np.uint8)
+    region = {
+        "left": int(mon.get("left", 0)) + x0,
+        "top": int(mon.get("top", 0)) + y0,
+        "width": x1 - x0,
+        "height": y1 - y0,
+    }
+    bgra = _grab_mss_region(region)
+    if bgra.size == 0:
+        return np.empty((0, 0, 3), dtype=np.uint8)
+    return cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
+
+
 def capture_game_frame() -> tuple[np.ndarray, dict[str, int]]:
     """Capture the PoE2 monitor (or primary monitor) as a BGR numpy array plus monitor geometry."""
-    mon = get_poe2_monitor_rect()
-    with mss.mss() as sct:
-        raw = sct.grab(mon)
-        bgra = np.asarray(raw, dtype=np.uint8)
-        bgr = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
-    if not bgr.any():
+    mon = get_poe2_monitor_rect(max_age=0.0)
+    bgra = _grab_mss_region(mon)
+    bgr = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
+    if not bgr[::16, ::16].any() and not bgr.any():
         # Exclusive Fullscreen / MPO can make MSS BitBlt return an all-black frame while DXcam succeeds.
         cam_bgr = _grab_dxcam_monitor_bgr(mon)
         if cam_bgr is not None:
