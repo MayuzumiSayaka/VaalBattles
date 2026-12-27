@@ -1868,7 +1868,7 @@ class BattlefieldScanner:
         )
 
     def _detect_battlefield_siege(
-        self, frame_bgr: np.ndarray, scale: float
+        self, frame_bgr: np.ndarray, scale: float, *, has_checkpoint_gate: bool = False
     ) -> tuple[bool, tuple[int, int, int, int] | None]:
         """Detect the dedicated Siege Weapon slot above the bottom-left roster tray on Battlefield screens."""
         h, w = frame_bgr.shape[:2]
@@ -1893,7 +1893,10 @@ class BattlefieldScanner:
                 if np.isfinite(mv) and float(mv) >= 0.45:
                     return True, slot_box
 
-        # 2. Generic metallic square frame check (catches alternate Siege Weapon icons like Rams/Ballistae too!)
+        # 2. Generic metallic square frame fallback (alternate Siege icons like Rams/Ballistae);
+        #    gated on a detected CHECKPOINT gate so non-siege terrain/shadows never false-trigger 7+1 Siege.
+        if not has_checkpoint_gate:
+            return False, None
         sx0, sy0, sx1, sy1 = slot_box
         card = frame_bgr[sy0:sy1, sx0:sx1]
         ch, cw = card.shape[:2]
@@ -1903,7 +1906,16 @@ class BattlefieldScanner:
             top_edge = float(gray[:max(2, int(ch * 0.05)), int(cw * 0.12):int(cw * 0.88)].mean())
             top_in = float(gray[int(ch * 0.08):int(ch * 0.22), int(cw * 0.12):int(cw * 0.88)].mean())
             bot_dark = float(gray[int(ch * 0.88):int(ch * 0.96), int(cw * 0.12):int(cw * 0.88)].mean())
-            if float(inner.mean()) >= 42.0 and float(inner.std()) >= 22.0 and (top_in - top_edge) >= 22.0 and bot_dark <= 28.0:
+            left_edge = float(gray[int(ch * 0.12):int(ch * 0.84), :max(2, int(cw * 0.06))].mean())
+            right_edge = float(gray[int(ch * 0.12):int(ch * 0.84), int(cw * 0.94):].mean())
+            if (
+                float(inner.mean()) >= 50.0
+                and float(inner.std()) >= 22.0
+                and (top_in - top_edge) >= 30.0
+                and left_edge >= 30.0
+                and right_edge >= 18.0
+                and bot_dark <= 42.0
+            ):
                 return True, slot_box
         return False, None
 
@@ -2488,13 +2500,15 @@ class BattlefieldScanner:
                             enemy_centers[i] = (rx + med_dx, ry + med_dy)
 
         battlefield_detected = bool(enemy_slots) and (bool(roster_slots) or bool(player_slots))
-        has_siege, siege_box = (
-            self._detect_battlefield_siege(frame_bgr, scale) if battlefield_detected else (False, None)
-        )
         gate_slot, checkpoint_box = (
             self._detect_checkpoint_gate(frame_bgr, scale, player_centers, enemy_centers)
             if battlefield_detected
             else (None, None)
+        )
+        has_siege, siege_box = (
+            self._detect_battlefield_siege(frame_bgr, scale, has_checkpoint_gate=(checkpoint_box is not None))
+            if battlefield_detected
+            else (False, None)
         )
 
         if roster_slots and roster_total:

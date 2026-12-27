@@ -1753,6 +1753,39 @@ def _score_with_siege(
     return res, s_slot, res.score + s_bonus
 
 
+def _has_isolated_unleashed(grid: Sequence[Squad | None]) -> bool:
+    for slot, sq in enumerate(grid):
+        if sq is not None and sq.troop.unleashed:
+            if not any(grid[nb] is not None for nb in ADJACENT_SLOTS[slot]):
+                return True
+    return False
+
+
+def _bench_worth_taking(
+    full_res: BattleResult,
+    bench_res: BattleResult,
+    dropped_sq: Squad,
+    objective: str,
+) -> bool:
+    """Guard non-siege benching so normal squads are only benched for real power savings or special traits."""
+    if bench_res.victory and not full_res.victory:
+        return True
+    if not bench_res.victory:
+        return False
+    saved_power = full_res.player_lost_power - bench_res.player_lost_power
+    if saved_power <= 0:
+        return False
+    # Consumables (always_removed) and isolating an Unleashed unit are intentional bench mechanics.
+    if dropped_sq.troop.always_removed:
+        return True
+    if _has_isolated_unleashed(bench_res.player_grid) and not _has_isolated_unleashed(full_res.player_grid):
+        return True
+    if objective != OBJECTIVE_PRESERVE:
+        return False
+    # For normal squads, require a clear real Army Power savings (>=10% and >=150 power) so players don't get empty slots over noise.
+    return saved_power >= 150 and saved_power >= full_res.player_lost_power * 0.10
+
+
 def solve_battle(
     player_squads: Sequence[Squad],
     enemy_grid: Sequence[Squad | None],
@@ -1949,13 +1982,17 @@ def solve_battle(
 
         # Optional benching check (e.g. Unleashed Chimera or Always-Removed unit in Preserve mode)
         if allow_bench and len(active_squads) >= 2:
-            cur_best_grid = max(polished, key=lambda r: r.score).player_grid
+            full_best = max(polished, key=lambda r: r.score)
+            cur_best_grid = full_best.player_grid
             for drop_slot in range(NUM_SLOTS):
-                if cur_best_grid[drop_slot] is None:
+                dropped_sq = cur_best_grid[drop_slot]
+                if dropped_sq is None:
                     continue
                 benched = list(cur_best_grid)
                 benched[drop_slot] = None
                 opt_b = _local_polish(tuple(benched), e_grid, objective, sim_cache)
+                if not _bench_worth_taking(full_best, opt_b, dropped_sq, objective):
+                    continue
                 sig = tuple(None if sq is None else (sq.troop.id, sq.count, sq.tier) for sq in opt_b.player_grid)
                 if sig not in seen_polished:
                     seen_polished.add(sig)

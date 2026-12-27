@@ -101,8 +101,7 @@ class Troop:
     def effective_gold_cost(self) -> int:
         if self.atlas_cost > 0:
             return self.atlas_cost
-        if self.bastion_cost > 0:
-            return self.bastion_cost
+        # Bastion-only troops store incremental upgrade cost (~3-8x power), not full recruitment cost (25x power).
         return max(1, self.power * 25)
 
     @property

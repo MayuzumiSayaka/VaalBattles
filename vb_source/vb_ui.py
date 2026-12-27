@@ -3097,7 +3097,8 @@ class VaalBattlesApp:
                     bg=t.panel_3, fg=SLOT_COLORS[target_slot], font=("Segoe UI", 7, "bold"), padx=4,
                 ).pack(side="right")
             elif self.last_report is not None:
-                tk.Label(top, text="BENCH", bg=t.panel_3, fg=t.muted, font=("Segoe UI", 7, "bold"), padx=3).pack(side="right")
+                b_txt = "BENCH" if self.last_report.best.siege_slot >= 0 else "BENCH (SAVE)"
+                tk.Label(top, text=b_txt, bg=t.panel_3, fg=t.muted, font=("Segoe UI", 7, "bold"), padx=3).pack(side="right")
 
             ph = self._get_card_photo(sq.troop.portrait_medium, 56)
             self._roster_photos.append(ph)

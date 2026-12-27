@@ -729,19 +729,21 @@ class BattlefieldOverlay:
                 font=("Segoe UI", max(8, int(round(9 * scale))), "bold"),
             )
 
-        # If Siege Weapon (or benching) leaves 1 roster card off the field, mark it clearly as BENCH!
+        # If Siege Weapon (or voluntary loss-saving benching) leaves 1 roster card off the field, label clearly!
         if scan is not None and scan.roster_slots:
+            is_siege_bench = 0 <= best.siege_slot < NUM_SLOTS
+            bench_txt = "BENCH" if is_siege_bench else "BENCH (SAVE)"
             for r_idx in scan.roster_slots:
                 if r_idx not in used_roster_indices and 0 <= r_idx < len(roster_boxes):
                     x0, y0, x1, y1 = roster_boxes[r_idx]
                     c.create_rectangle(x0 + 1, y0 + 1, x1 - 1, y1 - 1, outline="#6f665d", width=2, dash=(5, 4))
-                    pw = max(24, int(round(26 * scale)))
+                    pw = max(24 if is_siege_bench else 38, int(round((26 if is_siege_bench else 42) * scale)))
                     ph = max(9, int(round(9 * scale)))
                     px, py = x0 + pw + 3, y0 + ph + 3
                     c.create_rectangle(px - pw, py - ph, px + pw, py + ph, fill="#181514", outline="#8c8075", width=1)
                     c.create_text(
-                        px, py, text="BENCH", fill="#c8beb4",
-                        font=("Segoe UI", max(7, int(round(8 * scale))), "bold"),
+                        px, py, text=bench_txt, fill="#c8beb4",
+                        font=("Segoe UI", max(7, int(round((8 if is_siege_bench else 7.2) * scale))), "bold"),
                     )
 
         # 3b. Paint crimson FOCUS FIRST crosshair reticle directly onto the #1 killer enemy badge!
