@@ -19,7 +19,7 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageTk
 
 from vb_assets import open_asset_image, resolve_asset
 from vb_brand import EYE_CENTER, EyeAnimationController, logo_with_gaze
-from vb_config import APP_DIR, APP_VERSION, DATA_DIR, SETTINGS_PATH
+from vb_config import APP_DIR, APP_USER_MODEL_ID, APP_VERSION, DATA_DIR, SETTINGS_PATH
 from vb_log import (
     DEFAULT_BATTLE_LOG_LIMIT,
     MAX_BATTLE_LOG_LIMIT,
@@ -61,6 +61,7 @@ from vb_theme import (
     AppTheme,
     DEFAULT_APP_THEME,
     apply_dark_titlebar,
+    apply_ttk_theme,
     build_ornament_rail,
     get_theme,
     hex_to_rgba,
@@ -69,7 +70,13 @@ from vb_theme import (
     render_uniform_wordmark,
     styled_button,
 )
-from vb_tray import SystemTrayIcon, tray_supported
+from vb_tray import (
+    SystemTrayIcon,
+    apply_window_taskbar_identity,
+    clear_window_taskbar_identity,
+    default_relaunch_command,
+    tray_supported,
+)
 from vb_troops import ARTWORK_REL, Troop, TroopCatalog, load_catalog, load_portrait_pil
 from vb_win32 import (
     ALL_HOTKEY_ACTIONS,
@@ -419,6 +426,7 @@ class BattleLogDialog(tk.Toplevel):
         self.configure(bg=theme.bg)
         self.resizable(True, True)
         self.transient(parent)
+        apply_ttk_theme(self, theme)
         apply_dark_titlebar(self, theme)
 
         hdr = tk.Frame(self, bg=theme.panel, padx=16, pady=12)
@@ -463,7 +471,7 @@ class BattleLogDialog(tk.Toplevel):
         wrap = tk.Frame(self, bg=theme.bg, padx=12, pady=10)
         wrap.pack(fill="both", expand=True)
         self.canvas = tk.Canvas(wrap, bg=theme.bg, highlightthickness=0, bd=0)
-        sb = ttk.Scrollbar(wrap, orient="vertical", command=self.canvas.yview)
+        sb = ttk.Scrollbar(wrap, orient="vertical", style="VaalBattles.Vertical.TScrollbar", command=self.canvas.yview)
         self.inner = tk.Frame(self.canvas, bg=theme.bg)
         self._inner_win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
         self.inner.bind("<Configure>", lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
@@ -614,6 +622,7 @@ class TroopPickerDialog(tk.Toplevel):
         self.geometry("560x580")
         self.transient(parent)
         self.grab_set()
+        apply_ttk_theme(self, theme)
         apply_dark_titlebar(self, theme)
 
         # Header & search bar
@@ -674,7 +683,7 @@ class TroopPickerDialog(tk.Toplevel):
         list_wrap = tk.Frame(self, bg=theme.bg)
         list_wrap.pack(fill="both", expand=True, padx=10, pady=8)
         self.canvas = tk.Canvas(list_wrap, bg=theme.bg, bd=0, highlightthickness=0)
-        sb = ttk.Scrollbar(list_wrap, orient="vertical", command=self.canvas.yview)
+        sb = ttk.Scrollbar(list_wrap, orient="vertical", style="VaalBattles.Vertical.TScrollbar", command=self.canvas.yview)
         self.inner = tk.Frame(self.canvas, bg=theme.bg)
         self.inner.bind("<Configure>", lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
         self._win_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
@@ -896,6 +905,7 @@ class VaalBattlesApp:
         self.root.geometry("1280x840")
         self.root.minsize(1040, 700)
         self.root.configure(bg=self.theme.bg)
+        apply_ttk_theme(self.root, self.theme)
         apply_dark_titlebar(self.root, self.theme)
         self._set_window_icon()
 
@@ -1004,6 +1014,7 @@ class VaalBattlesApp:
 
     def _set_window_icon(self):
         logo = load_artwork(self.theme.logo_file)
+        artwork = None
         if logo is not None:
             try:
                 artwork = ImageEnhance.Brightness(logo.convert("RGBA")).enhance(1.20)
@@ -1016,6 +1027,18 @@ class VaalBattlesApp:
                 self._win_icos = icons
             except Exception:
                 pass
+        apply_window_taskbar_identity(
+            self.root,
+            app_id=APP_USER_MODEL_ID,
+            display_name="VaalBattles",
+            relaunch_command=default_relaunch_command(
+                APP_DIR, os.path.join("vb_source", "vb_battles.py"), "import vb_battles; vb_battles.main()",
+            ),
+            icon_image=artwork,
+            app_folder="VaalBattles",
+            theme_name=self.theme.name,
+            fallback_ico=os.path.join(os.path.dirname(APP_DIR), "vaalbattles.ico"),
+        )
 
     def _build_ui(self):
         self._cancel_keybind_capture()
@@ -1262,7 +1285,7 @@ class VaalBattlesApp:
         army_body = tk.Frame(roster_card, bg=t.panel)
         army_body.pack(fill="both", expand=True, padx=6, pady=(6, 6))
         self.army_canvas = tk.Canvas(army_body, bg=t.panel, bd=0, highlightthickness=0)
-        asb = ttk.Scrollbar(army_body, orient="vertical", command=self.army_canvas.yview)
+        asb = ttk.Scrollbar(army_body, orient="vertical", style="VaalBattles.Vertical.TScrollbar", command=self.army_canvas.yview)
         self.army_inner = tk.Frame(self.army_canvas, bg=t.panel)
         self.army_inner.bind("<Configure>", lambda _e: self.army_canvas.configure(scrollregion=self.army_canvas.bbox("all")))
         self._army_win = self.army_canvas.create_window((0, 0), window=self.army_inner, anchor="nw")
@@ -1816,6 +1839,7 @@ class VaalBattlesApp:
     def _on_theme_change(self, name: str):
         self.theme = get_theme(name)
         self._save_prefs()
+        apply_ttk_theme(self.root, self.theme)
         apply_dark_titlebar(self.root, self.theme)
         self._set_window_icon()
         if self._tray is not None and self._tray.active:
@@ -3988,4 +4012,5 @@ class VaalBattlesApp:
         self._canvas_photos.clear()
         self._roster_photos.clear()
         self.overlay.destroy()
+        clear_window_taskbar_identity(self.root)
         self.root.destroy()

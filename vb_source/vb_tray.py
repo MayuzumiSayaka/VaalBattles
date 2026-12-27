@@ -165,6 +165,206 @@ if sys.platform == "win32":
     _KERNEL32.CloseHandle.argtypes = [wintypes.HANDLE]
     _KERNEL32.CloseHandle.restype = wintypes.BOOL
 
+    _OLE32 = ctypes.WinDLL("ole32", use_last_error=True)
+
+    class _PROPERTYKEY(ctypes.Structure):
+        _fields_ = [("fmtid", _GUID), ("pid", wintypes.DWORD)]
+
+    class _PROPVARIANT(ctypes.Structure):
+        _fields_ = [
+            ("vt", wintypes.USHORT),
+            ("wReserved1", wintypes.WORD),
+            ("wReserved2", wintypes.WORD),
+            ("wReserved3", wintypes.WORD),
+            ("pwszVal", ctypes.c_void_p),
+            ("pad", ctypes.c_void_p),
+        ]
+
+    _VT_EMPTY = 0
+    _VT_LPWSTR = 31
+    _IID_IPROPERTYSTORE = _GUID(
+        0x886D8EEB, 0x8CF2, 0x4446,
+        (ctypes.c_ubyte * 8)(0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99),
+    )
+    _FMTID_APPUSERMODEL = _GUID(
+        0x9F4C2855, 0x9F79, 0x4B39,
+        (ctypes.c_ubyte * 8)(0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3),
+    )
+    _PKEY_AUM_RELAUNCH_COMMAND = 2
+    _PKEY_AUM_RELAUNCH_ICON = 3
+    _PKEY_AUM_RELAUNCH_NAME = 4
+    _PKEY_AUM_ID = 5
+
+    _SHELL32.SHGetPropertyStoreForWindow.argtypes = [
+        wintypes.HWND, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p),
+    ]
+    _SHELL32.SHGetPropertyStoreForWindow.restype = ctypes.c_long
+    _OLE32.CoTaskMemAlloc.argtypes = [ctypes.c_size_t]
+    _OLE32.CoTaskMemAlloc.restype = ctypes.c_void_p
+    _OLE32.PropVariantClear.argtypes = [ctypes.POINTER(_PROPVARIANT)]
+    _OLE32.PropVariantClear.restype = ctypes.c_long
+    _USER32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    _USER32.GetAncestor.restype = wintypes.HWND
+
+    _PROPSTORE_RELEASE = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)
+    _PROPSTORE_SETVALUE = ctypes.WINFUNCTYPE(
+        ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_PROPERTYKEY), ctypes.POINTER(_PROPVARIANT),
+    )
+    _PROPSTORE_COMMIT = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)
+
+
+def default_relaunch_command(app_dir: str, script_rel: str, module_entry: str) -> str:
+    """Build a working-directory-independent relaunch command for Windows taskbar Jump Lists."""
+    exe = os.path.abspath(sys.executable)
+    if getattr(sys, "frozen", False):
+        return f'"{exe}"'
+    pythonw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    launcher = pythonw if sys.platform == "win32" and os.path.isfile(pythonw) else exe
+    script_path = os.path.join(app_dir, script_rel)
+    if os.path.isfile(script_path):
+        return f'"{launcher}" "{os.path.abspath(script_path)}"'
+    escaped_dir = os.path.abspath(app_dir).replace("\\", "\\\\").replace("'", "\\'")
+    return f'"{launcher}" -c "import sys; sys.path.insert(0, \'{escaped_dir}\'); {module_entry}"'
+
+
+def _resolve_window_hwnd(window) -> int:
+    try:
+        window.update_idletasks()
+    except Exception:
+        pass
+    try:
+        frame = window.wm_frame()
+        if isinstance(frame, str) and frame:
+            hwnd = int(frame, 16)
+            if hwnd:
+                return hwnd
+    except Exception:
+        pass
+    try:
+        wid = int(window.winfo_id())
+        if wid:
+            return int(_USER32.GetAncestor(wintypes.HWND(wid), 2) or wid)
+    except Exception:
+        pass
+    return 0
+
+
+def _write_persistent_taskbar_ico(icon_image, app_folder: str, theme_name: str, fallback_ico: str | None = None) -> str | None:
+    if sys.platform != "win32":
+        return None
+    if icon_image is not None:
+        tmp = None
+        try:
+            base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / app_folder
+            base.mkdir(parents=True, exist_ok=True)
+            slug = "".join(ch.lower() for ch in str(theme_name or "default") if ch.isalnum()) or "default"
+            dest = base / f"{app_folder.lower()}_taskbar_{slug}.ico"
+            if dest.is_file() and dest.stat().st_size > 0:
+                return str(dest)
+            tmp = base / f".{app_folder.lower()}_taskbar_{slug}.{os.getpid()}.tmp.ico"
+            icon_image.convert("RGBA").save(
+                str(tmp),
+                format="ICO",
+                sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
+            )
+            os.replace(str(tmp), str(dest))
+            return str(dest)
+        except Exception:
+            if tmp is not None:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError:
+                    pass
+    if fallback_ico and os.path.isfile(fallback_ico):
+        return os.path.abspath(fallback_ico)
+    return None
+
+
+def apply_window_taskbar_identity(
+    window,
+    *,
+    app_id: str,
+    display_name: str,
+    relaunch_command: str,
+    icon_image=None,
+    app_folder: str | None = None,
+    theme_name: str = "default",
+    fallback_ico: str | None = None,
+) -> bool:
+    """Set Windows taskbar Jump List name, icon, relaunch command, and AUMID on a top-level Tk window."""
+    if sys.platform != "win32":
+        return False
+    hwnd = _resolve_window_hwnd(window)
+    if not hwnd:
+        return False
+    ico_path = _write_persistent_taskbar_ico(
+        icon_image, app_folder or display_name, theme_name, fallback_ico=fallback_ico,
+    )
+    entries = [
+        (_PKEY_AUM_ID, app_id),
+        (_PKEY_AUM_RELAUNCH_NAME, display_name),
+        (_PKEY_AUM_RELAUNCH_COMMAND, relaunch_command),
+    ]
+    if ico_path:
+        entries.append((_PKEY_AUM_RELAUNCH_ICON, f"{ico_path},0"))
+    store = ctypes.c_void_p()
+    hr = _SHELL32.SHGetPropertyStoreForWindow(
+        wintypes.HWND(hwnd), ctypes.byref(_IID_IPROPERTYSTORE), ctypes.byref(store),
+    )
+    if hr != 0 or not store.value:
+        return False
+    vtable = ctypes.cast(ctypes.cast(store, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+    release = _PROPSTORE_RELEASE(vtable[2])
+    set_value = _PROPSTORE_SETVALUE(vtable[6])
+    commit = _PROPSTORE_COMMIT(vtable[7])
+    try:
+        for pid, text in entries:
+            if not text:
+                continue
+            pkey = _PROPERTYKEY(_FMTID_APPUSERMODEL, pid)
+            raw = (text + "\0").encode("utf-16-le")
+            mem = _OLE32.CoTaskMemAlloc(len(raw))
+            if not mem:
+                return False
+            ctypes.memmove(mem, raw, len(raw))
+            pv = _PROPVARIANT(vt=_VT_LPWSTR, pwszVal=mem)
+            try:
+                if set_value(store, ctypes.byref(pkey), ctypes.byref(pv)) != 0:
+                    return False
+            finally:
+                _OLE32.PropVariantClear(ctypes.byref(pv))
+        return commit(store) == 0
+    finally:
+        release(store)
+
+
+def clear_window_taskbar_identity(window) -> bool:
+    """Clear per-window AppUserModel properties before destroying the window."""
+    if sys.platform != "win32":
+        return False
+    hwnd = _resolve_window_hwnd(window)
+    if not hwnd:
+        return False
+    store = ctypes.c_void_p()
+    hr = _SHELL32.SHGetPropertyStoreForWindow(
+        wintypes.HWND(hwnd), ctypes.byref(_IID_IPROPERTYSTORE), ctypes.byref(store),
+    )
+    if hr != 0 or not store.value:
+        return False
+    vtable = ctypes.cast(ctypes.cast(store, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+    release = _PROPSTORE_RELEASE(vtable[2])
+    set_value = _PROPSTORE_SETVALUE(vtable[6])
+    commit = _PROPSTORE_COMMIT(vtable[7])
+    try:
+        empty = _PROPVARIANT(vt=_VT_EMPTY)
+        for pid in (_PKEY_AUM_RELAUNCH_COMMAND, _PKEY_AUM_RELAUNCH_ICON, _PKEY_AUM_RELAUNCH_NAME, _PKEY_AUM_ID):
+            pkey = _PROPERTYKEY(_FMTID_APPUSERMODEL, pid)
+            set_value(store, ctypes.byref(pkey), ctypes.byref(empty))
+        return commit(store) == 0
+    finally:
+        release(store)
+
 
 _CLASS_SEQ = 0
 _DEFAULT_TRAY_ASSET = "vb_assets/artwork/vaalauras_logo.png"

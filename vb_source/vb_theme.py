@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 import sys
 import tkinter as tk
+from tkinter import ttk
 
 from PIL import Image, ImageDraw, ImageOps, ImageTk
 
@@ -239,6 +240,33 @@ def get_theme(name: str | None) -> AppTheme:
 def hex_to_rgba(hex_color: str, alpha: int = 255) -> tuple[int, int, int, int]:
     h = hex_color.lstrip("#")
     return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), alpha)
+
+
+def apply_ttk_theme(widget: tk.Misc, theme: AppTheme) -> None:
+    """Style ttk scrollbars with the active theme (matching VaalAuras) instead of native Windows white."""
+    try:
+        style = ttk.Style(widget)
+        if style.theme_use() != "clam":
+            style.theme_use("clam")
+        for style_name in ("VaalBattles.Vertical.TScrollbar", "Vertical.TScrollbar"):
+            style.configure(
+                style_name,
+                background=theme.panel_3,
+                troughcolor=theme.panel,
+                arrowcolor=theme.accent,
+                bordercolor=theme.panel,
+                lightcolor=theme.panel_3,
+                darkcolor=theme.panel_3,
+                gripcount=0,
+                relief="flat",
+            )
+            style.map(
+                style_name,
+                background=[("pressed", theme.accent_hi), ("active", theme.accent)],
+                arrowcolor=[("pressed", theme.panel), ("active", theme.accent_hi)],
+            )
+    except Exception:
+        pass
 
 
 def apply_dark_titlebar(window: tk.Misc, theme: AppTheme):
