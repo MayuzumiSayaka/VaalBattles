@@ -440,8 +440,8 @@
           "text": "Deals 100% more Damage to Troops Vulnerable to Fire. Deals 50% less Damage to Troops Resistant to Fire"
         }
       ],
-      "portrait_small": "SmallPortraitArcher.webp",
-      "portrait_medium": "MediumPortraitArcher.webp"
+      "portrait_small": "SmallPortraitTwilightOrderArcher.webp",
+      "portrait_medium": "MediumPortraitTwilightOrderArcher.webp"
     },
     {
       "id": "Righteous_Axewielder",
@@ -465,8 +465,8 @@
           "text": "Deals 100% more Damage to Troops Vulnerable to Fire. Deals 50% less Damage to Troops Resistant to Fire"
         }
       ],
-      "portrait_small": "SmallPortraitAxe.webp",
-      "portrait_medium": "MediumPortraitAxe.webp"
+      "portrait_small": "SmallPortraitTwilightOrderAxe.webp",
+      "portrait_medium": "MediumPortraitTwilightOrderAxe.webp"
     },
     {
       "id": "Twilight_Order_Priest",
@@ -485,8 +485,8 @@
         "Vulnerable to fire"
       ],
       "mods": [],
-      "portrait_small": "SmallPortraitCleric.webp",
-      "portrait_medium": "MediumPortraitCleric.webp"
+      "portrait_small": "SmallPortraitTwilightOrderCleric.webp",
+      "portrait_medium": "MediumPortraitTwilightOrderCleric.webp"
     },
     {
       "id": "Twilight_Order_Officer",
@@ -510,8 +510,8 @@
           "text": "Adjacent Allied Troops have Endurance"
         }
       ],
-      "portrait_small": "SmallPortraitOfficer.webp",
-      "portrait_medium": "MediumPortraitOfficer.webp"
+      "portrait_small": "SmallPortraitTwilightOrderOfficer.webp",
+      "portrait_medium": "MediumPortraitTwilightOrderOfficer.webp"
     },
     {
       "id": "Twilight_Order_Soldier",
@@ -535,8 +535,8 @@
           "text": "75% less Damage taken from Enemy Ranged Damage"
         }
       ],
-      "portrait_small": "SmallPortraitSoldier.webp",
-      "portrait_medium": "MediumPortraitSoldier.webp"
+      "portrait_small": "SmallPortraitTwilightOrderSoldier.webp",
+      "portrait_medium": "MediumPortraitTwilightOrderSoldier.webp"
     },
     {
       "id": "Ezomyte_Soldier",
@@ -664,8 +664,8 @@
           "text": "Takes no damage from Unholy Magic"
         }
       ],
-      "portrait_small": "SmallPortraitKnightUpgrade.webp",
-      "portrait_medium": "MediumPortraitKnightUpgrade.webp"
+      "portrait_small": "SmallPortraitEzomyteKnightUpgrade.webp",
+      "portrait_medium": "MediumPortraitEzomyteKnightUpgrade.webp"
     },
     {
       "id": "Ezomyte_Longbowman",
