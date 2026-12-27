@@ -104,22 +104,25 @@ class Squad:
     tier: int = 0            # 0 = Regular (1.0x), 1 = Veteran (+50%), 2 = Elite (+100%)
     source: str = "army"     # "army" or "reserve"
     reserve_index: int = -1  # 0..31 slot index in RESERVE TROOPS grid when source == "reserve"
+    tier_mult: float = field(init=False, repr=False, compare=False, hash=False)
+    unit_power: float = field(init=False, repr=False, compare=False, hash=False)
+    total_power: int = field(init=False, repr=False, compare=False, hash=False)
+    total_gold: int = field(init=False, repr=False, compare=False, hash=False)
+    _base_hp_tot: float = field(init=False, repr=False, compare=False, hash=False)
+    _base_dps_tot: float = field(init=False, repr=False, compare=False, hash=False)
 
-    @property
-    def tier_mult(self) -> float:
-        return TIER_MULTIPLIERS[self.tier] if 0 <= self.tier < len(TIER_MULTIPLIERS) else 1.0
-
-    @property
-    def unit_power(self) -> float:
-        return self.troop.power * self.tier_mult
-
-    @property
-    def total_power(self) -> int:
-        return int(round(self.troop.power * self.tier_mult * max(0, self.count)))
-
-    @property
-    def total_gold(self) -> int:
-        return self.troop.effective_gold_cost * max(0, self.count)
+    def __post_init__(self):
+        tm = TIER_MULTIPLIERS[self.tier] if 0 <= self.tier < len(TIER_MULTIPLIERS) else 1.0
+        cnt = max(0, self.count)
+        tr = self.troop
+        up = tr.power * tm
+        base_hp, base_dmg = _calibrated_base_stats(tr)
+        object.__setattr__(self, "tier_mult", tm)
+        object.__setattr__(self, "unit_power", up)
+        object.__setattr__(self, "total_power", int(round(up * cnt)))
+        object.__setattr__(self, "total_gold", tr.effective_gold_cost * cnt)
+        object.__setattr__(self, "_base_hp_tot", base_hp * tm * cnt)
+        object.__setattr__(self, "_base_dps_tot", base_dmg * tm * (2.0 if tr.hits_twice else 1.0) * cnt)
 
     @property
     def display_name(self) -> str:
@@ -841,9 +844,8 @@ def _fast_static_prescore(
             if tr.is_melee and adj_ltng:
                 buff_cnt += 1
 
-            base_hp, base_dmg = _calibrated_base_stats(tr)
-            p_hp_tot = base_hp * sq.tier_mult * hp_mult * sq.count
-            p_dps_tot = base_dmg * sq.tier_mult * dmg_mult * (2.0 if tr.hits_twice else 1.0) * sq.count
+            p_hp_tot = sq._base_hp_tot * hp_mult
+            p_dps_tot = sq._base_dps_tot * dmg_mult
             if row == 1 and not tr.can_attack_from_backline:
                 p_dps_tot *= 0.65
             elif row == 1 and tr.is_thrown_melee:

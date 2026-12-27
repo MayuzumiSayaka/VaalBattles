@@ -354,7 +354,8 @@ class SessionLogger:
             elif actual.get("status") == "fighting":
                 p_end = int(actual.get("player_end", 0))
                 e_end = int(actual.get("enemy_end", 0))
-                if e_end <= 0 and p_end > 0:
+                e_start = max(1, int(actual.get("enemy_start", 0)))
+                if p_end > 0 and (e_end <= 0 or e_end <= int(e_start * 0.12)):
                     actual["status"] = "victory"
                 elif p_end <= 0 and e_end > 0:
                     actual["status"] = "defeat"

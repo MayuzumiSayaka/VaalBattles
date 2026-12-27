@@ -848,7 +848,11 @@ class VaalBattlesApp:
         self._last_live_sim_ratios: tuple[float, float] | None = None
         self._live_miss_polls = 0
         self._live_start_streak = 0
+        self._live_p_drop_streak = 0
+        self._live_e_drop_streak = 0
         self._live_saw_prep = False
+        self._last_atlas_enemy_slots: dict[int, object] = {}
+        self._last_atlas_enemy_power: int | None = None
         self._live_p_init = 0
         self._live_e_init = 0
         self._live_p_cap = 0
@@ -2238,6 +2242,8 @@ class VaalBattlesApp:
         if scan.screen_type == "atlas_map":
             self._watch_reserves_scan = False
             self._disarm_live_battle(clear_update=True)
+            self._last_atlas_enemy_slots = dict(scan.enemy_slots)
+            self._last_atlas_enemy_power = scan.enemy_total_power
             self.enemy_grid = scan.enemy_grid()
             self.current_player_grid = [None] * NUM_SLOTS
             self.last_required_power = scan.required_power or 0
@@ -2276,6 +2282,7 @@ class VaalBattlesApp:
         else:
             self.siege_slot_var.set("Auto")
 
+        self._apply_atlas_eb1_memory(scan)
         self.enemy_grid = scan.enemy_grid()
         self.current_player_grid = scan.player_grid()
         self.roster = [None] * NUM_SLOTS
@@ -2295,6 +2302,33 @@ class VaalBattlesApp:
         self.btn_view_toggle.configure(text="Viewing: Optimal")
         self._active_battle_is_live_scan = True
         self.run_solver(show_overlay=show_overlay, scan_time_s=scan_s, record_battle=True, replace_active_battle=False)
+
+    def _apply_atlas_eb1_memory(self, scan: ScanResult) -> bool:
+        """Carry over exact EB1 (slot 4) troop from the matching Atlas Map scan when hidden under the BATTLEFIELD banner."""
+        prev_slots = getattr(self, "_last_atlas_enemy_slots", None)
+        if not prev_slots or 4 not in scan.enemy_slots or 4 not in prev_slots:
+            return False
+        bf_eb1 = scan.enemy_slots[4]
+        at_eb1 = prev_slots[4]
+        if not getattr(bf_eb1, "inferred", False) or getattr(at_eb1, "inferred", False):
+            return False
+        same_troop_slots = sum(
+            1 for idx in range(NUM_SLOTS)
+            if idx != 4 and idx in scan.enemy_slots and idx in prev_slots
+            and scan.enemy_slots[idx].troop.id == prev_slots[idx].troop.id
+        )
+        if same_troop_slots < 5:
+            return False
+        prev_pwr = getattr(self, "_last_atlas_enemy_power", None)
+        same_total = bool(prev_pwr and scan.enemy_total_power and int(prev_pwr) == int(scan.enemy_total_power))
+        same_count = int(at_eb1.count) == int(bf_eb1.count)
+        if not (same_total or same_count):
+            return False
+        bf_eb1.troop = at_eb1.troop
+        bf_eb1.confidence = at_eb1.confidence
+        bf_eb1.inferred = False
+        scan.warnings = [w for w in scan.warnings if "Enemy Back 1" not in w]
+        return True
 
     def _run_pool_solver(self, *, show_overlay: bool, scan_time_s: float | None = None, overlay_mode: str = "atlas_map"):
         if self._busy:
@@ -3624,6 +3658,8 @@ class VaalBattlesApp:
         self._live_e_last = max(0, min(self._live_e_init, int(e_now)))
         self._live_battle_active = True
         self._live_miss_polls = 0
+        self._live_p_drop_streak = 0
+        self._live_e_drop_streak = 0
         self._last_live_sim_ts = 0.0
         self._last_live_sim_ratios = None
         if hasattr(self, "scanner") and hasattr(self.scanner, "reset_live_ocr_cache"):
@@ -3814,13 +3850,35 @@ class VaalBattlesApp:
             self._live_start_streak = 0
             return
 
-        # Active combat: clamp monotonically so explosion/flash OCR glitches never spike upward
+        # Active combat: clamp monotonically and require 2 consecutive polls for sudden huge drops (prevents 1-frame 0 glitches -> false DEFEAT)
         new_p = self._live_p_last
         new_e = self._live_e_last
+        p_init_safe = max(1, int(self._live_p_init))
+        e_init_safe = max(1, int(self._live_e_init))
         if p_val is not None and 0 <= p_val <= self._live_p_last:
-            new_p = p_val
+            huge_p_drop = (p_val == 0 and self._live_p_last > 0) or ((self._live_p_last - p_val) > p_init_safe * 0.45)
+            if huge_p_drop:
+                self._live_p_drop_streak = getattr(self, "_live_p_drop_streak", 0) + 1
+                if self._live_p_drop_streak >= 2:
+                    new_p = p_val
+                    self._live_p_drop_streak = 0
+            else:
+                self._live_p_drop_streak = 0
+                new_p = p_val
+        else:
+            self._live_p_drop_streak = 0
         if e_val is not None and 0 <= e_val <= self._live_e_last:
-            new_e = e_val
+            huge_e_drop = (e_val == 0 and self._live_e_last > e_init_safe * 0.45) or ((self._live_e_last - e_val) > e_init_safe * 0.45)
+            if huge_e_drop:
+                self._live_e_drop_streak = getattr(self, "_live_e_drop_streak", 0) + 1
+                if self._live_e_drop_streak >= 2:
+                    new_e = e_val
+                    self._live_e_drop_streak = 0
+            else:
+                self._live_e_drop_streak = 0
+                new_e = e_val
+        else:
+            self._live_e_drop_streak = 0
         if new_p != self._live_p_last or new_e != self._live_e_last or self.last_live_update is None:
             self._live_p_last = new_p
             self._live_e_last = new_e

@@ -97,6 +97,9 @@ class Troop:
     never_removed: bool
     always_removed: bool
 
+    def __hash__(self) -> int:
+        return hash(self.id)
+
     @property
     def effective_gold_cost(self) -> int:
         if self.atlas_cost > 0:

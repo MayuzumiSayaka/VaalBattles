@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 APP_NAME = "VaalBattles"
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.9.0"
 APP_USER_MODEL_ID = "VaalBattles.Poe2BattleSolver"
 DEPS_FINGERPRINT = "py312-torch-easyocr-cv-dml-v1"
 

@@ -528,8 +528,8 @@ class _FastDigitOcr:
         n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
         min_h = max(6, int(round(7.0 * scale)))
         max_h = max(18, int(round(26.0 * scale)))
-        min_w = max(2, int(round(2.5 * scale)))
-        min_area = max(8, int(round(10.0 * scale * scale)))
+        min_w = max(2, int(round(2.0 * scale)))
+        min_area = max(6, int(round(7.0 * scale * scale)))
 
         cands: list[tuple[int, int, int, int, int, int]] = []
         for lb in range(1, n_labels):
@@ -568,7 +568,8 @@ class _FastDigitOcr:
 
         best_band.sort(key=lambda c: c[1])
         med_h = float(np.median([c[4] for c in best_band]))
-        max_gap = max(11, int(round(med_h * 1.15)))
+        # Inside single-number card plaques, bridge dropped-comma gaps (e.g. '1,242') without splitting off leading '1'.
+        max_gap = max(14, int(round(med_h * 1.45))) if has_plaque_box else max(11, int(round(med_h * 1.15)))
         groups: list[list[tuple[int, int, int, int, int, int]]] = [[best_band[0]]]
         for c in best_band[1:]:
             prev = groups[-1][-1]
@@ -652,6 +653,8 @@ class BattlefieldScanner:
         self._siege_template: np.ndarray | None = None
         self._scaled_small_cache: dict[int, list[tuple[str, np.ndarray, np.ndarray]]] = {}
         self._scaled_med_cache: dict[tuple[int, int], tuple[list[tuple[str, np.ndarray]], np.ndarray]] = {}
+        self._atlas_search_tmpl_cache: dict[tuple[int, int, float], list[tuple[str, np.ndarray]]] = {}
+        self._small_search_tmpl_cache: dict[tuple[int, int, float], list[tuple[str, np.ndarray]]] = {}
         self._scaled_chevron_cache: dict[int, dict[int, tuple[np.ndarray, np.ndarray]]] = {}
         self._live_ocr_cache: dict[str, tuple[np.ndarray, object]] = {}
         self._reserves_roi_thumbs: dict[str, np.ndarray] = {}
@@ -1015,16 +1018,23 @@ class BattlefieldScanner:
         if zone.shape[0] < inner_sz or zone.shape[1] < inner_sz:
             return None
 
-        # Downscale 0.5x for blazing-fast (<80ms) full-field candidate discovery across all 71 portraits
+        # Downscale 0.5x with cached inner templates for fast full-field candidate discovery across all 71 portraits
         ds = 0.5
         zone_s = cv2.resize(zone, None, fx=ds, fy=ds, interpolation=cv2.INTER_AREA)
         t_sz = max(12, int(round(inner_sz * ds)))
         min_dist_sq = (52.0 * scale) ** 2
 
+        cache_key = (sz, t_sz, ds)
+        search_tmpls = self._small_search_tmpl_cache.get(cache_key)
+        if search_tmpls is None:
+            search_tmpls = []
+            for _fname, tmpl, _mask in self._get_small_templates(sz):
+                inner_t = tmpl[inner_pad:inner_pad + inner_sz, inner_pad:inner_pad + inner_sz]
+                search_tmpls.append((_fname, cv2.resize(inner_t, (t_sz, t_sz), interpolation=cv2.INTER_AREA)))
+            self._small_search_tmpl_cache[cache_key] = search_tmpls
+
         peaks: list[tuple[float, float, float]] = []  # (score, full_cx, full_cy)
-        for _fname, tmpl, _mask in self._get_small_templates(sz):
-            inner_t = tmpl[inner_pad:inner_pad + inner_sz, inner_pad:inner_pad + inner_sz]
-            t_s = cv2.resize(inner_t, (t_sz, t_sz), interpolation=cv2.INTER_AREA)
+        for _fname, t_s in search_tmpls:
             if zone_s.shape[0] < t_s.shape[0] or zone_s.shape[1] < t_s.shape[1]:
                 continue
             res = cv2.matchTemplate(zone_s, t_s, cv2.TM_CCOEFF_NORMED)
@@ -2057,7 +2067,7 @@ class BattlefieldScanner:
         if zone.shape[0] < 80 or zone.shape[1] < 160:
             return None
 
-        ds = 0.5
+        ds = 0.375
         zone_s = cv2.resize(zone, None, fx=ds, fy=ds, interpolation=cv2.INTER_AREA)
 
         # Test both Endgame Atlas (75x65, step 81x70) and Campaign MISSIONS (94x82, step 101x88) popup scales!
@@ -2077,20 +2087,26 @@ class BattlefieldScanner:
             crop_h = max(16, int(round(cell_h * 0.72)))
             tx_off = max(2, int(round(cell_w * 0.16)))
             ty_off = max(2, int(round(crop_h * 0.10)))
-            templates, _ = self._get_medium_templates(cell_w, crop_h)
+            cache_key = (cell_w, crop_h, ds)
+            search_tmpls = self._atlas_search_tmpl_cache.get(cache_key)
+            if search_tmpls is None:
+                templates, _ = self._get_medium_templates(cell_w, crop_h)
+                search_tmpls = []
+                for _fname, tmpl in templates:
+                    tw_s = max(8, int(round(tmpl.shape[1] * ds)))
+                    th_s = max(8, int(round(tmpl.shape[0] * ds)))
+                    search_tmpls.append((_fname, cv2.resize(tmpl, (tw_s, th_s), interpolation=cv2.INTER_AREA)))
+                self._atlas_search_tmpl_cache[cache_key] = search_tmpls
 
             col_step = cs_ref * scale
             row_step = rs_ref * scale
-            nms_rad = max(10, int(round(28.0 * scale * ds)))
+            nms_rad = max(8, int(round(28.0 * scale * ds)))
             min_dist_sq = (42.0 * scale) ** 2
 
             peaks: list[tuple[float, float, float]] = []
-            for _fname, tmpl in templates:
-                tw_s = max(8, int(round(tmpl.shape[1] * ds)))
-                th_s = max(8, int(round(tmpl.shape[0] * ds)))
-                if zone_s.shape[0] < th_s or zone_s.shape[1] < tw_s:
+            for _fname, t_s in search_tmpls:
+                if zone_s.shape[0] < t_s.shape[0] or zone_s.shape[1] < t_s.shape[1]:
                     continue
-                t_s = cv2.resize(tmpl, (tw_s, th_s), interpolation=cv2.INTER_AREA)
                 res = cv2.matchTemplate(zone_s, t_s, cv2.TM_CCOEFF_NORMED)
                 for _ in range(5):
                     _, mv, _, ml = cv2.minMaxLoc(res)
@@ -2543,6 +2559,38 @@ class BattlefieldScanner:
             warnings=warnings,
         )
 
+    def _has_battlefield_power_bar(self, frame_bgr: np.ndarray) -> bool:
+        """Sub-millisecond check for PoE2's bottom-center gold/crimson Battlefield tug-of-war power bar."""
+        h, w = frame_bgr.shape[:2]
+        bar_box = ref_bottom_center_box_to_screen(*CENTER_POWER_BAR_REF, w, h)
+        bar = frame_bgr[bar_box[1]:bar_box[3], bar_box[0]:bar_box[2]]
+        if bar.size == 0:
+            return False
+        b = bar[:, :, 0].astype(np.int16)
+        g = bar[:, :, 1].astype(np.int16)
+        r = bar[:, :, 2].astype(np.int16)
+        bar_mask = ((r >= 70) & (r - g >= 24) & (r - b >= 24)) | ((r >= 95) & (g >= 70) & (r - b >= 35))
+        return float(bar_mask.mean()) >= 0.08 and float(bar_mask.any(axis=0).mean()) >= 0.45
+
+    def _is_battlefield_screen_fast(self, frame_bgr: np.ndarray) -> bool:
+        """Fast (~10ms) Battlefield screen check so scan_frame skips the full-screen Atlas search on live battlefields."""
+        if not self._has_battlefield_power_bar(frame_bgr):
+            return False
+        h, w = frame_bgr.shape[:2]
+        roster_boxes = [
+            ref_roster_box_to_screen(x0, y0, x1, y1, w, h)
+            for (y0, y1) in ROSTER_ROWS_REF_Y
+            for (x0, x1) in ROSTER_COLS_REF_X
+        ]
+        hits = 0
+        for idx in (0, 1, 2, 4, 5):
+            fname, score = self._match_card_cell(frame_bgr, roster_boxes[idx])
+            if fname and score >= 0.54:
+                hits += 1
+                if hits >= 2:
+                    return True
+        return False
+
     def scan_frame(self, frame_bgr: np.ndarray) -> ScanResult:
         """Auto-detect and analyze any PoE2 Conquerors screen (Reserves, Atlas Map, or Battlefield)."""
         if frame_bgr is None or frame_bgr.size == 0:
@@ -2556,12 +2604,18 @@ class BattlefieldScanner:
         if reserves_scan is not None:
             return reserves_scan
 
-        # 2. Atlas Map Node Preview popup
+        # 2. Fast-path Battlefield check (~10ms): skip full-screen Atlas popup search on live Battlefields
+        if self._is_battlefield_screen_fast(frame_bgr):
+            bf_scan = self._scan_battlefield_screen(frame_bgr, scale)
+            if bf_scan.battlefield_detected:
+                return bf_scan
+
+        # 3. Atlas Map Node Preview popup
         atlas_scan = self._scan_atlas_map_screen(frame_bgr, scale)
         if atlas_scan is not None:
             return atlas_scan
 
-        # 3. Live Battlefield screen (any biome)
+        # 4. Live Battlefield screen fallback (any biome)
         return self._scan_battlefield_screen(frame_bgr, scale)
 
     def scan_file(self, image_path: str) -> ScanResult:
