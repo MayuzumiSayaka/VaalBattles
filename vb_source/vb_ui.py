@@ -789,7 +789,12 @@ class VaalBattlesApp:
         self.scanner = BattlefieldScanner(self.catalog)
         self.settings = _load_settings()
         self.theme: AppTheme = get_theme(self.settings.get("theme"))
-        self.overlay = BattlefieldOverlay(self.root, self.theme)
+        self.overlay = BattlefieldOverlay(
+            self.root,
+            self.theme,
+            positions=self.settings.get("overlay_positions"),
+            on_positions_changed=self._on_overlay_positions_changed,
+        )
         self.session_log = SessionLogger(
             battle_limit=clamp_battle_log_limit(self.settings.get("battle_log_limit", DEFAULT_BATTLE_LOG_LIMIT)),
             initial_battles=self.settings.get("battle_history"),
@@ -1516,6 +1521,17 @@ class VaalBattlesApp:
             activeforeground="#3df58b", font=("Segoe UI", 9, "bold"), anchor="w", cursor="hand2",
         ).pack(fill="x", pady=2)
 
+        pos_row = tk.Frame(battle_box, bg=t.panel_2)
+        pos_row.pack(fill="x", pady=(6, 0))
+        tk.Label(
+            pos_row,
+            text="Drag floating overlay cards to move (double-click to reset).",
+            bg=t.panel_2, fg=t.muted, font=("Segoe UI", 8), anchor="w",
+        ).pack(side="left", fill="x", expand=True)
+        styled_button(
+            pos_row, "Reset Positions", self._reset_overlay_positions, t, padx=8, pady=3, font_size=8,
+        ).pack(side="right")
+
         tk.Label(
             bbody, text="WHEN MINIMIZING THE WINDOW",
             bg=t.panel, fg=t.accent_hi, font=("Segoe UI", 8, "bold"), anchor="w",
@@ -1760,10 +1776,19 @@ class VaalBattlesApp:
         self.settings["auto_save_log_dir"] = self.auto_save_log_dir_var.get().strip()
         self.settings["mc_simulations"] = int(self.mc_simulations_var.get())
         self.settings["hotkeys"] = dict(self.hotkeys)
+        self.settings["overlay_positions"] = self.overlay.get_positions()
         self.settings["saved_pool"] = _serialize_pool(self.saved_pool)
         self.settings["battle_log_limit"] = int(self.session_log.battle_limit)
         self.settings["battle_history"] = self.session_log.get_battles()
         _save_settings(self.settings)
+
+    def _on_overlay_positions_changed(self, positions: dict[str, list[float]]):
+        self.settings["overlay_positions"] = dict(positions)
+        self._save_prefs()
+
+    def _reset_overlay_positions(self):
+        self.overlay.reset_positions()
+        self.status_var.set("Restored default overlay card positions.")
 
     def _refresh_hotkey_labels(self):
         if hasattr(self, "scan_btn") and self.scan_btn.winfo_exists():
@@ -3416,7 +3441,9 @@ class VaalBattlesApp:
                     lower_current_thread_priority()
                     try:
                         mon = get_poe2_monitor_rect()
-                        frame = self.scanner.capture_reserves_frame_if_changed(mon, key="reserves_scroll")
+                        frame = self.scanner.capture_reserves_frame_if_changed(
+                            mon, key="reserves_scroll", prefer_window_capture=True
+                        )
                         if frame is None:
                             # Pixels held steady since previous poll: if a scroll change was pending, settle & OCR now!
                             cached_buf = getattr(self.scanner, "_reserves_frame_buf", None)

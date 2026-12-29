@@ -9,9 +9,11 @@ Supports three live overlay modes:
 from __future__ import annotations
 
 import ctypes
+import math
 import sys
 import time
 import tkinter as tk
+from typing import Callable
 
 from PIL import Image, ImageDraw, ImageTk
 
@@ -43,7 +45,29 @@ from vb_solver import (
 )
 from vb_theme import AppTheme, TRANSPARENT_KEY, get_theme, hex_to_rgba
 from vb_troops import ARTWORK_REL, load_portrait_pil
-from vb_win32 import format_catapult_keys_hint, make_click_through
+from vb_win32 import format_catapult_keys_hint, make_click_through, make_draggable_overlay
+
+OVERLAY_POSITION_KEYS: tuple[str, ...] = ("atlas_card", "top_hud", "live_battle_hud")
+
+
+def sanitize_overlay_positions(raw: object) -> dict[str, list[float]]:
+    """Validate saved normalized (rx, ry) overlay card positions in [0.0, 1.0]."""
+    out: dict[str, list[float]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for key in OVERLAY_POSITION_KEYS:
+        val = raw.get(key)
+        if not isinstance(val, (list, tuple)) or len(val) != 2:
+            continue
+        try:
+            rx = float(val[0])
+            ry = float(val[1])
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(rx) and math.isfinite(ry)):
+            continue
+        out[key] = [round(max(0.0, min(1.0, rx)), 5), round(max(0.0, min(1.0, ry)), 5)]
+    return out
 
 # High-contrast distinct colors per battlefield slot so players can match Roster -> Slot at a glance!
 SLOT_COLORS: tuple[str, ...] = (
@@ -246,16 +270,27 @@ class _Win32LayeredGlowCard:
 
 
 class BattlefieldOverlay:
-    """Full-monitor click-through Tk overlay for Battlefield, Reserves Glow 2, and Atlas Map."""
+    """Click-through full-monitor overlay plus draggable floating HUD cards for PoE2 screens."""
 
-    def __init__(self, root: tk.Misc, theme: AppTheme | None = None):
+    def __init__(
+        self,
+        root: tk.Misc,
+        theme: AppTheme | None = None,
+        *,
+        positions: dict[str, list[float]] | None = None,
+        on_positions_changed: Callable[[dict[str, list[float]]], None] | None = None,
+    ):
         self.root = root
         self.theme = theme or get_theme("Vaal")
         self.win: tk.Toplevel | None = None
         self.canvas: tk.Canvas | None = None
+        self._hud_win: tk.Toplevel | None = None
+        self._hud_canvas: tk.Canvas | None = None
+        self._full_active = False
+        self._hud_active = False
         self._visible = False
         self._fg_shown = True
-        self._mode: str = "battlefield"  # "battlefield" | "reserves_highlight" | "reserves_saved" | "atlas_map"
+        self._mode: str = "battlefield"  # "battlefield" | "reserves_highlight" | "reserves_saved" | "atlas_map" | "live_battle"
         self._photos: list[ImageTk.PhotoImage] = []
         self._monitor: dict[str, int] | None = None
         self._last_report: SolveReport | None = None
@@ -263,6 +298,7 @@ class BattlefieldOverlay:
         self._last_loadout: LoadoutRecommendation | None = None
         self._last_live_update: LiveBattleUpdate | None = None
         self._last_pool: list[Squad] = []
+        self._last_has_reserves: bool = True
         self._last_reserves_x_offset_ref: float = 0.0
         self._last_reserves_y_offset_ref: float = 0.0
         self._last_reserves_max_rows: int = 8
@@ -270,6 +306,16 @@ class BattlefieldOverlay:
         self._last_saved_counts: tuple[int, int] = (0, 0)
         self._last_saved_scroll_flags: tuple[bool, bool, bool] = (False, False, False)
         self._last_hotkeys: dict[str, str] = {"scan": "F7", "toggle_overlay": "F8"}
+        # Saved normalized (rx, ry) positions for draggable floating cards ("atlas_card", "top_hud", "live_battle_hud")
+        self._positions: dict[str, list[float]] = sanitize_overlay_positions(positions)
+        self._on_positions_changed = on_positions_changed
+        self._hud_widget_key: str | None = None
+        self._hud_x: int = 0
+        self._hud_y: int = 0
+        self._hud_w: int = 0
+        self._hud_h: int = 0
+        self._hud_geom: str | None = None
+        self._drag_state: tuple[int, int, int, int, int, int, bool] | None = None
         # Rotating Glow 2 state (Win32 layered windows + Tk fallback canvas items)
         self._glow_cards: list[_Win32LayeredGlowCard] = []
         self._reusable_glow_cards: dict[tuple[int, int, int, int, tuple[int, int, int], bool], list[_Win32LayeredGlowCard]] = {}
@@ -289,6 +335,170 @@ class BattlefieldOverlay:
     @property
     def mode(self) -> str:
         return self._mode
+
+    def get_positions(self) -> dict[str, list[float]]:
+        return {k: list(v) for k, v in self._positions.items()}
+
+    def reset_positions(self, widget_key: str | None = None):
+        if widget_key is None:
+            if not self._positions:
+                return
+            self._positions.clear()
+        else:
+            if widget_key not in self._positions:
+                return
+            self._positions.pop(widget_key, None)
+        self._live_hud_items.clear()
+        self._live_hud_geom = None
+        if self._on_positions_changed is not None:
+            try:
+                self._on_positions_changed(self.get_positions())
+            except Exception:
+                pass
+        if self._visible:
+            self.show_existing()
+
+    def _resolve_hud_pos(
+        self,
+        widget_key: str,
+        default_x: int,
+        default_y: int,
+        hud_w: int,
+        hud_h: int,
+        mon_w: int,
+        mon_h: int,
+    ) -> tuple[int, int]:
+        if self._drag_state is not None and self._hud_widget_key == widget_key:
+            x, y = self._hud_x, self._hud_y
+        elif widget_key in self._positions:
+            rx, ry = self._positions[widget_key]
+            x = int(round(rx * mon_w))
+            y = int(round(ry * mon_h))
+        else:
+            x, y = default_x, default_y
+        x = max(0, min(max(0, mon_w - hud_w), int(x)))
+        y = max(0, min(max(0, mon_h - hud_h), int(y)))
+        return x, y
+
+    def _ensure_hud_window(
+        self,
+        widget_key: str,
+        monitor: dict[str, int],
+        x: int,
+        y: int,
+        hud_w: int,
+        hud_h: int,
+    ) -> tk.Canvas:
+        mon_left = int(monitor.get("left", 0))
+        mon_top = int(monitor.get("top", 0))
+        hud_w = max(80, int(hud_w))
+        hud_h = max(40, int(hud_h))
+        target_geom = f"{hud_w}x{hud_h}+{mon_left + x}+{mon_top + y}"
+        created = False
+        if self._hud_win is None or not self._hud_win.winfo_exists():
+            win = tk.Toplevel(self.root)
+            win.title("VaalBattles Overlay")
+            win.overrideredirect(True)
+            win.attributes("-topmost", True)
+            win.configure(bg=self.theme.panel)
+            canvas = tk.Canvas(win, bg=self.theme.panel, bd=0, highlightthickness=0, cursor="fleur")
+            canvas.pack(fill="both", expand=True)
+            canvas.bind("<ButtonPress-1>", self._on_hud_press)
+            canvas.bind("<B1-Motion>", self._on_hud_drag)
+            canvas.bind("<ButtonRelease-1>", self._on_hud_release)
+            canvas.bind("<Double-Button-1>", self._on_hud_double_click)
+            self._hud_win = win
+            self._hud_canvas = canvas
+            self._hud_geom = None
+            created = True
+        assert self._hud_win is not None and self._hud_canvas is not None
+        self._hud_canvas.configure(bg=self.theme.panel)
+        self._hud_win.configure(bg=self.theme.panel)
+        was_hidden = (not self._hud_active) or (not self._fg_shown)
+        if created or self._hud_geom != target_geom:
+            self._hud_win.geometry(target_geom)
+            self._hud_win.update_idletasks()
+            self._hud_geom = target_geom
+        if created or was_hidden:
+            self._hud_win.deiconify()
+        make_draggable_overlay(self._hud_win, no_activate=True)
+        self._hud_widget_key = widget_key
+        self._hud_x = int(x)
+        self._hud_y = int(y)
+        self._hud_w = hud_w
+        self._hud_h = hud_h
+        self._hud_active = True
+        return self._hud_canvas
+
+    def _on_hud_press(self, event):
+        if not self._hud_active or self._hud_win is None:
+            return
+        self._drag_state = (
+            int(event.x_root),
+            int(event.y_root),
+            int(self._hud_x),
+            int(self._hud_y),
+            int(self._hud_w),
+            int(self._hud_h),
+            False,
+        )
+
+    def _on_hud_drag(self, event):
+        if self._drag_state is None or self._hud_win is None or not self._hud_win.winfo_exists():
+            return
+        sx, sy, ox, oy, hw, hh, moved = self._drag_state
+        dx = int(event.x_root) - sx
+        dy = int(event.y_root) - sy
+        if not moved and (abs(dx) >= 2 or abs(dy) >= 2):
+            moved = True
+        mon = self._monitor or {"left": 0, "top": 0, "width": 1920, "height": 1080}
+        mon_left = int(mon.get("left", 0))
+        mon_top = int(mon.get("top", 0))
+        mon_w = max(1, int(mon.get("width", 1920)))
+        mon_h = max(1, int(mon.get("height", 1080)))
+        nx = max(0, min(max(0, mon_w - hw), ox + dx))
+        ny = max(0, min(max(0, mon_h - hh), oy + dy))
+        self._drag_state = (sx, sy, ox, oy, hw, hh, moved)
+        self._hud_x = nx
+        self._hud_y = ny
+        geom = f"{hw}x{hh}+{mon_left + nx}+{mon_top + ny}"
+        self._hud_win.geometry(geom)
+        self._hud_geom = geom
+        if self._mode == "live_battle":
+            self._live_hud_geom = geom
+
+    def _on_hud_release(self, _event):
+        state = self._drag_state
+        self._drag_state = None
+        if state is None or not state[6] or not self._hud_widget_key:
+            return
+        mon = self._monitor or {"width": 1920, "height": 1080}
+        mon_w = max(1, int(mon.get("width", 1920)))
+        mon_h = max(1, int(mon.get("height", 1080)))
+        rx = round(max(0.0, min(1.0, self._hud_x / float(mon_w))), 5)
+        ry = round(max(0.0, min(1.0, self._hud_y / float(mon_h))), 5)
+        self._positions[self._hud_widget_key] = [rx, ry]
+        if self._on_positions_changed is not None:
+            try:
+                self._on_positions_changed(self.get_positions())
+            except Exception:
+                pass
+
+    def _on_hud_double_click(self, _event):
+        self._drag_state = None
+        if self._hud_widget_key and self._hud_widget_key in self._positions:
+            self.reset_positions(self._hud_widget_key)
+
+    def _hide_full_window(self):
+        self._full_active = False
+        if self.win is not None and self.win.winfo_exists():
+            self.win.withdraw()
+
+    def _hide_hud_window(self):
+        self._hud_active = False
+        self._drag_state = None
+        if self._hud_win is not None and self._hud_win.winfo_exists():
+            self._hud_win.withdraw()
 
     def set_theme(self, theme: AppTheme):
         self.theme = theme
@@ -410,12 +620,13 @@ class BattlefieldOverlay:
         self._monitor = dict(monitor)
         if hotkeys:
             self._last_hotkeys = dict(hotkeys)
-        was_hidden = (not self._visible) or (not self._fg_shown)
+        was_hidden = (not self._full_active) or (not self._fg_shown)
         self._ensure_window(self._monitor)
         assert self.win is not None and self.canvas is not None
         if was_hidden:
             self.win.deiconify()
             make_click_through(self.win, no_activate=True)
+        self._full_active = True
         self._visible = True
         self._fg_shown = True
         c = self.canvas
@@ -426,18 +637,25 @@ class BattlefieldOverlay:
         return c, w, h, h / REFERENCE_H
 
     def set_foreground_shown(self, shown: bool):
-        """Temporarily withdraw/restore both the Tk overlay and Win32 Glow 2 cards on PoE2 alt-tab."""
+        """Temporarily withdraw/restore active overlay windows and Win32 Glow 2 cards on PoE2 alt-tab."""
         if not self._visible:
             return
         if shown == self._fg_shown:
             return
         self._fg_shown = shown
-        if self.win is not None and self.win.winfo_exists():
+        if self._full_active and self.win is not None and self.win.winfo_exists():
             if shown:
                 self.win.deiconify()
                 make_click_through(self.win, no_activate=True)
             else:
                 self.win.withdraw()
+        if self._hud_active and self._hud_win is not None and self._hud_win.winfo_exists():
+            if shown:
+                self._hud_win.deiconify()
+                make_draggable_overlay(self._hud_win, no_activate=True)
+            else:
+                self._drag_state = None
+                self._hud_win.withdraw()
         for card in self._glow_cards:
             card.set_visible(shown)
 
@@ -447,20 +665,28 @@ class BattlefieldOverlay:
         self._clear_glow_cards()
         self._live_hud_items.clear()
         self._live_hud_geom = None
-        if self.win is not None and self.win.winfo_exists():
-            self.win.withdraw()
+        self._hide_full_window()
+        self._hide_hud_window()
 
     def destroy(self):
         self._visible = False
         self._fg_shown = False
+        self._full_active = False
+        self._hud_active = False
+        self._drag_state = None
         self._clear_glow_cards()
         self._live_hud_items.clear()
         self._live_hud_geom = None
         self._last_geom = None
+        self._hud_geom = None
         if self.win is not None and self.win.winfo_exists():
             self.win.destroy()
+        if self._hud_win is not None and self._hud_win.winfo_exists():
+            self._hud_win.destroy()
         self.win = None
         self.canvas = None
+        self._hud_win = None
+        self._hud_canvas = None
         self._photos.clear()
 
     def show_existing(self):
@@ -490,36 +716,59 @@ class BattlefieldOverlay:
             )
         elif self._mode == "atlas_map" and self._last_loadout is not None:
             self.render_atlas_summary(
-                self._last_loadout, self._last_pool, self._monitor, scan=self._last_scan, hotkeys=self._last_hotkeys
+                self._last_loadout,
+                self._last_pool,
+                self._monitor,
+                scan=self._last_scan,
+                has_reserves=self._last_has_reserves,
+                hotkeys=self._last_hotkeys,
             )
         elif self._mode == "live_battle" and self._last_live_update is not None:
             self.render_live_battle(self._last_live_update, self._monitor, hotkeys=self._last_hotkeys)
         elif self._last_report is not None:
             self.render(self._last_report, self._last_scan, self._monitor, hotkeys=self._last_hotkeys)
 
-    def _draw_top_hud(self, c: tk.Canvas, scale: float, title_line: str, sub_line: str, accent_col: str):
-        hud_x = int(round(22 * scale))
-        hud_y = int(round(20 * scale))
-        hud_w = int(round(max(490, len(title_line) * 6.8 + 44, len(sub_line) * 5.6 + 44) * scale))
+    def _draw_top_hud(self, _c: tk.Canvas | None, scale: float, title_line: str, sub_line: str, accent_col: str):
+        mon = self._monitor or {"left": 0, "top": 0, "width": 1920, "height": 1080}
+        mon_w = int(mon.get("width", 1920))
+        mon_h = int(mon.get("height", 1080))
+        hud_w = min(
+            max(160, mon_w - 16),
+            int(round(max(490, len(title_line) * 6.8 + 58, len(sub_line) * 5.6 + 58) * scale)),
+        )
         hud_h = int(round(62 * scale))
-        c.create_rectangle(
-            hud_x, hud_y, hud_x + hud_w, hud_y + hud_h,
+        def_x = int(round(22 * scale))
+        def_y = int(round(20 * scale))
+        hud_x, hud_y = self._resolve_hud_pos("top_hud", def_x, def_y, hud_w, hud_h, mon_w, mon_h)
+        hc = self._ensure_hud_window("top_hud", mon, hud_x, hud_y, hud_w, hud_h)
+        hc.delete("all")
+        hc.create_rectangle(
+            1, 1, hud_w - 1, hud_h - 1,
             fill=self.theme.panel, outline=self.theme.accent, width=2,
         )
-        c.create_rectangle(
-            hud_x, hud_y, hud_x + int(round(6 * scale)), hud_y + hud_h,
+        hc.create_rectangle(
+            1, 1, max(4, int(round(6 * scale))), hud_h - 1,
             fill=accent_col, outline="",
         )
-        c.create_text(
-            hud_x + int(round(16 * scale)), hud_y + int(round(20 * scale)),
+        hc.create_text(
+            int(round(16 * scale)), int(round(20 * scale)),
             anchor="w", text=title_line, fill=self.theme.text,
             font=("Segoe UI", max(8, int(round(9.5 * scale))), "bold"),
         )
-        c.create_text(
-            hud_x + int(round(16 * scale)), hud_y + int(round(44 * scale)),
+        hc.create_text(
+            int(round(16 * scale)), int(round(44 * scale)),
             anchor="w", text=sub_line, fill=self.theme.muted,
             font=("Segoe UI", max(7, int(round(8 * scale)))),
         )
+        # Subtle 6-dot drag grip on right edge
+        gx = hud_w - int(round(16 * scale))
+        gy0 = int(round(21 * scale))
+        dot_r = max(1, int(round(1.5 * scale)))
+        for row in range(3):
+            for col in range(2):
+                dx = gx + col * int(round(5 * scale))
+                dy = gy0 + row * int(round(6 * scale))
+                hc.create_oval(dx - dot_r, dy - dot_r, dx + dot_r, dy + dot_r, fill=self.theme.muted, outline="")
 
     def _attach_glow2_card(
         self,
@@ -1034,11 +1283,22 @@ class BattlefieldOverlay:
         scroll_has_above: bool = False,
         scroll_has_below: bool = False,
     ):
-        """Show a clean confirmation banner when the player scans Reserves (with live scroll-to-scan status)."""
+        """Show a draggable confirmation banner when the player scans Reserves (with live scroll-to-scan status)."""
         self._mode = "reserves_saved"
         self._last_saved_counts = (active_count, reserve_count)
         self._last_saved_scroll_flags = (bool(has_scrollbar), bool(scroll_has_above), bool(scroll_has_below))
-        c, _w, _h, scale = self._begin_frame(monitor, hotkeys)
+        self._clear_glow_cards()
+        self._live_hud_items.clear()
+        self._live_hud_geom = None
+        self._hide_full_window()
+        if monitor is None:
+            monitor = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+        self._monitor = dict(monitor)
+        if hotkeys:
+            self._last_hotkeys = dict(hotkeys)
+        self._visible = True
+        self._fg_shown = True
+        scale = int(self._monitor["height"]) / REFERENCE_H
         hk_scan = self._last_hotkeys.get("scan", "F7")
         hk_hide = self._last_hotkeys.get("toggle_overlay", "F8")
         title_line = f"VAALBATTLES  \u2022  RESERVES SAVED  ({active_count} Active + {reserve_count} Reserves = {active_count + reserve_count} Squads)"
@@ -1051,9 +1311,9 @@ class BattlefieldOverlay:
         else:
             sub_line = f"Next: hover or click any map/mission and press [{hk_scan}] to see glowing Reserve picks.   [{hk_hide}] Hide"
             accent = _TAKE_GREEN
-        self._draw_top_hud(c, scale, title_line, sub_line, accent)
+        self._draw_top_hud(None, scale, title_line, sub_line, accent)
 
-    # ── Mode 3: Atlas Map Node Summary Overlay (anchored beside popup anywhere on screen) ─
+    # ── Mode 3: Atlas Map Node Summary Overlay (draggable card with saved placement) ─
 
     def render_atlas_summary(
         self,
@@ -1065,13 +1325,27 @@ class BattlefieldOverlay:
         has_reserves: bool = True,
         hotkeys: dict[str, str] | None = None,
     ):
-        """Paint a clean dark Vaal recommendation card neatly beside the Atlas Map popup anywhere on screen."""
+        """Paint a clean, draggable dark Vaal recommendation card for Atlas Map / Mission popups."""
         self._mode = "atlas_map"
         self._last_loadout = loadout
         self._last_pool = list(pool)
+        self._last_has_reserves = bool(has_reserves)
         if scan is not None:
             self._last_scan = scan
-        c, w, h, scale = self._begin_frame(monitor, hotkeys)
+        self._clear_glow_cards()
+        self._live_hud_items.clear()
+        self._live_hud_geom = None
+        self._hide_full_window()
+        if monitor is None:
+            monitor = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+        self._monitor = dict(monitor)
+        if hotkeys:
+            self._last_hotkeys = dict(hotkeys)
+        self._visible = True
+        self._fg_shown = True
+        w = int(self._monitor["width"])
+        h = int(self._monitor["height"])
+        scale = h / REFERENCE_H
 
         best = loadout.report.best
         t = self.theme
@@ -1165,7 +1439,7 @@ class BattlefieldOverlay:
             lines.append(("", t.muted, False))
             lines.append(("Open Reserves to see your glowing troop picks.", _TAKE_GREEN, True))
 
-        # Place card neatly beside the actual Atlas Map popup origin (right side if space, else left side!)
+        # Place at user's saved spot if dragged, else neatly beside the Atlas Map popup.
         card_w = int(round(420 * scale))
         line_h = int(round(19 * scale))
         hdr_h = int(round(36 * scale))
@@ -1179,17 +1453,21 @@ class BattlefieldOverlay:
             popup_right = grid_right + 48.0 * scale
             popup_left = ox - 45.0 * scale
             if popup_right + card_w + 18 <= w:
-                card_x = int(round(popup_right + 16 * scale))
+                def_x = int(round(popup_right + 16 * scale))
             elif popup_left - card_w - 18 >= 0:
-                card_x = int(round(popup_left - card_w - 16 * scale))
+                def_x = int(round(popup_left - card_w - 16 * scale))
             else:
-                card_x = max(16, w - card_w - 16)
-            card_y = int(round(max(40 * scale, min(h - card_h - 40 * scale, oy - 75 * scale))))
+                def_x = max(16, w - card_w - 16)
+            def_y = int(round(max(40 * scale, min(h - card_h - 40 * scale, oy - 75 * scale))))
         else:
-            card_x = int(round(w * 0.5 + 224 * scale))
-            if card_x + card_w > w - 16:
-                card_x = max(16, w - card_w - 16)
-            card_y = int(round(max(80 * scale, min(h - card_h - 40 * scale, 390 * scale))))
+            def_x = int(round(w * 0.5 + 224 * scale))
+            if def_x + card_w > w - 16:
+                def_x = max(16, w - card_w - 16)
+            def_y = int(round(max(80 * scale, min(h - card_h - 40 * scale, 390 * scale))))
+
+        card_x, card_y = self._resolve_hud_pos("atlas_card", def_x, def_y, card_w, card_h, w, h)
+        hc = self._ensure_hud_window("atlas_card", self._monitor, card_x, card_y, card_w, card_h)
+        hc.delete("all")
 
         if mc is not None:
             pct = mc.win_rate * 100.0
@@ -1199,42 +1477,42 @@ class BattlefieldOverlay:
             status_col = _TAKE_GREEN if best.victory else t.red
             outcome_word = "VICTORY" if best.victory else "DEFEAT"
 
-        c.create_rectangle(
-            card_x, card_y, card_x + card_w, card_y + card_h,
+        hc.create_rectangle(
+            1, 1, card_w - 1, card_h - 1,
             fill=t.panel, outline=t.accent, width=2,
         )
-        c.create_rectangle(
-            card_x, card_y, card_x + card_w, card_y + hdr_h,
+        hc.create_rectangle(
+            2, 2, card_w - 2, hdr_h,
             fill=t.panel_2, outline="",
         )
-        c.create_rectangle(
-            card_x, card_y, card_x + int(round(6 * scale)), card_y + card_h,
+        hc.create_rectangle(
+            1, 1, max(4, int(round(6 * scale))), card_h - 1,
             fill=status_col, outline="",
         )
-        c.create_text(
-            card_x + int(round(16 * scale)), card_y + int(round(18 * scale)),
+        hc.create_text(
+            int(round(16 * scale)), int(round(18 * scale)),
             anchor="w", text="VAALBATTLES  \u2022  MAP LOADOUT", fill=t.accent_hi,
             font=("Segoe UI", max(8, int(round(9.5 * scale))), "bold"),
         )
-        c.create_text(
-            card_x + card_w - int(round(14 * scale)), card_y + int(round(18 * scale)),
+        hc.create_text(
+            card_w - int(round(14 * scale)), int(round(18 * scale)),
             anchor="e", text=outcome_word, fill=status_col,
             font=("Segoe UI", max(9, int(round(10 * scale))), "bold"),
         )
 
-        cur_y = card_y + hdr_h + int(round(12 * scale))
+        cur_y = hdr_h + int(round(12 * scale))
         for txt, col, bold in lines:
             if txt:
-                c.create_text(
-                    card_x + int(round(16 * scale)), cur_y,
+                hc.create_text(
+                    int(round(16 * scale)), cur_y,
                     anchor="w", text=txt, fill=col,
                     font=("Segoe UI", max(7, int(round(8.3 * scale))), "bold" if bold else "normal"),
                 )
             cur_y += line_h
 
-        c.create_text(
-            card_x + int(round(16 * scale)), card_y + card_h - int(round(12 * scale)),
-            anchor="w", text=f"[{hk_scan}] Rescan   |   [{hk_hide}] Hide Overlay",
+        hc.create_text(
+            int(round(16 * scale)), card_h - int(round(12 * scale)),
+            anchor="w", text=f"[{hk_scan}] Rescan   |   [{hk_hide}] Hide   |   Drag to move",
             fill=t.muted, font=("Segoe UI", max(7, int(round(7.5 * scale)))),
         )
 
@@ -1247,7 +1525,7 @@ class BattlefieldOverlay:
         *,
         hotkeys: dict[str, str] | None = None,
     ):
-        """Render a compact, in-place updated live combat Win % HUD without a full-screen layered overlay."""
+        """Render a compact, draggable, in-place updated live combat Win % HUD."""
         self._mode = "live_battle"
         self._last_live_update = update
         if monitor is None:
@@ -1257,8 +1535,9 @@ class BattlefieldOverlay:
             self._last_hotkeys = dict(hotkeys)
         t = self.theme
         hk_hide = self._last_hotkeys.get("toggle_overlay", "F8")
-        h = int(self._monitor["height"])
-        scale = h / REFERENCE_H
+        mon_w = int(self._monitor["width"])
+        mon_h = int(self._monitor["height"])
+        scale = mon_h / REFERENCE_H
 
         pct = update.win_rate * 100.0
         if update.status == "victory":
@@ -1288,10 +1567,11 @@ class BattlefieldOverlay:
             f_line = "Tracking live troop depletion..."
             f_col = t.muted
 
-        hud_x = int(round(22 * scale))
-        hud_y = int(round(20 * scale))
         hud_w = max(120, int(round(460 * scale)))
         hud_h = max(60, int(round(118 * scale)))
+        hud_x, hud_y = self._resolve_hud_pos(
+            "live_battle_hud", int(round(22 * scale)), int(round(20 * scale)), hud_w, hud_h, mon_w, mon_h
+        )
         mon_left = int(self._monitor.get("left", 0))
         mon_top = int(self._monitor.get("top", 0))
         target_geom = f"{hud_w}x{hud_h}+{mon_left + hud_x}+{mon_top + hud_y}"
@@ -1299,14 +1579,15 @@ class BattlefieldOverlay:
         # Fast path: update existing compact HUD canvas items in place with zero Win32 window churn!
         if (
             self._visible
+            and self._hud_active
             and self._live_hud_geom == target_geom
             and self._live_hud_items
-            and self.win is not None
-            and self.win.winfo_exists()
-            and self.canvas is not None
-            and self.canvas.winfo_exists()
+            and self._hud_win is not None
+            and self._hud_win.winfo_exists()
+            and self._hud_canvas is not None
+            and self._hud_canvas.winfo_exists()
         ):
-            c = self.canvas
+            c = self._hud_canvas
             items = self._live_hud_items
             bx0, by0, bx1, by1 = self._live_hud_bar_bounds
             fill_w = max(0, int(round((bx1 - bx0 - 2) * max(0.0, min(1.0, update.win_rate)))))
@@ -1320,20 +1601,15 @@ class BattlefieldOverlay:
             c.itemconfigure(items["p_txt"], text=p_txt)
             c.itemconfigure(items["e_txt"], text=e_txt)
             c.itemconfigure(items["focus"], text=f_line, fill=f_col)
-            c.itemconfigure(items["hint"], text=f"[{hk_hide}] Hide", fill=t.muted)
+            c.itemconfigure(items["hint"], text=f"[{hk_hide}] Hide  \u2022  Drag", fill=t.muted)
             return
 
         # Full creation (only once when entering live_battle mode or when monitor/theme changes)
         self._clear_glow_cards()
-        was_hidden = (not self._visible) or (not self._fg_shown)
-        self._ensure_window(self._monitor, geom=target_geom)
-        assert self.win is not None and self.canvas is not None
-        if was_hidden:
-            self.win.deiconify()
-            make_click_through(self.win, no_activate=True)
+        self._hide_full_window()
+        c = self._ensure_hud_window("live_battle_hud", self._monitor, hud_x, hud_y, hud_w, hud_h)
         self._visible = True
         self._fg_shown = True
-        c = self.canvas
         c.delete("all")
         self._photos.clear()
 
@@ -1386,7 +1662,7 @@ class BattlefieldOverlay:
         )
         hint_id = c.create_text(
             bx1, int(round(94 * scale)),
-            anchor="e", text=f"[{hk_hide}] Hide", fill=t.muted,
+            anchor="e", text=f"[{hk_hide}] Hide  \u2022  Drag", fill=t.muted,
             font=("Segoe UI", max(7, int(round(7.5 * scale)))),
         )
         self._live_hud_geom = target_geom

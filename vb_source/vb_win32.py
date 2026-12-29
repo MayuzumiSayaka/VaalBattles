@@ -687,6 +687,24 @@ def make_click_through(window, *, no_activate: bool = True, exclude_from_capture
         pass
 
 
+def make_draggable_overlay(window, *, no_activate: bool = True):
+    """Configure a tight Tk Toplevel as a topmost, recordable, draggable overlay (not click-through)."""
+    if _USER32 is None:
+        return
+    try:
+        window.update_idletasks()
+        hwnd = _USER32.GetAncestor(window.winfo_id(), 2) or window.winfo_id()
+        style = _USER32.GetWindowLongW(hwnd, -20)
+        # WS_EX_TOOLWINDOW | WS_EX_TOPMOST (clear WS_EX_TRANSPARENT so clicks drag the card directly)
+        style = (style | 0x00000080 | 0x00000008) & ~0x00000020
+        if no_activate:
+            style |= 0x08000000  # WS_EX_NOACTIVATE
+        _USER32.SetWindowLongW(hwnd, -20, style)
+        _USER32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040)
+    except Exception:
+        pass
+
+
 def normalize_hotkey(binding: str) -> str | None:
     """Canonicalize a hotkey binding like 'ctrl + shift + f7' -> 'Ctrl+Shift+F7', or None if invalid."""
     if not binding or not isinstance(binding, str):
