@@ -210,13 +210,14 @@ _MODIFIER_KEYSYMS = frozenset((
     "Super_L", "Super_R", "Win_L", "Win_R", "Meta_L", "Meta_R", "Caps_Lock", "Num_Lock", "Scroll_Lock",
 ))
 
-GLOBAL_HOTKEY_ACTIONS: tuple[str, ...] = ("scan", "toggle_overlay", "show_window")
+GLOBAL_HOTKEY_ACTIONS: tuple[str, ...] = ("scan", "toggle_overlay", "edit_overlay", "show_window")
 CATAPULT_HOTKEY_ACTIONS: tuple[str, ...] = ("catapult_b1", "catapult_b2", "catapult_b3", "catapult_b4")
 ALL_HOTKEY_ACTIONS: tuple[str, ...] = GLOBAL_HOTKEY_ACTIONS + CATAPULT_HOTKEY_ACTIONS
 
 HOTKEY_LABELS: dict[str, str] = {
     "scan": "Smart Scan",
     "toggle_overlay": "Toggle Overlay",
+    "edit_overlay": "Edit Overlay Layout",
     "show_window": "Show Window",
     "catapult_b1": "Catapult \u2192 B1",
     "catapult_b2": "Catapult \u2192 B2",
@@ -227,6 +228,7 @@ HOTKEY_LABELS: dict[str, str] = {
 DEFAULT_HOTKEYS: dict[str, str] = {
     "scan": "F7",
     "toggle_overlay": "F8",
+    "edit_overlay": "F6",
     "show_window": "F9",
     "catapult_b1": "1",
     "catapult_b2": "2",
@@ -788,10 +790,19 @@ def sanitize_hotkeys(raw_hotkeys: dict[str, str] | None) -> dict[str, str]:
             if ok:
                 chosen[act] = res
                 continue
-        # Fall back to default if not already claimed by another user action
+        # Fall back to default, or the first unclaimed safe key if another action already took the default
         default_bind = DEFAULT_HOTKEYS[act]
         ok_d, res_d = validate_hotkey_binding(default_bind, action=act, current_hotkeys=chosen)
-        chosen[act] = res_d if ok_d else default_bind
+        if ok_d:
+            chosen[act] = res_d
+            continue
+        fallback = default_bind
+        for alt in ("F6", "F10", "F11", "F12", "Shift+Alt+B", "Ctrl+Alt+B"):
+            ok_a, res_a = validate_hotkey_binding(alt, action=act, current_hotkeys=chosen)
+            if ok_a:
+                fallback = res_a
+                break
+        chosen[act] = fallback
     out.update(chosen)
     return out
 

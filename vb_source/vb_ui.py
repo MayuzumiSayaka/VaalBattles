@@ -1523,14 +1523,14 @@ class VaalBattlesApp:
 
         pos_row = tk.Frame(battle_box, bg=t.panel_2)
         pos_row.pack(fill="x", pady=(6, 0))
-        tk.Label(
-            pos_row,
-            text="Drag floating overlay cards to move (double-click to reset).",
-            bg=t.panel_2, fg=t.muted, font=("Segoe UI", 8), anchor="w",
-        ).pack(side="left", fill="x", expand=True)
+        self.edit_overlay_btn = styled_button(
+            pos_row, f"Edit Overlay [{self.hotkeys['edit_overlay']}]", self.toggle_edit_overlay, t,
+            padx=10, pady=3, font_size=8,
+        )
+        self.edit_overlay_btn.pack(side="left", padx=(0, 6))
         styled_button(
             pos_row, "Reset Positions", self._reset_overlay_positions, t, padx=8, pady=3, font_size=8,
-        ).pack(side="right")
+        ).pack(side="left")
 
         tk.Label(
             bbody, text="WHEN MINIMIZING THE WINDOW",
@@ -1794,11 +1794,13 @@ class VaalBattlesApp:
         if hasattr(self, "scan_btn") and self.scan_btn.winfo_exists():
             self.scan_btn.configure(text=f"Scan Live Game [{self.hotkeys['scan']}]")
         self._update_overlay_button()
+        if hasattr(self, "edit_overlay_btn") and self.edit_overlay_btn.winfo_exists():
+            self.edit_overlay_btn.configure(text=f"Edit Overlay [{self.hotkeys['edit_overlay']}]")
         if hasattr(self, "status_hotkeys_lbl") and self.status_hotkeys_lbl.winfo_exists():
             cat_h = format_catapult_keys_hint(self.hotkeys)
             hk_txt = (
                 f"Hotkeys:  [{self.hotkeys['scan']}] Scan   |   [{cat_h}] Catapult B1\u2013B4   |   "
-                f"[{self.hotkeys['toggle_overlay']}] Overlay   |   [{self.hotkeys['show_window']}] Window"
+                f"[{self.hotkeys['toggle_overlay']}] Overlay   |   [{self.hotkeys['edit_overlay']}] Edit   |   [{self.hotkeys['show_window']}] Window"
             )
             self.status_hotkeys_lbl.configure(text=hk_txt)
         self._refresh_keybind_buttons()
@@ -1817,7 +1819,7 @@ class VaalBattlesApp:
             self.overlay.show_existing()
         self.status_var.set(
             f"Keybinds updated: [{self.hotkeys['scan']}] Scan, [{format_catapult_keys_hint(self.hotkeys)}] Catapult B1\u2013B4, "
-            f"[{self.hotkeys['toggle_overlay']}] Overlay, [{self.hotkeys['show_window']}] Window."
+            f"[{self.hotkeys['toggle_overlay']}] Overlay, [{self.hotkeys['edit_overlay']}] Edit, [{self.hotkeys['show_window']}] Window."
         )
 
     def _disarm_live_battle(self, *, clear_update: bool = True):
@@ -2124,6 +2126,10 @@ class VaalBattlesApp:
         self._busy = True
         self.status_var.set("Capturing PoE2 screen (Reserves, Atlas Map, or Battlefield)...")
         self.root.update_idletasks()
+        if self.overlay.edit_mode:
+            self.overlay.exit_edit_mode(restore_previous=False)
+            self.root.update()
+            flush_dwm()
         was_visible = self.overlay.visible
         if was_visible:
             self.overlay.hide()
@@ -2672,6 +2678,25 @@ class VaalBattlesApp:
                 self.last_monitor = mon
                 self._overlay_manual_pin = not is_poe2_in_foreground()
                 self.overlay.render(self.last_report, self.last_scan, mon, hotkeys=self.hotkeys)
+        self._update_overlay_button()
+
+    def toggle_edit_overlay(self):
+        if self.overlay.edit_mode:
+            self.overlay.exit_edit_mode(restore_previous=True)
+            self.status_var.set("Saved overlay layout and exited Edit Mode.")
+            self._update_overlay_button()
+            return
+        mon = self.last_monitor or get_poe2_monitor_rect()
+        self.last_monitor = mon
+        self._overlay_manual_pin = not is_poe2_in_foreground()
+        self.overlay.enter_edit_mode(
+            mon,
+            hotkeys=self.hotkeys,
+            on_done=lambda: (self.status_var.set("Saved overlay layout and exited Edit Mode."), self._update_overlay_button()),
+        )
+        self.status_var.set(
+            f"Overlay Edit Mode active — drag cards to move, drag edges/corners to resize, press [{self.hotkeys['edit_overlay']}] when done."
+        )
         self._update_overlay_button()
 
     def _update_overlay_button(self):
@@ -3379,6 +3404,8 @@ class VaalBattlesApp:
                         self.scan_live_game()
                     elif action == "toggle_overlay":
                         self.toggle_overlay()
+                    elif action == "edit_overlay":
+                        self.toggle_edit_overlay()
                     elif action == "show_window":
                         self._show_main_window()
                 except Exception:
@@ -3391,6 +3418,7 @@ class VaalBattlesApp:
                 and self.last_loadout is not None
                 and not self._busy
                 and not self._reserves_watch_busy
+                and not getattr(self.overlay, "edit_mode", False)
                 and (now_ts - self._last_reserves_poll_ts) >= 0.70
                 and is_poe2_in_foreground()
             ):
@@ -3429,6 +3457,7 @@ class VaalBattlesApp:
                 and not self._watch_reserves_overlay
                 and not self._busy
                 and not getattr(self, "_reserves_scan_busy", False)
+                and not getattr(self.overlay, "edit_mode", False)
                 and (now_ts - getattr(self, "_last_reserves_scan_poll_ts", 0.0)) >= 0.55
                 and is_poe2_in_foreground()
             ):
@@ -3525,8 +3554,8 @@ class VaalBattlesApp:
                 else:
                     digit_watcher.reset()
 
-            # Automatically hide overlay (including Win32 Glow 2 cards) when user alt-tabs away from PoE2
-            if self.overlay.visible and not self._overlay_manual_pin:
+            # Automatically hide overlay (including Win32 Glow 2 cards & Edit Mode) when user alt-tabs away from PoE2
+            if (self.overlay.visible or getattr(self.overlay, "edit_mode", False)) and not self._overlay_manual_pin:
                 self.overlay.set_foreground_shown(is_app_or_poe2_in_foreground())
         except Exception:
             self._report_tick_exception()

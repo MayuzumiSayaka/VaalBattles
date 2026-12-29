@@ -51,23 +51,238 @@ OVERLAY_POSITION_KEYS: tuple[str, ...] = ("atlas_card", "top_hud", "live_battle_
 
 
 def sanitize_overlay_positions(raw: object) -> dict[str, list[float]]:
-    """Validate saved normalized (rx, ry) overlay card positions in [0.0, 1.0]."""
+    """Validate saved normalized overlay card rects: [rx, ry] or [rx, ry, rw, rh]."""
     out: dict[str, list[float]] = {}
     if not isinstance(raw, dict):
         return out
     for key in OVERLAY_POSITION_KEYS:
         val = raw.get(key)
-        if not isinstance(val, (list, tuple)) or len(val) != 2:
+        if not isinstance(val, (list, tuple)) or len(val) not in (2, 4):
             continue
         try:
-            rx = float(val[0])
-            ry = float(val[1])
+            nums = [float(x) for x in val]
         except (TypeError, ValueError):
             continue
-        if not (math.isfinite(rx) and math.isfinite(ry)):
+        if not all(math.isfinite(x) for x in nums):
             continue
-        out[key] = [round(max(0.0, min(1.0, rx)), 5), round(max(0.0, min(1.0, ry)), 5)]
+        rx = round(max(0.0, min(1.0, nums[0])), 5)
+        ry = round(max(0.0, min(1.0, nums[1])), 5)
+        if len(nums) == 4:
+            rw = round(max(0.04, min(0.85, nums[2])), 5)
+            rh = round(max(0.04, min(0.85, nums[3])), 5)
+            out[key] = [rx, ry, rw, rh]
+        else:
+            out[key] = [rx, ry]
     return out
+
+
+_EDIT_CARD_LABELS: dict[str, str] = {
+    "live_battle_hud": "Live Battle Win %",
+    "atlas_card": "Map Loadout Card",
+    "top_hud": "Summary Banner",
+}
+
+_RESIZE_CURSORS: dict[str, str] = {
+    "n": "size_ns",
+    "s": "size_ns",
+    "e": "size_we",
+    "w": "size_we",
+    "nw": "size_nw_se",
+    "se": "size_nw_se",
+    "ne": "size_ne_sw",
+    "sw": "size_ne_sw",
+    "move": "fleur",
+}
+
+
+def _hit_test_resize_edge(x: int, y: int, w: int, h: int, margin: int = 10) -> str:
+    """Return 8-way resize edge code ('n','s','e','w','nw','ne','sw','se') or 'move'."""
+    m = min(margin, max(4, min(w, h) // 4))
+    left = x < m
+    right = x >= w - m
+    top = y < m
+    bottom = y >= h - m
+    if top and left:
+        return "nw"
+    if top and right:
+        return "ne"
+    if bottom and left:
+        return "sw"
+    if bottom and right:
+        return "se"
+    if top:
+        return "n"
+    if bottom:
+        return "s"
+    if left:
+        return "w"
+    if right:
+        return "e"
+    return "move"
+
+
+def _hud_size_bounds(widget_key: str, mon_w: int, mon_h: int, scale: float) -> tuple[int, int, int, int]:
+    """Return (min_w, min_h, max_w, max_h) in pixels for a resizable floating overlay card."""
+    if widget_key == "live_battle_hud":
+        min_w = max(110, int(round(128 * scale)))
+        min_h = max(72, int(round(82 * scale)))
+        max_w = min(max(min_w, mon_w - 16), int(round(760 * scale)))
+        max_h = min(max(min_h, mon_h - 16), int(round(460 * scale)))
+    elif widget_key == "atlas_card":
+        min_w = max(170, int(round(190 * scale)))
+        min_h = max(110, int(round(120 * scale)))
+        max_w = min(max(min_w, mon_w - 16), int(round(760 * scale)))
+        max_h = min(max(min_h, mon_h - 16), int(round(680 * scale)))
+    else:
+        min_w = max(150, int(round(165 * scale)))
+        min_h = max(48, int(round(56 * scale)))
+        max_w = min(max(min_w, mon_w - 16), int(round(980 * scale)))
+        max_h = min(max(min_h, mon_h - 16), int(round(300 * scale)))
+    return min_w, min_h, max_w, max_h
+
+
+class _EditableOverlayCard:
+    """Interactive moveable + 8-way resizable overlay card window shown during Edit Mode."""
+
+    def __init__(
+        self,
+        owner: BattlefieldOverlay,
+        widget_key: str,
+        monitor: dict[str, int],
+        x: int,
+        y: int,
+        w: int,
+        h: int,
+    ):
+        self.owner = owner
+        self.widget_key = widget_key
+        self.monitor = dict(monitor)
+        self.x = int(x)
+        self.y = int(y)
+        self.w = int(w)
+        self.h = int(h)
+        self._op: tuple[str, int, int, int, int, int, int, bool] | None = None
+        self._active_size_badge = False
+
+        mon_left = int(monitor.get("left", 0))
+        mon_top = int(monitor.get("top", 0))
+        win = tk.Toplevel(owner.root)
+        win.title(f"VaalBattles Edit - {_EDIT_CARD_LABELS.get(widget_key, widget_key)}")
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.configure(bg=owner.theme.panel)
+        canvas = tk.Canvas(win, bg=owner.theme.panel, bd=0, highlightthickness=0, cursor="fleur")
+        canvas.pack(fill="both", expand=True)
+        canvas.bind("<Motion>", self._on_motion)
+        canvas.bind("<ButtonPress-1>", self._on_press)
+        canvas.bind("<B1-Motion>", self._on_drag)
+        canvas.bind("<ButtonRelease-1>", self._on_release)
+        canvas.bind("<Double-Button-1>", self._on_double_click)
+        win.geometry(f"{self.w}x{self.h}+{mon_left + self.x}+{mon_top + self.y}")
+        win.update_idletasks()
+        make_draggable_overlay(win, no_activate=True)
+        self.win = win
+        self.canvas = canvas
+        self.repaint()
+
+    def set_rect(self, x: int, y: int, w: int, h: int):
+        self.x, self.y, self.w, self.h = int(x), int(y), int(w), int(h)
+        if self.win.winfo_exists():
+            ml = int(self.monitor.get("left", 0))
+            mt = int(self.monitor.get("top", 0))
+            self.win.geometry(f"{self.w}x{self.h}+{ml + self.x}+{mt + self.y}")
+            self.repaint()
+
+    def repaint(self):
+        if not self.win.winfo_exists() or not self.canvas.winfo_exists():
+            return
+        self.owner._paint_edit_card(self.canvas, self.widget_key, self.w, self.h, show_size=self._active_size_badge)
+
+    def set_visible(self, shown: bool):
+        if not self.win.winfo_exists():
+            return
+        if shown:
+            self.win.deiconify()
+            make_draggable_overlay(self.win, no_activate=True)
+        else:
+            self._op = None
+            self.win.withdraw()
+
+    def destroy(self):
+        self._op = None
+        if self.win.winfo_exists():
+            try:
+                self.win.destroy()
+            except Exception:
+                pass
+
+    def _on_motion(self, event):
+        if self._op is not None or not self.canvas.winfo_exists():
+            return
+        mode = _hit_test_resize_edge(int(event.x), int(event.y), self.w, self.h)
+        self.canvas.configure(cursor=_RESIZE_CURSORS.get(mode, "fleur"))
+
+    def _on_press(self, event):
+        mode = _hit_test_resize_edge(int(event.x), int(event.y), self.w, self.h)
+        self._op = (mode, int(event.x_root), int(event.y_root), self.x, self.y, self.w, self.h, False)
+        self._active_size_badge = True
+        self.canvas.configure(cursor=_RESIZE_CURSORS.get(mode, "fleur"))
+        self.repaint()
+
+    def _on_drag(self, event):
+        if self._op is None or not self.win.winfo_exists():
+            return
+        mode, sx, sy, ox, oy, ow, oh, moved = self._op
+        dx = int(event.x_root) - sx
+        dy = int(event.y_root) - sy
+        if not moved and (abs(dx) >= 2 or abs(dy) >= 2):
+            moved = True
+        mon_left = int(self.monitor.get("left", 0))
+        mon_top = int(self.monitor.get("top", 0))
+        mon_w = max(1, int(self.monitor.get("width", 1920)))
+        mon_h = max(1, int(self.monitor.get("height", 1080)))
+        scale = mon_h / REFERENCE_H
+        min_w, min_h, max_w, max_h = _hud_size_bounds(self.widget_key, mon_w, mon_h, scale)
+
+        nx, ny, nw, nh = ox, oy, ow, oh
+        if mode == "move":
+            nx = max(0, min(max(0, mon_w - ow), ox + dx))
+            ny = max(0, min(max(0, mon_h - oh), oy + dy))
+        else:
+            if "e" in mode:
+                nw = max(min_w, min(max_w, mon_w - ox, ow + dx))
+            if "s" in mode:
+                nh = max(min_h, min(max_h, mon_h - oy, oh + dy))
+            if "w" in mode:
+                right = ox + ow
+                nw = max(min_w, min(max_w, right, ow - dx))
+                nx = right - nw
+            if "n" in mode:
+                bottom = oy + oh
+                nh = max(min_h, min(max_h, bottom, oh - dy))
+                ny = bottom - nh
+
+        self._op = (mode, sx, sy, ox, oy, ow, oh, moved)
+        size_changed = (nw != self.w) or (nh != self.h)
+        self.x, self.y, self.w, self.h = int(nx), int(ny), int(nw), int(nh)
+        self.win.geometry(f"{self.w}x{self.h}+{mon_left + self.x}+{mon_top + self.y}")
+        if size_changed:
+            self.repaint()
+
+    def _on_release(self, _event):
+        op = self._op
+        self._op = None
+        self._active_size_badge = False
+        self.repaint()
+        if op is None or not op[7]:
+            return
+        mode = op[0]
+        self.owner._commit_card_rect(self.widget_key, self.x, self.y, self.w, self.h, include_size=(mode != "move"))
+
+    def _on_double_click(self, _event):
+        self._op = None
+        self._active_size_badge = False
+        self.owner.reset_positions(self.widget_key)
 
 # High-contrast distinct colors per battlefield slot so players can match Roster -> Slot at a glance!
 SLOT_COLORS: tuple[str, ...] = (
@@ -305,8 +520,8 @@ class BattlefieldOverlay:
         self._last_reserves_scroll_dy_ref: float = 0.0
         self._last_saved_counts: tuple[int, int] = (0, 0)
         self._last_saved_scroll_flags: tuple[bool, bool, bool] = (False, False, False)
-        self._last_hotkeys: dict[str, str] = {"scan": "F7", "toggle_overlay": "F8"}
-        # Saved normalized (rx, ry) positions for draggable floating cards ("atlas_card", "top_hud", "live_battle_hud")
+        self._last_hotkeys: dict[str, str] = {"scan": "F7", "toggle_overlay": "F8", "edit_overlay": "F6"}
+        # Saved normalized rects ([rx, ry] or [rx, ry, rw, rh]) for floating cards
         self._positions: dict[str, list[float]] = sanitize_overlay_positions(positions)
         self._on_positions_changed = on_positions_changed
         self._hud_widget_key: str | None = None
@@ -315,7 +530,12 @@ class BattlefieldOverlay:
         self._hud_w: int = 0
         self._hud_h: int = 0
         self._hud_geom: str | None = None
-        self._drag_state: tuple[int, int, int, int, int, int, bool] | None = None
+        # In-game Edit Mode state
+        self._edit_mode: bool = False
+        self._edit_cards: dict[str, _EditableOverlayCard] = {}
+        self._edit_bar: tk.Toplevel | None = None
+        self._edit_on_done: Callable[[], None] | None = None
+        self._edit_prev_visible: bool = False
         # Rotating Glow 2 state (Win32 layered windows + Tk fallback canvas items)
         self._glow_cards: list[_Win32LayeredGlowCard] = []
         self._reusable_glow_cards: dict[tuple[int, int, int, int, tuple[int, int, int], bool], list[_Win32LayeredGlowCard]] = {}
@@ -325,6 +545,7 @@ class BattlefieldOverlay:
         self._last_glow_frame: int = -1
         self._last_geom: str | None = None
         self._live_hud_geom: str | None = None
+        self._live_hud_compact: bool = False
         self._live_hud_items: dict[str, int] = {}
         self._live_hud_bar_bounds: tuple[int, int, int, int] = (0, 0, 0, 0)
 
@@ -333,11 +554,37 @@ class BattlefieldOverlay:
         return self._visible
 
     @property
+    def edit_mode(self) -> bool:
+        return self._edit_mode
+
+    @property
     def mode(self) -> str:
         return self._mode
 
     def get_positions(self) -> dict[str, list[float]]:
         return {k: list(v) for k, v in self._positions.items()}
+
+    def _commit_card_rect(self, widget_key: str, x: int, y: int, w: int, h: int, *, include_size: bool = False):
+        mon = self._monitor or {"width": 1920, "height": 1080}
+        mon_w = max(1, int(mon.get("width", 1920)))
+        mon_h = max(1, int(mon.get("height", 1080)))
+        rx = round(max(0.0, min(1.0, x / float(mon_w))), 5)
+        ry = round(max(0.0, min(1.0, y / float(mon_h))), 5)
+        prev = self._positions.get(widget_key)
+        keep_size = include_size or (prev is not None and len(prev) == 4)
+        if keep_size:
+            rw = round(max(0.04, min(0.85, w / float(mon_w))), 5)
+            rh = round(max(0.04, min(0.85, h / float(mon_h))), 5)
+            self._positions[widget_key] = [rx, ry, rw, rh]
+        else:
+            self._positions[widget_key] = [rx, ry]
+        self._live_hud_items.clear()
+        self._live_hud_geom = None
+        if self._on_positions_changed is not None:
+            try:
+                self._on_positions_changed(self.get_positions())
+            except Exception:
+                pass
 
     def reset_positions(self, widget_key: str | None = None):
         if widget_key is None:
@@ -355,30 +602,98 @@ class BattlefieldOverlay:
                 self._on_positions_changed(self.get_positions())
             except Exception:
                 pass
-        if self._visible:
+        if self._edit_mode and self._monitor is not None:
+            keys = (widget_key,) if widget_key else OVERLAY_POSITION_KEYS
+            for k in keys:
+                card = self._edit_cards.get(k)
+                if card is not None:
+                    rx, ry, rw, rh = self._resolved_edit_rect(k, self._monitor)
+                    card.set_rect(rx, ry, rw, rh)
+        elif self._visible:
             self.show_existing()
 
-    def _resolve_hud_pos(
+    def _resolve_hud_rect(
         self,
         widget_key: str,
         default_x: int,
         default_y: int,
-        hud_w: int,
-        hud_h: int,
+        default_w: int,
+        default_h: int,
         mon_w: int,
         mon_h: int,
-    ) -> tuple[int, int]:
-        if self._drag_state is not None and self._hud_widget_key == widget_key:
-            x, y = self._hud_x, self._hud_y
-        elif widget_key in self._positions:
-            rx, ry = self._positions[widget_key]
-            x = int(round(rx * mon_w))
-            y = int(round(ry * mon_h))
+        scale: float,
+    ) -> tuple[int, int, int, int]:
+        min_w, min_h, max_w, max_h = _hud_size_bounds(widget_key, mon_w, mon_h, scale)
+        saved = self._positions.get(widget_key)
+        if saved is not None and len(saved) == 4:
+            w = max(min_w, min(max_w, int(round(saved[2] * mon_w))))
+            h = max(min_h, min(max_h, int(round(saved[3] * mon_h))))
         else:
-            x, y = default_x, default_y
-        x = max(0, min(max(0, mon_w - hud_w), int(x)))
-        y = max(0, min(max(0, mon_h - hud_h), int(y)))
-        return x, y
+            w = max(min_w, min(max_w, int(default_w)))
+            h = max(min_h, min(max_h, int(default_h)))
+        if saved is not None:
+            x = int(round(saved[0] * mon_w))
+            y = int(round(saved[1] * mon_h))
+        else:
+            x, y = int(default_x), int(default_y)
+        x = max(0, min(max(0, mon_w - w), x))
+        y = max(0, min(max(0, mon_h - h), y))
+        return x, y, w, h
+
+    def _default_live_battle_box(self, mon_w: int, mon_h: int, scale: float) -> tuple[int, int, int, int]:
+        """Upper-right placement clear of VaalAuras top-left buffs/debuffs, top-center bar, and corner minimap."""
+        hud_w = max(128, int(round(360 * scale)))
+        hud_h = max(78, int(round(114 * scale)))
+        def_x = max(16, min(mon_w - hud_w - 16, mon_w - hud_w - int(round(260 * scale))))
+        def_y = int(round(100 * scale))
+        return def_x, def_y, hud_w, hud_h
+
+    def _default_top_hud_box(self, mon_w: int, mon_h: int, scale: float, content_w: int) -> tuple[int, int, int, int]:
+        """Top-right placement clear of VaalAuras top-left buffs/debuffs and above PoE2's Reserves modal."""
+        hud_w = min(max(165, mon_w - 16), max(int(round(490 * scale)), int(content_w)))
+        hud_h = max(54, int(round(62 * scale)))
+        def_x = max(16, mon_w - hud_w - int(round(22 * scale)))
+        def_y = int(round(18 * scale))
+        return def_x, def_y, hud_w, hud_h
+
+    def _default_atlas_box(
+        self, mon_w: int, mon_h: int, scale: float, line_count: int, scan: ScanResult | None
+    ) -> tuple[int, int, int, int]:
+        card_w = int(round(420 * scale))
+        line_h = int(round(19 * scale))
+        hdr_h = int(round(36 * scale))
+        ftr_h = int(round(24 * scale))
+        card_h = hdr_h + line_count * line_h + ftr_h + int(round(16 * scale))
+        if scan is not None and scan.atlas_origin is not None:
+            ox, oy = scan.atlas_origin
+            grid_right = max((b[2] for b in scan.atlas_boxes), default=ox + 320.0 * scale)
+            popup_right = grid_right + 48.0 * scale
+            popup_left = ox - 45.0 * scale
+            if popup_right + card_w + 18 <= mon_w:
+                def_x = int(round(popup_right + 16 * scale))
+            elif popup_left - card_w - 18 >= 0:
+                def_x = int(round(popup_left - card_w - 16 * scale))
+            else:
+                def_x = max(16, mon_w - card_w - 16)
+            def_y = int(round(max(40 * scale, min(mon_h - card_h - 40 * scale, oy - 75 * scale))))
+        else:
+            def_x = int(round(mon_w * 0.5 + 224 * scale))
+            if def_x + card_w > mon_w - 16:
+                def_x = max(16, mon_w - card_w - 16)
+            def_y = int(round(max(80 * scale, min(mon_h - card_h - 40 * scale, 390 * scale))))
+        return def_x, def_y, card_w, card_h
+
+    def _resolved_edit_rect(self, widget_key: str, monitor: dict[str, int]) -> tuple[int, int, int, int]:
+        mon_w = int(monitor.get("width", 1920))
+        mon_h = int(monitor.get("height", 1080))
+        scale = mon_h / REFERENCE_H
+        if widget_key == "live_battle_hud":
+            dx, dy, dw, dh = self._default_live_battle_box(mon_w, mon_h, scale)
+        elif widget_key == "top_hud":
+            dx, dy, dw, dh = self._default_top_hud_box(mon_w, mon_h, scale, int(round(520 * scale)))
+        else:
+            dx, dy, dw, dh = self._default_atlas_box(mon_w, mon_h, scale, 10, self._last_scan)
+        return self._resolve_hud_rect(widget_key, dx, dy, dw, dh, mon_w, mon_h, scale)
 
     def _ensure_hud_window(
         self,
@@ -401,12 +716,8 @@ class BattlefieldOverlay:
             win.overrideredirect(True)
             win.attributes("-topmost", True)
             win.configure(bg=self.theme.panel)
-            canvas = tk.Canvas(win, bg=self.theme.panel, bd=0, highlightthickness=0, cursor="fleur")
+            canvas = tk.Canvas(win, bg=self.theme.panel, bd=0, highlightthickness=0)
             canvas.pack(fill="both", expand=True)
-            canvas.bind("<ButtonPress-1>", self._on_hud_press)
-            canvas.bind("<B1-Motion>", self._on_hud_drag)
-            canvas.bind("<ButtonRelease-1>", self._on_hud_release)
-            canvas.bind("<Double-Button-1>", self._on_hud_double_click)
             self._hud_win = win
             self._hud_canvas = canvas
             self._hud_geom = None
@@ -421,7 +732,8 @@ class BattlefieldOverlay:
             self._hud_geom = target_geom
         if created or was_hidden:
             self._hud_win.deiconify()
-        make_draggable_overlay(self._hud_win, no_activate=True)
+        # Click-through during normal gameplay so clicks pass cleanly to PoE2; use Edit Mode to move/resize.
+        make_click_through(self._hud_win, no_activate=True)
         self._hud_widget_key = widget_key
         self._hud_x = int(x)
         self._hud_y = int(y)
@@ -430,64 +742,178 @@ class BattlefieldOverlay:
         self._hud_active = True
         return self._hud_canvas
 
-    def _on_hud_press(self, event):
-        if not self._hud_active or self._hud_win is None:
-            return
-        self._drag_state = (
-            int(event.x_root),
-            int(event.y_root),
-            int(self._hud_x),
-            int(self._hud_y),
-            int(self._hud_w),
-            int(self._hud_h),
-            False,
-        )
+    def enter_edit_mode(
+        self,
+        monitor: dict[str, int] | None,
+        *,
+        hotkeys: dict[str, str] | None = None,
+        on_done: Callable[[], None] | None = None,
+    ):
+        """Open interactive in-game Edit Mode showing all floating overlay cards for moving & resizing."""
+        if monitor is None:
+            monitor = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+        self._monitor = dict(monitor)
+        if hotkeys:
+            self._last_hotkeys = dict(hotkeys)
+        if self._edit_mode:
+            self.exit_edit_mode(restore_previous=False)
+        self._edit_prev_visible = self._visible
+        self._edit_on_done = on_done
+        # Temporarily hide normal overlays while Edit Mode cards are shown
+        self._clear_glow_cards()
+        self._hide_full_window()
+        self._hide_hud_window()
+        self._live_hud_items.clear()
+        self._live_hud_geom = None
+        self._edit_mode = True
+        self._fg_shown = True
 
-    def _on_hud_drag(self, event):
-        if self._drag_state is None or self._hud_win is None or not self._hud_win.winfo_exists():
-            return
-        sx, sy, ox, oy, hw, hh, moved = self._drag_state
-        dx = int(event.x_root) - sx
-        dy = int(event.y_root) - sy
-        if not moved and (abs(dx) >= 2 or abs(dy) >= 2):
-            moved = True
-        mon = self._monitor or {"left": 0, "top": 0, "width": 1920, "height": 1080}
-        mon_left = int(mon.get("left", 0))
-        mon_top = int(mon.get("top", 0))
-        mon_w = max(1, int(mon.get("width", 1920)))
-        mon_h = max(1, int(mon.get("height", 1080)))
-        nx = max(0, min(max(0, mon_w - hw), ox + dx))
-        ny = max(0, min(max(0, mon_h - hh), oy + dy))
-        self._drag_state = (sx, sy, ox, oy, hw, hh, moved)
-        self._hud_x = nx
-        self._hud_y = ny
-        geom = f"{hw}x{hh}+{mon_left + nx}+{mon_top + ny}"
-        self._hud_win.geometry(geom)
-        self._hud_geom = geom
-        if self._mode == "live_battle":
-            self._live_hud_geom = geom
+        for key in OVERLAY_POSITION_KEYS:
+            rx, ry, rw, rh = self._resolved_edit_rect(key, self._monitor)
+            self._edit_cards[key] = _EditableOverlayCard(self, key, self._monitor, rx, ry, rw, rh)
 
-    def _on_hud_release(self, _event):
-        state = self._drag_state
-        self._drag_state = None
-        if state is None or not state[6] or not self._hud_widget_key:
-            return
-        mon = self._monitor or {"width": 1920, "height": 1080}
-        mon_w = max(1, int(mon.get("width", 1920)))
-        mon_h = max(1, int(mon.get("height", 1080)))
-        rx = round(max(0.0, min(1.0, self._hud_x / float(mon_w))), 5)
-        ry = round(max(0.0, min(1.0, self._hud_y / float(mon_h))), 5)
-        self._positions[self._hud_widget_key] = [rx, ry]
-        if self._on_positions_changed is not None:
+        self._create_edit_toolbar(self._monitor)
+
+    def _create_edit_toolbar(self, monitor: dict[str, int]):
+        t = self.theme
+        mon_left = int(monitor.get("left", 0))
+        mon_top = int(monitor.get("top", 0))
+        mon_w = int(monitor.get("width", 1920))
+        mon_h = int(monitor.get("height", 1080))
+        scale = mon_h / REFERENCE_H
+        hk_edit = self._last_hotkeys.get("edit_overlay", "F6")
+
+        bar = tk.Toplevel(self.root)
+        bar.title("VaalBattles Edit Overlay")
+        bar.overrideredirect(True)
+        bar.attributes("-topmost", True)
+        bar.configure(bg=t.accent)
+        inner = tk.Frame(bar, bg=t.panel, padx=14, pady=8)
+        inner.pack(fill="both", expand=True, padx=2, pady=2)
+
+        top_row = tk.Frame(inner, bg=t.panel)
+        top_row.pack(fill="x")
+        tk.Label(
+            top_row, text="VAALBATTLES  \u2022  EDIT OVERLAY",
+            bg=t.panel, fg=t.accent_hi, font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 14))
+        tk.Button(
+            top_row, text="Reset All", command=lambda: self.reset_positions(None),
+            bg=t.panel_3, fg=t.text, activebackground=t.btn_hover, activeforeground=t.text,
+            relief="flat", bd=0, padx=10, pady=3, font=("Segoe UI", 8, "bold"), cursor="hand2",
+            highlightthickness=1, highlightbackground=t.btn_border,
+        ).pack(side="left", padx=(0, 6))
+        tk.Button(
+            top_row, text=f"Done [{hk_edit}]", command=self._finish_edit_from_toolbar,
+            bg=t.accent, fg="#120b09", activebackground=t.accent_hi, activeforeground="#120b09",
+            relief="flat", bd=0, padx=12, pady=3, font=("Segoe UI", 8, "bold"), cursor="hand2",
+        ).pack(side="left")
+
+        tk.Label(
+            inner,
+            text="Drag inside any card to move  \u2022  Drag corners or edges to resize (even into a square)  \u2022  Double-click card to reset",
+            bg=t.panel, fg=t.muted, font=("Segoe UI", 8),
+        ).pack(anchor="w", pady=(5, 0))
+
+        bar.bind("<Escape>", lambda _e: self._finish_edit_from_toolbar())
+        bar.update_idletasks()
+        bw = max(bar.winfo_reqwidth(), int(round(460 * scale)))
+        bh = bar.winfo_reqheight()
+        bx = mon_left + max(12, (mon_w - bw) // 2)
+        by = mon_top + int(round(16 * scale))
+        bar.geometry(f"{bw}x{bh}+{bx}+{by}")
+        bar.update_idletasks()
+        make_draggable_overlay(bar, no_activate=True)
+        self._edit_bar = bar
+
+    def _finish_edit_from_toolbar(self):
+        cb = self._edit_on_done
+        self.exit_edit_mode(restore_previous=True)
+        if cb is not None:
             try:
-                self._on_positions_changed(self.get_positions())
+                cb()
             except Exception:
                 pass
 
-    def _on_hud_double_click(self, _event):
-        self._drag_state = None
-        if self._hud_widget_key and self._hud_widget_key in self._positions:
-            self.reset_positions(self._hud_widget_key)
+    def exit_edit_mode(self, *, restore_previous: bool = True):
+        if not self._edit_mode:
+            return
+        self._edit_mode = False
+        self._edit_on_done = None
+        for card in self._edit_cards.values():
+            card.destroy()
+        self._edit_cards.clear()
+        if self._edit_bar is not None:
+            try:
+                if self._edit_bar.winfo_exists():
+                    self._edit_bar.destroy()
+            except Exception:
+                pass
+            self._edit_bar = None
+        prev_vis = self._edit_prev_visible
+        self._edit_prev_visible = False
+        if restore_previous and prev_vis:
+            self._visible = False
+            self.show_existing()
+        else:
+            self._visible = False
+
+    def _draw_edit_chrome(self, c: tk.Canvas, w: int, h: int, widget_key: str, *, show_size: bool = False):
+        """Draw crisp Edit Mode border accents, corner resize grips, and optional live size pill."""
+        t = self.theme
+        c.create_rectangle(1, 1, w - 1, h - 1, outline=t.accent_hi, width=2, dash=(6, 3))
+        arm = max(8, min(14, min(w, h) // 4))
+        col = t.accent_hi
+        # Corner L-brackets signaling 8-way resizability
+        for (cx, cy, dx, dy) in ((2, 2, 1, 1), (w - 2, 2, -1, 1), (2, h - 2, 1, -1), (w - 2, h - 2, -1, -1)):
+            c.create_line(cx, cy, cx + dx * arm, cy, fill=col, width=3)
+            c.create_line(cx, cy, cx, cy + dy * arm, fill=col, width=3)
+        tag_txt = f"{w}\u00d7{h}" if show_size else f"{_EDIT_CARD_LABELS.get(widget_key, widget_key)}  ({w}\u00d7{h})"
+        tw = min(w - 16, max(58, len(tag_txt) * 6 + 14))
+        bx0 = max(6, w - tw - 6)
+        by0 = max(4, h - 20)
+        c.create_rectangle(bx0, by0, bx0 + tw, by0 + 16, fill="#1a1114", outline=col, width=1)
+        c.create_text(bx0 + tw * 0.5, by0 + 8, text=tag_txt, fill=col, font=("Segoe UI", 7, "bold"))
+
+    def _paint_edit_card(self, c: tk.Canvas, widget_key: str, w: int, h: int, *, show_size: bool = False):
+        mon = self._monitor or {"width": 1920, "height": 1080}
+        scale = int(mon.get("height", 1080)) / REFERENCE_H
+        hk_scan = self._last_hotkeys.get("scan", "F7")
+        hk_hide = self._last_hotkeys.get("toggle_overlay", "F8")
+        hk_edit = self._last_hotkeys.get("edit_overlay", "F6")
+        c.delete("all")
+        if widget_key == "live_battle_hud":
+            upd = self._last_live_update or LiveBattleUpdate(
+                player_power_now=18400, player_power_init=22000,
+                enemy_power_now=9100, enemy_power_init=22000,
+                player_pct=0.84, enemy_pct=0.41,
+                win_rate=0.875, ci99_half_width=0.01,
+                status="fighting", focus_slot=1, focus_troop_name="Cultist Witch", focus_kill_share=0.42,
+            )
+            self._paint_live_battle_card(c, w, h, scale, upd, hk_hide, hk_edit, in_edit=True)
+        elif widget_key == "top_hud":
+            self._paint_top_hud_card(
+                c, w, h, scale,
+                "VAALBATTLES  \u2022  96.4% WIN  (Losses: 120\u2013240 troops)",
+                f"Focus First: EF2 Cultist Witch (42%)  |  [{hk_scan}] Scan  [{hk_hide}] Hide",
+                _TAKE_GREEN,
+                in_edit=True,
+            )
+        else:
+            t = self.theme
+            sample_lines = [
+                ("Team Power: 101,857  (Req: 31,322 \u2713)", _TAKE_GREEN, True),
+                ("Win Chance: 98.4% (\u00b10.2% \u2022 50k sims)", _TAKE_GREEN, True),
+                ("Blue/Yellow Losses: 280\u2013490 troops (med -4,120 Pwr)", t.text, False),
+                ("\u2316 Focus First: Row I-4 Faridun Spearwoman (36%)", "#ff7b8f", True),
+                ("", t.muted, False),
+                ("\u2713 Your current Active Army is already optimal!", _TAKE_GREEN, True),
+                ("No Reserve swaps needed. Ready for battle!", t.muted, False),
+            ]
+            self._paint_atlas_card(
+                c, w, h, scale, sample_lines, "98.4% WIN", _TAKE_GREEN, hk_scan, hk_hide, hk_edit, in_edit=True
+            )
+        self._draw_edit_chrome(c, w, h, widget_key, show_size=show_size)
 
     def _hide_full_window(self):
         self._full_active = False
@@ -496,14 +922,16 @@ class BattlefieldOverlay:
 
     def _hide_hud_window(self):
         self._hud_active = False
-        self._drag_state = None
         if self._hud_win is not None and self._hud_win.winfo_exists():
             self._hud_win.withdraw()
 
     def set_theme(self, theme: AppTheme):
         self.theme = theme
         self._live_hud_items.clear()
-        if self._visible:
+        if self._edit_mode:
+            for card in self._edit_cards.values():
+                card.repaint()
+        elif self._visible:
             self.show_existing()
 
     def _clear_glow_cards(self):
@@ -637,12 +1065,22 @@ class BattlefieldOverlay:
         return c, w, h, h / REFERENCE_H
 
     def set_foreground_shown(self, shown: bool):
-        """Temporarily withdraw/restore active overlay windows and Win32 Glow 2 cards on PoE2 alt-tab."""
-        if not self._visible:
+        """Temporarily withdraw/restore active overlay windows, Edit Mode cards, and Glow 2 cards on alt-tab."""
+        if not self._visible and not self._edit_mode:
             return
         if shown == self._fg_shown:
             return
         self._fg_shown = shown
+        if self._edit_mode:
+            for card in self._edit_cards.values():
+                card.set_visible(shown)
+            if self._edit_bar is not None and self._edit_bar.winfo_exists():
+                if shown:
+                    self._edit_bar.deiconify()
+                    make_draggable_overlay(self._edit_bar, no_activate=True)
+                else:
+                    self._edit_bar.withdraw()
+            return
         if self._full_active and self.win is not None and self.win.winfo_exists():
             if shown:
                 self.win.deiconify()
@@ -652,14 +1090,15 @@ class BattlefieldOverlay:
         if self._hud_active and self._hud_win is not None and self._hud_win.winfo_exists():
             if shown:
                 self._hud_win.deiconify()
-                make_draggable_overlay(self._hud_win, no_activate=True)
+                make_click_through(self._hud_win, no_activate=True)
             else:
-                self._drag_state = None
                 self._hud_win.withdraw()
         for card in self._glow_cards:
             card.set_visible(shown)
 
     def hide(self):
+        if self._edit_mode:
+            self.exit_edit_mode(restore_previous=False)
         self._visible = False
         self._fg_shown = False
         self._clear_glow_cards()
@@ -669,11 +1108,12 @@ class BattlefieldOverlay:
         self._hide_hud_window()
 
     def destroy(self):
+        if self._edit_mode:
+            self.exit_edit_mode(restore_previous=False)
         self._visible = False
         self._fg_shown = False
         self._full_active = False
         self._hud_active = False
-        self._drag_state = None
         self._clear_glow_cards()
         self._live_hud_items.clear()
         self._live_hud_geom = None
@@ -728,20 +1168,24 @@ class BattlefieldOverlay:
         elif self._last_report is not None:
             self.render(self._last_report, self._last_scan, self._monitor, hotkeys=self._last_hotkeys)
 
-    def _draw_top_hud(self, _c: tk.Canvas | None, scale: float, title_line: str, sub_line: str, accent_col: str):
-        mon = self._monitor or {"left": 0, "top": 0, "width": 1920, "height": 1080}
-        mon_w = int(mon.get("width", 1920))
-        mon_h = int(mon.get("height", 1080))
-        hud_w = min(
-            max(160, mon_w - 16),
-            int(round(max(490, len(title_line) * 6.8 + 58, len(sub_line) * 5.6 + 58) * scale)),
-        )
-        hud_h = int(round(62 * scale))
-        def_x = int(round(22 * scale))
-        def_y = int(round(20 * scale))
-        hud_x, hud_y = self._resolve_hud_pos("top_hud", def_x, def_y, hud_w, hud_h, mon_w, mon_h)
-        hc = self._ensure_hud_window("top_hud", mon, hud_x, hud_y, hud_w, hud_h)
-        hc.delete("all")
+    def _paint_top_hud_card(
+        self,
+        hc: tk.Canvas,
+        hud_w: int,
+        hud_h: int,
+        scale: float,
+        title_line: str,
+        sub_line: str,
+        accent_col: str,
+        *,
+        in_edit: bool = False,
+    ):
+        pad_l = max(10, int(round(14 * scale)))
+        pad_r = max(8, int(round(10 * scale)))
+        wrap_w = max(80, hud_w - pad_l - pad_r)
+        compact = hud_w < int(round(300 * scale))
+        t_sz = max(7, int(round((8.4 if compact else 9.3) * scale)))
+        s_sz = max(7, int(round((7.4 if compact else 8.0) * scale)))
         hc.create_rectangle(
             1, 1, hud_w - 1, hud_h - 1,
             fill=self.theme.panel, outline=self.theme.accent, width=2,
@@ -750,25 +1194,34 @@ class BattlefieldOverlay:
             1, 1, max(4, int(round(6 * scale))), hud_h - 1,
             fill=accent_col, outline="",
         )
-        hc.create_text(
-            int(round(16 * scale)), int(round(20 * scale)),
-            anchor="w", text=title_line, fill=self.theme.text,
-            font=("Segoe UI", max(8, int(round(9.5 * scale))), "bold"),
+        top_y = max(6, int(round(10 * scale)))
+        t_id = hc.create_text(
+            pad_l, top_y,
+            anchor="nw", text=title_line, fill=self.theme.text,
+            font=("Segoe UI", t_sz, "bold"), width=wrap_w,
         )
-        hc.create_text(
-            int(round(16 * scale)), int(round(44 * scale)),
-            anchor="w", text=sub_line, fill=self.theme.muted,
-            font=("Segoe UI", max(7, int(round(8 * scale)))),
+        bbox = hc.bbox(t_id)
+        sub_y = (bbox[3] + max(4, int(round(5 * scale)))) if bbox else int(round(32 * scale))
+        bottom_limit = hud_h - (22 if in_edit else 6)
+        if sub_y + 10 < bottom_limit:
+            hc.create_text(
+                pad_l, sub_y,
+                anchor="nw", text=sub_line, fill=self.theme.muted,
+                font=("Segoe UI", s_sz), width=wrap_w,
+            )
+
+    def _draw_top_hud(self, _c: tk.Canvas | None, scale: float, title_line: str, sub_line: str, accent_col: str):
+        mon = self._monitor or {"left": 0, "top": 0, "width": 1920, "height": 1080}
+        mon_w = int(mon.get("width", 1920))
+        mon_h = int(mon.get("height", 1080))
+        content_w = int(round(max(490, len(title_line) * 6.8 + 44, len(sub_line) * 5.6 + 44) * scale))
+        def_x, def_y, def_w, def_h = self._default_top_hud_box(mon_w, mon_h, scale, content_w)
+        hud_x, hud_y, hud_w, hud_h = self._resolve_hud_rect(
+            "top_hud", def_x, def_y, def_w, def_h, mon_w, mon_h, scale
         )
-        # Subtle 6-dot drag grip on right edge
-        gx = hud_w - int(round(16 * scale))
-        gy0 = int(round(21 * scale))
-        dot_r = max(1, int(round(1.5 * scale)))
-        for row in range(3):
-            for col in range(2):
-                dx = gx + col * int(round(5 * scale))
-                dy = gy0 + row * int(round(6 * scale))
-                hc.create_oval(dx - dot_r, dy - dot_r, dx + dot_r, dy + dot_r, fill=self.theme.muted, outline="")
+        hc = self._ensure_hud_window("top_hud", mon, hud_x, hud_y, hud_w, hud_h)
+        hc.delete("all")
+        self._paint_top_hud_card(hc, hud_w, hud_h, scale, title_line, sub_line, accent_col)
 
     def _attach_glow2_card(
         self,
@@ -1315,6 +1768,254 @@ class BattlefieldOverlay:
 
     # ── Mode 3: Atlas Map Node Summary Overlay (draggable card with saved placement) ─
 
+    def _paint_atlas_card(
+        self,
+        hc: tk.Canvas,
+        card_w: int,
+        card_h: int,
+        scale: float,
+        lines: list[tuple[str, str, bool]],
+        outcome_word: str,
+        status_col: str,
+        hk_scan: str,
+        hk_hide: str,
+        hk_edit: str,
+        *,
+        in_edit: bool = False,
+    ):
+        t = self.theme
+        compact = card_w < int(round(290 * scale))
+        hdr_h = max(28, int(round((32 if compact else 36) * scale)))
+        ftr_h = max(20, int(round((22 if in_edit else 24) * scale)))
+        pad_l = max(10, int(round(14 * scale)))
+        wrap_w = max(70, card_w - pad_l - max(10, int(round(12 * scale))))
+
+        hc.create_rectangle(
+            1, 1, card_w - 1, card_h - 1,
+            fill=t.panel, outline=t.accent, width=2,
+        )
+        hc.create_rectangle(
+            2, 2, card_w - 2, hdr_h,
+            fill=t.panel_2, outline="",
+        )
+        hc.create_rectangle(
+            1, 1, max(4, int(round(6 * scale))), card_h - 1,
+            fill=status_col, outline="",
+        )
+        hdr_title = "MAP LOADOUT" if compact else "VAALBATTLES  \u2022  MAP LOADOUT"
+        hc.create_text(
+            pad_l, hdr_h * 0.5,
+            anchor="w", text=hdr_title, fill=t.accent_hi,
+            font=("Segoe UI", max(7, int(round((8.5 if compact else 9.5) * scale))), "bold"),
+        )
+        hc.create_text(
+            card_w - max(8, int(round(12 * scale))), hdr_h * 0.5,
+            anchor="e", text=outcome_word, fill=status_col,
+            font=("Segoe UI", max(8, int(round((9.0 if compact else 10.0) * scale))), "bold"),
+        )
+
+        body_sz = max(7, int(round((7.8 if compact else 8.3) * scale)))
+        gap = max(3, int(round(4 * scale)))
+        cur_y = hdr_h + max(6, int(round(8 * scale)))
+        max_body_y = card_h - ftr_h - 4
+        for txt, col, bold in lines:
+            if cur_y >= max_body_y:
+                break
+            if not txt:
+                cur_y += max(5, int(round(8 * scale)))
+                continue
+            tid = hc.create_text(
+                pad_l, cur_y,
+                anchor="nw", text=txt, fill=col,
+                font=("Segoe UI", body_sz, "bold" if bold else "normal"),
+                width=wrap_w,
+            )
+            bb = hc.bbox(tid)
+            if bb and bb[3] > max_body_y:
+                hc.delete(tid)
+                break
+            cur_y = (bb[3] + gap) if bb else (cur_y + int(round(18 * scale)))
+
+        if not in_edit:
+            ftr_txt = (
+                f"[{hk_scan}] Scan \u00b7 [{hk_edit}] Edit \u00b7 [{hk_hide}] Hide"
+                if compact
+                else f"[{hk_scan}] Rescan   |   [{hk_edit}] Edit   |   [{hk_hide}] Hide"
+            )
+            hc.create_text(
+                pad_l, card_h - max(10, int(round(11 * scale))),
+                anchor="w", text=ftr_txt,
+                fill=t.muted, font=("Segoe UI", max(7, int(round(7.4 * scale)))),
+            )
+
+    def _paint_live_battle_card(
+        self,
+        c: tk.Canvas,
+        hud_w: int,
+        hud_h: int,
+        scale: float,
+        update: LiveBattleUpdate,
+        hk_hide: str,
+        hk_edit: str,
+        *,
+        in_edit: bool = False,
+    ) -> tuple[dict[str, int], tuple[int, int, int, int], bool]:
+        t = self.theme
+        pct = update.win_rate * 100.0
+        if update.status == "victory":
+            accent = _TAKE_GREEN
+            verdict_txt = "VICTORY!"
+        elif update.status == "defeat":
+            accent = _FOCUS_RED
+            verdict_txt = "DEFEAT"
+        else:
+            accent = _TAKE_GREEN if pct >= 85.0 else (t.gold if pct >= 55.0 else _FOCUS_RED)
+            verdict_txt = f"{pct:.1f}% WIN"
+
+        compact = hud_w < int(round(265 * scale))
+        if compact:
+            p_txt = f"YOU {update.player_power_now:,} ({update.player_pct * 100:.0f}%)"
+            e_txt = f"ENEMY {update.enemy_power_now:,} ({update.enemy_pct * 100:.0f}%)"
+        else:
+            p_txt = f"YOU {update.player_power_now:,}/{update.player_power_init:,} ({update.player_pct * 100:.0f}%)"
+            e_txt = f"ENEMY {update.enemy_power_now:,}/{update.enemy_power_init:,} ({update.enemy_pct * 100:.0f}%)"
+
+        if update.status == "fighting" and 0 <= update.focus_slot < NUM_SLOTS and update.focus_troop_name:
+            sh = f" ({update.focus_kill_share * 100:.0f}%)" if update.focus_kill_share > 0.01 else ""
+            f_line = (
+                f"\u2316 E{SHORT_SLOT_LABELS[update.focus_slot]} {update.focus_troop_name}{sh}"
+                if compact
+                else f"\u2316 Focus: E{SHORT_SLOT_LABELS[update.focus_slot]} {update.focus_troop_name}{sh}"
+            )
+            f_col = "#ff7b8f"
+        elif update.status == "victory":
+            f_line = "Enemy army wiped out!"
+            f_col = _TAKE_GREEN
+        elif update.status == "defeat":
+            f_line = "Your army was depleted."
+            f_col = _FOCUS_RED
+        else:
+            f_line = "Tracking live battle..." if compact else "Tracking live troop depletion..."
+            f_col = t.muted
+
+        bg_id = c.create_rectangle(1, 1, hud_w - 1, hud_h - 1, fill=t.panel, outline=accent, width=2)
+        stripe_id = c.create_rectangle(1, 1, max(4, int(round(5 * scale))), hud_h - 1, fill=accent, outline="")
+
+        bx0 = max(10, int(round(14 * scale)))
+        bx1 = max(bx0 + 24, hud_w - max(10, int(round(12 * scale))))
+        mid_x = (bx0 + bx1) * 0.5
+
+        if compact:
+            # Square / narrow responsive layout: stacked header -> large Win % -> bar -> YOU/ENEMY -> Focus
+            title_y = max(10, int(round(hud_h * 0.11)))
+            verdict_y = max(title_y + 16, int(round(hud_h * 0.29)))
+            bar_h = max(8, min(16, int(round(hud_h * 0.09))))
+            by0 = max(verdict_y + 12, int(round(hud_h * 0.44)))
+            by1 = min(hud_h - 24, by0 + bar_h)
+            v_sz = max(10, min(20, int(round(min(hud_w / 10.5, hud_h / 7.5)))))
+            s_sz = max(7, min(11, int(round(min(hud_w / 22.0, hud_h / 16.0)))))
+
+            title_id = c.create_text(
+                hud_w * 0.5, title_y, anchor="center",
+                text="LIVE BATTLE", fill=t.accent_hi,
+                font=("Segoe UI", max(7, int(round(s_sz))), "bold"),
+            )
+            verdict_id = c.create_text(
+                hud_w * 0.5, verdict_y, anchor="center",
+                text=verdict_txt, fill=accent,
+                font=("Segoe UI", v_sz, "bold"),
+            )
+            fill_w = max(0, int(round((bx1 - bx0 - 2) * max(0.0, min(1.0, update.win_rate)))))
+            c.create_rectangle(bx0, by0, bx1, by1, fill="#1a1518", outline=t.line, width=1)
+            bar_fill_id = c.create_rectangle(
+                bx0 + 1, by0 + 1, bx0 + 1 + max(1, fill_w), by1 - 1,
+                fill=accent, outline="", state=("normal" if fill_w > 0 else "hidden"),
+            )
+            c.create_line(mid_x, by0 - 1, mid_x, by1 + 1, fill="#e8dfd4", width=1)
+
+            rem_top = by1 + max(6, int(round(hud_h * 0.06)))
+            rem_bot = hud_h - (22 if in_edit else max(12, int(round(hud_h * 0.08))))
+            p_y = rem_top + max(6, int(round((rem_bot - rem_top) * 0.16)))
+            e_y = rem_top + max(18, int(round((rem_bot - rem_top) * 0.46)))
+            f_y = rem_top + max(30, int(round((rem_bot - rem_top) * 0.78)))
+            show_e = (e_y + 4) <= rem_bot
+            show_f = (f_y + 4) <= rem_bot and (rem_bot - rem_top) >= 34
+
+            p_id = c.create_text(
+                hud_w * 0.5, p_y, anchor="center",
+                text=p_txt if show_e else f"YOU {update.player_pct * 100:.0f}% \u00b7 EN {update.enemy_pct * 100:.0f}%",
+                fill="#f5d57a", font=("Segoe UI", s_sz, "bold"),
+            )
+            e_id = c.create_text(
+                hud_w * 0.5, e_y, anchor="center",
+                text=e_txt, fill="#ff8f8f", font=("Segoe UI", s_sz, "bold"),
+                state=("normal" if show_e else "hidden"),
+            )
+            focus_id = c.create_text(
+                hud_w * 0.5, f_y, anchor="center",
+                text=f_line, fill=f_col, font=("Segoe UI", max(7, s_sz)),
+                width=max(60, hud_w - 20), state=("normal" if show_f else "hidden"),
+            )
+            hint_id = c.create_text(
+                hud_w * 0.5, hud_h - 8, anchor="center",
+                text=f"[{hk_edit}] Edit \u00b7 [{hk_hide}] Hide", fill=t.muted,
+                font=("Segoe UI", 7), state=("hidden" if (in_edit or hud_h < 130) else "normal"),
+            )
+        else:
+            # Wide / landscape responsive layout distributed proportionally across hud_h
+            title_y = max(12, int(round(hud_h * 0.16)))
+            by0 = max(title_y + 11, int(round(hud_h * 0.30)))
+            bar_h = max(9, min(18, int(round(hud_h * 0.13))))
+            by1 = min(hud_h - 28, by0 + bar_h)
+            stats_y = min(hud_h - 18, max(by1 + 12, int(round(hud_h * 0.58))))
+            foot_y = min(hud_h - (22 if in_edit else 12), max(stats_y + 14, int(round(hud_h * 0.82))))
+            t_sz = max(8, min(13, int(round(min(hud_w / 38.0, hud_h / 11.5)))))
+            v_sz = max(10, min(18, int(round(min(hud_w / 28.0, hud_h / 8.5)))))
+            s_sz = max(7, min(11, int(round(min(hud_w / 44.0, hud_h / 13.0)))))
+
+            title_id = c.create_text(
+                bx0, title_y, anchor="w",
+                text="VAALBATTLES  \u2022  LIVE BATTLE", fill=t.accent_hi,
+                font=("Segoe UI", t_sz, "bold"),
+            )
+            verdict_id = c.create_text(
+                bx1, title_y, anchor="e",
+                text=verdict_txt, fill=accent,
+                font=("Segoe UI", v_sz, "bold"),
+            )
+            fill_w = max(0, int(round((bx1 - bx0 - 2) * max(0.0, min(1.0, update.win_rate)))))
+            c.create_rectangle(bx0, by0, bx1, by1, fill="#1a1518", outline=t.line, width=1)
+            bar_fill_id = c.create_rectangle(
+                bx0 + 1, by0 + 1, bx0 + 1 + max(1, fill_w), by1 - 1,
+                fill=accent, outline="", state=("normal" if fill_w > 0 else "hidden"),
+            )
+            c.create_line(mid_x, by0 - 1, mid_x, by1 + 1, fill="#e8dfd4", width=1)
+
+            p_id = c.create_text(bx0, stats_y, anchor="w", text=p_txt, fill="#f5d57a", font=("Segoe UI", s_sz, "bold"))
+            e_id = c.create_text(bx1, stats_y, anchor="e", text=e_txt, fill="#ff8f8f", font=("Segoe UI", s_sz, "bold"))
+            show_foot = (foot_y - stats_y) >= 13 and (foot_y + 6) <= (hud_h - (18 if in_edit else 2))
+            focus_id = c.create_text(
+                bx0, foot_y, anchor="w", text=f_line, fill=f_col,
+                font=("Segoe UI", max(7, s_sz), "bold"), state=("normal" if show_foot else "hidden"),
+            )
+            hint_id = c.create_text(
+                bx1, foot_y, anchor="e", text=f"[{hk_edit}] Edit \u00b7 [{hk_hide}] Hide", fill=t.muted,
+                font=("Segoe UI", max(7, s_sz - 1)), state=("hidden" if (in_edit or not show_foot) else "normal"),
+            )
+
+        items = {
+            "bg": bg_id,
+            "stripe": stripe_id,
+            "title": title_id,
+            "verdict": verdict_id,
+            "bar_fill": bar_fill_id,
+            "p_txt": p_id,
+            "e_txt": e_id,
+            "focus": focus_id,
+            "hint": hint_id,
+        }
+        return items, (bx0, by0, bx1, by1), compact
+
     def render_atlas_summary(
         self,
         loadout: LoadoutRecommendation,
@@ -1325,7 +2026,9 @@ class BattlefieldOverlay:
         has_reserves: bool = True,
         hotkeys: dict[str, str] | None = None,
     ):
-        """Paint a clean, draggable dark Vaal recommendation card for Atlas Map / Mission popups."""
+        """Paint a clean, resizable dark Vaal recommendation card for Atlas Map / Mission popups."""
+        if self._edit_mode:
+            self.exit_edit_mode(restore_previous=False)
         self._mode = "atlas_map"
         self._last_loadout = loadout
         self._last_pool = list(pool)
@@ -1351,6 +2054,7 @@ class BattlefieldOverlay:
         t = self.theme
         hk_scan = self._last_hotkeys.get("scan", "F7")
         hk_hide = self._last_hotkeys.get("toggle_overlay", "F8")
+        hk_edit = self._last_hotkeys.get("edit_overlay", "F6")
 
         pool_by_res = {sq.reserve_index: sq for sq in pool if sq.source == "reserve" and sq.reserve_index >= 0}
         pool_by_army = {sq.roster_index: sq for sq in pool if sq.source == "army" and sq.roster_index >= 0}
@@ -1439,33 +2143,10 @@ class BattlefieldOverlay:
             lines.append(("", t.muted, False))
             lines.append(("Open Reserves to see your glowing troop picks.", _TAKE_GREEN, True))
 
-        # Place at user's saved spot if dragged, else neatly beside the Atlas Map popup.
-        card_w = int(round(420 * scale))
-        line_h = int(round(19 * scale))
-        hdr_h = int(round(36 * scale))
-        ftr_h = int(round(24 * scale))
-        card_h = hdr_h + len(lines) * line_h + ftr_h + int(round(16 * scale))
-
-        use_scan = scan or self._last_scan
-        if use_scan is not None and use_scan.atlas_origin is not None:
-            ox, oy = use_scan.atlas_origin
-            grid_right = max((b[2] for b in use_scan.atlas_boxes), default=ox + 320.0 * scale)
-            popup_right = grid_right + 48.0 * scale
-            popup_left = ox - 45.0 * scale
-            if popup_right + card_w + 18 <= w:
-                def_x = int(round(popup_right + 16 * scale))
-            elif popup_left - card_w - 18 >= 0:
-                def_x = int(round(popup_left - card_w - 16 * scale))
-            else:
-                def_x = max(16, w - card_w - 16)
-            def_y = int(round(max(40 * scale, min(h - card_h - 40 * scale, oy - 75 * scale))))
-        else:
-            def_x = int(round(w * 0.5 + 224 * scale))
-            if def_x + card_w > w - 16:
-                def_x = max(16, w - card_w - 16)
-            def_y = int(round(max(80 * scale, min(h - card_h - 40 * scale, 390 * scale))))
-
-        card_x, card_y = self._resolve_hud_pos("atlas_card", def_x, def_y, card_w, card_h, w, h)
+        def_x, def_y, def_w, def_h = self._default_atlas_box(w, h, scale, len(lines), scan or self._last_scan)
+        card_x, card_y, card_w, card_h = self._resolve_hud_rect(
+            "atlas_card", def_x, def_y, def_w, def_h, w, h, scale
+        )
         hc = self._ensure_hud_window("atlas_card", self._monitor, card_x, card_y, card_w, card_h)
         hc.delete("all")
 
@@ -1477,44 +2158,7 @@ class BattlefieldOverlay:
             status_col = _TAKE_GREEN if best.victory else t.red
             outcome_word = "VICTORY" if best.victory else "DEFEAT"
 
-        hc.create_rectangle(
-            1, 1, card_w - 1, card_h - 1,
-            fill=t.panel, outline=t.accent, width=2,
-        )
-        hc.create_rectangle(
-            2, 2, card_w - 2, hdr_h,
-            fill=t.panel_2, outline="",
-        )
-        hc.create_rectangle(
-            1, 1, max(4, int(round(6 * scale))), card_h - 1,
-            fill=status_col, outline="",
-        )
-        hc.create_text(
-            int(round(16 * scale)), int(round(18 * scale)),
-            anchor="w", text="VAALBATTLES  \u2022  MAP LOADOUT", fill=t.accent_hi,
-            font=("Segoe UI", max(8, int(round(9.5 * scale))), "bold"),
-        )
-        hc.create_text(
-            card_w - int(round(14 * scale)), int(round(18 * scale)),
-            anchor="e", text=outcome_word, fill=status_col,
-            font=("Segoe UI", max(9, int(round(10 * scale))), "bold"),
-        )
-
-        cur_y = hdr_h + int(round(12 * scale))
-        for txt, col, bold in lines:
-            if txt:
-                hc.create_text(
-                    int(round(16 * scale)), cur_y,
-                    anchor="w", text=txt, fill=col,
-                    font=("Segoe UI", max(7, int(round(8.3 * scale))), "bold" if bold else "normal"),
-                )
-            cur_y += line_h
-
-        hc.create_text(
-            int(round(16 * scale)), card_h - int(round(12 * scale)),
-            anchor="w", text=f"[{hk_scan}] Rescan   |   [{hk_hide}] Hide   |   Drag to move",
-            fill=t.muted, font=("Segoe UI", max(7, int(round(7.5 * scale)))),
-        )
+        self._paint_atlas_card(hc, card_w, card_h, scale, lines, outcome_word, status_col, hk_scan, hk_hide, hk_edit)
 
     # ── Mode 4: Live In-Battle Dynamic Win Probability HUD ───────────────────
 
@@ -1525,9 +2169,14 @@ class BattlefieldOverlay:
         *,
         hotkeys: dict[str, str] | None = None,
     ):
-        """Render a compact, draggable, in-place updated live combat Win % HUD."""
-        self._mode = "live_battle"
+        """Render a compact, freely resizable, in-place updated live combat Win % HUD."""
         self._last_live_update = update
+        if self._edit_mode:
+            card = self._edit_cards.get("live_battle_hud")
+            if card is not None:
+                card.repaint()
+            return
+        self._mode = "live_battle"
         if monitor is None:
             monitor = {"left": 0, "top": 0, "width": 1920, "height": 1080}
         self._monitor = dict(monitor)
@@ -1535,42 +2184,14 @@ class BattlefieldOverlay:
             self._last_hotkeys = dict(hotkeys)
         t = self.theme
         hk_hide = self._last_hotkeys.get("toggle_overlay", "F8")
+        hk_edit = self._last_hotkeys.get("edit_overlay", "F6")
         mon_w = int(self._monitor["width"])
         mon_h = int(self._monitor["height"])
         scale = mon_h / REFERENCE_H
 
-        pct = update.win_rate * 100.0
-        if update.status == "victory":
-            accent = _TAKE_GREEN
-            verdict_txt = "VICTORY!"
-        elif update.status == "defeat":
-            accent = _FOCUS_RED
-            verdict_txt = "DEFEAT"
-        else:
-            accent = _TAKE_GREEN if pct >= 85.0 else (t.gold if pct >= 55.0 else _FOCUS_RED)
-            verdict_txt = f"{pct:.1f}% WIN"
-
-        p_txt = f"YOU {update.player_power_now:,}/{update.player_power_init:,} ({update.player_pct * 100:.0f}%)"
-        e_txt = f"ENEMY {update.enemy_power_now:,}/{update.enemy_power_init:,} ({update.enemy_pct * 100:.0f}%)"
-
-        if update.status == "fighting" and 0 <= update.focus_slot < NUM_SLOTS and update.focus_troop_name:
-            sh = f" ({update.focus_kill_share * 100:.0f}%)" if update.focus_kill_share > 0.01 else ""
-            f_line = f"\u2316 Focus: E{SHORT_SLOT_LABELS[update.focus_slot]} {update.focus_troop_name}{sh}"
-            f_col = "#ff7b8f"
-        elif update.status == "victory":
-            f_line = "Enemy army wiped out!"
-            f_col = _TAKE_GREEN
-        elif update.status == "defeat":
-            f_line = "Your army was depleted."
-            f_col = _FOCUS_RED
-        else:
-            f_line = "Tracking live troop depletion..."
-            f_col = t.muted
-
-        hud_w = max(120, int(round(460 * scale)))
-        hud_h = max(60, int(round(118 * scale)))
-        hud_x, hud_y = self._resolve_hud_pos(
-            "live_battle_hud", int(round(22 * scale)), int(round(20 * scale)), hud_w, hud_h, mon_w, mon_h
+        def_x, def_y, def_w, def_h = self._default_live_battle_box(mon_w, mon_h, scale)
+        hud_x, hud_y, hud_w, hud_h = self._resolve_hud_rect(
+            "live_battle_hud", def_x, def_y, def_w, def_h, mon_w, mon_h, scale
         )
         mon_left = int(self._monitor.get("left", 0))
         mon_top = int(self._monitor.get("top", 0))
@@ -1587,6 +2208,36 @@ class BattlefieldOverlay:
             and self._hud_canvas is not None
             and self._hud_canvas.winfo_exists()
         ):
+            pct = update.win_rate * 100.0
+            if update.status == "victory":
+                accent, verdict_txt = _TAKE_GREEN, "VICTORY!"
+            elif update.status == "defeat":
+                accent, verdict_txt = _FOCUS_RED, "DEFEAT"
+            else:
+                accent = _TAKE_GREEN if pct >= 85.0 else (t.gold if pct >= 55.0 else _FOCUS_RED)
+                verdict_txt = f"{pct:.1f}% WIN"
+            compact = self._live_hud_compact
+            if compact:
+                p_txt = f"YOU {update.player_power_now:,} ({update.player_pct * 100:.0f}%)"
+                e_txt = f"ENEMY {update.enemy_power_now:,} ({update.enemy_pct * 100:.0f}%)"
+            else:
+                p_txt = f"YOU {update.player_power_now:,}/{update.player_power_init:,} ({update.player_pct * 100:.0f}%)"
+                e_txt = f"ENEMY {update.enemy_power_now:,}/{update.enemy_power_init:,} ({update.enemy_pct * 100:.0f}%)"
+            if update.status == "fighting" and 0 <= update.focus_slot < NUM_SLOTS and update.focus_troop_name:
+                sh = f" ({update.focus_kill_share * 100:.0f}%)" if update.focus_kill_share > 0.01 else ""
+                f_line = (
+                    f"\u2316 E{SHORT_SLOT_LABELS[update.focus_slot]} {update.focus_troop_name}{sh}"
+                    if compact
+                    else f"\u2316 Focus: E{SHORT_SLOT_LABELS[update.focus_slot]} {update.focus_troop_name}{sh}"
+                )
+                f_col = "#ff7b8f"
+            elif update.status == "victory":
+                f_line, f_col = "Enemy army wiped out!", _TAKE_GREEN
+            elif update.status == "defeat":
+                f_line, f_col = "Your army was depleted.", _FOCUS_RED
+            else:
+                f_line, f_col = ("Tracking live battle..." if compact else "Tracking live troop depletion..."), t.muted
+
             c = self._hud_canvas
             items = self._live_hud_items
             bx0, by0, bx1, by1 = self._live_hud_bar_bounds
@@ -1598,13 +2249,17 @@ class BattlefieldOverlay:
             c.itemconfigure(items["bar_fill"], fill=accent, state=("normal" if fill_w > 0 else "hidden"))
             if fill_w > 0:
                 c.coords(items["bar_fill"], bx0 + 1, by0 + 1, bx0 + 1 + fill_w, by1 - 1)
-            c.itemconfigure(items["p_txt"], text=p_txt)
+            show_e = c.itemcget(items["e_txt"], "state") != "hidden"
+            c.itemconfigure(
+                items["p_txt"],
+                text=p_txt if show_e else f"YOU {update.player_pct * 100:.0f}% \u00b7 EN {update.enemy_pct * 100:.0f}%",
+            )
             c.itemconfigure(items["e_txt"], text=e_txt)
             c.itemconfigure(items["focus"], text=f_line, fill=f_col)
-            c.itemconfigure(items["hint"], text=f"[{hk_hide}] Hide  \u2022  Drag", fill=t.muted)
+            c.itemconfigure(items["hint"], text=f"[{hk_edit}] Edit \u00b7 [{hk_hide}] Hide", fill=t.muted)
             return
 
-        # Full creation (only once when entering live_battle mode or when monitor/theme changes)
+        # Full creation (only once when entering live_battle mode or when monitor/size/theme changes)
         self._clear_glow_cards()
         self._hide_full_window()
         c = self._ensure_hud_window("live_battle_hud", self._monitor, hud_x, hud_y, hud_w, hud_h)
@@ -1612,69 +2267,8 @@ class BattlefieldOverlay:
         self._fg_shown = True
         c.delete("all")
         self._photos.clear()
-
-        bx0 = int(round(16 * scale))
-        bx1 = hud_w - int(round(14 * scale))
-        by0 = int(round(34 * scale))
-        by1 = int(round(48 * scale))
-        fill_w = max(0, int(round((bx1 - bx0 - 2) * max(0.0, min(1.0, update.win_rate)))))
-        mid_x = (bx0 + bx1) * 0.5
-
-        bg_id = c.create_rectangle(
-            1, 1, hud_w - 1, hud_h - 1,
-            fill=t.panel, outline=accent, width=2,
-        )
-        stripe_id = c.create_rectangle(
-            1, 1, max(4, int(round(6 * scale))), hud_h - 1,
-            fill=accent, outline="",
-        )
-        title_id = c.create_text(
-            int(round(16 * scale)), int(round(18 * scale)),
-            anchor="w", text="VAALBATTLES  \u2022  LIVE BATTLE", fill=t.accent_hi,
-            font=("Segoe UI", max(8, int(round(9.0 * scale))), "bold"),
-        )
-        verdict_id = c.create_text(
-            hud_w - int(round(14 * scale)), int(round(19 * scale)),
-            anchor="e", text=verdict_txt, fill=accent,
-            font=("Segoe UI", max(10, int(round(12.0 * scale))), "bold"),
-        )
-        c.create_rectangle(bx0, by0, bx1, by1, fill="#1a1518", outline=t.line, width=1)
-        bar_fill_id = c.create_rectangle(
-            bx0 + 1, by0 + 1, bx0 + 1 + max(1, fill_w), by1 - 1,
-            fill=accent, outline="", state=("normal" if fill_w > 0 else "hidden"),
-        )
-        c.create_line(mid_x, by0 - 1, mid_x, by1 + 1, fill="#e8dfd4", width=1)
-
-        p_id = c.create_text(
-            bx0, int(round(65 * scale)),
-            anchor="w", text=p_txt, fill="#f5d57a",
-            font=("Segoe UI", max(7, int(round(8.0 * scale))), "bold"),
-        )
-        e_id = c.create_text(
-            bx1, int(round(65 * scale)),
-            anchor="e", text=e_txt, fill="#ff8f8f",
-            font=("Segoe UI", max(7, int(round(8.0 * scale))), "bold"),
-        )
-        focus_id = c.create_text(
-            bx0, int(round(92 * scale)),
-            anchor="w", text=f_line, fill=f_col,
-            font=("Segoe UI", max(7, int(round(8.3 * scale))), "bold"),
-        )
-        hint_id = c.create_text(
-            bx1, int(round(94 * scale)),
-            anchor="e", text=f"[{hk_hide}] Hide  \u2022  Drag", fill=t.muted,
-            font=("Segoe UI", max(7, int(round(7.5 * scale)))),
-        )
+        items, bar_bounds, compact = self._paint_live_battle_card(c, hud_w, hud_h, scale, update, hk_hide, hk_edit)
         self._live_hud_geom = target_geom
-        self._live_hud_bar_bounds = (bx0, by0, bx1, by1)
-        self._live_hud_items = {
-            "bg": bg_id,
-            "stripe": stripe_id,
-            "title": title_id,
-            "verdict": verdict_id,
-            "bar_fill": bar_fill_id,
-            "p_txt": p_id,
-            "e_txt": e_id,
-            "focus": focus_id,
-            "hint": hint_id,
-        }
+        self._live_hud_compact = compact
+        self._live_hud_bar_bounds = bar_bounds
+        self._live_hud_items = items
