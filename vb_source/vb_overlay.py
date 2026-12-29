@@ -73,6 +73,19 @@ def _fmt_sims_short(n: int) -> str:
         return f"{n / 1_000_000:.1f}M".replace(".0M", "M")
     return f"{n // 1000}k" if n >= 1000 else str(n)
 
+
+def _scan_power_mismatch_note(scan: ScanResult | None) -> str:
+    """Return a concise warning string when a scan's summed troop power disagrees with PoE2's displayed total."""
+    if scan is None or not getattr(scan, "warnings", None):
+        return ""
+    for w in scan.warnings:
+        wl = str(w).lower()
+        if "power check:" in wl:
+            # Trim verbose suffix for compact HUD display
+            short = str(w).split(". Verify")[0].strip()
+            return f"\u26a0 {short} \u2014 verify counts / rescan"
+    return ""
+
 _IS_WIN = sys.platform == "win32"
 
 
@@ -273,6 +286,7 @@ class BattlefieldOverlay:
         self._last_hotkeys: dict[str, str] = {"scan": "F7", "toggle_overlay": "F8"}
         # Rotating Glow 2 state (Win32 layered windows + Tk fallback canvas items)
         self._glow_cards: list[_Win32LayeredGlowCard] = []
+        self._reusable_glow_cards: dict[tuple[int, int, int, int, tuple[int, int, int], bool], list[_Win32LayeredGlowCard]] = {}
         self._fallback_glow_items: list[tuple[int, int, int, tuple[int, int, int], bool]] = []  # (item_id, w, h, rgb, reverse)
         self._fallback_photos: dict[tuple[int, int, tuple[int, int, int], bool, int], ImageTk.PhotoImage] = {}
         self._glow_after_id: str | None = None
@@ -306,12 +320,41 @@ class BattlefieldOverlay:
         for card in self._glow_cards:
             card.destroy()
         self._glow_cards.clear()
+        for bucket in self._reusable_glow_cards.values():
+            for card in bucket:
+                card.destroy()
+        self._reusable_glow_cards.clear()
         self._fallback_glow_items.clear()
         self._fallback_photos.clear()
         self._last_glow_frame = -1
 
+    def _stash_glow_cards_for_reuse(self):
+        self._reusable_glow_cards.clear()
+        for card in self._glow_cards:
+            key = (card.x, card.y, card.width, card.height, card.color, card.reverse)
+            self._reusable_glow_cards.setdefault(key, []).append(card)
+        self._glow_cards.clear()
+        self._fallback_glow_items.clear()
+        self._fallback_photos.clear()
+
+    def _discard_unused_stashed_glow_cards(self):
+        for bucket in self._reusable_glow_cards.values():
+            for card in bucket:
+                card.destroy()
+        self._reusable_glow_cards.clear()
+        if not self._glow_cards and not self._fallback_glow_items:
+            if self._glow_after_id is not None and self.root.winfo_exists():
+                try:
+                    self.root.after_cancel(self._glow_after_id)
+                except Exception:
+                    pass
+            self._glow_after_id = None
+            self._last_glow_frame = -1
+
     def _start_glow_animation(self):
         if not self._glow_cards and not self._fallback_glow_items:
+            return
+        if self._glow_after_id is not None:
             return
         self._last_glow_frame = -1
         self._tick_glow_animation()
@@ -367,9 +410,12 @@ class BattlefieldOverlay:
             make_click_through(self.win, no_activate=True)
 
     def _begin_frame(
-        self, monitor: dict[str, int] | None, hotkeys: dict[str, str] | None
+        self, monitor: dict[str, int] | None, hotkeys: dict[str, str] | None, *, reuse_glow_cards: bool = False
     ) -> tuple[tk.Canvas, int, int, float]:
-        self._clear_glow_cards()
+        if reuse_glow_cards and self._visible and self._fg_shown and self._glow_cards:
+            self._stash_glow_cards_for_reuse()
+        else:
+            self._clear_glow_cards()
         self._live_hud_items.clear()
         self._live_hud_geom = None
         if monitor is None:
@@ -508,10 +554,19 @@ class BattlefieldOverlay:
         mon_top = int(self._monitor.get("top", 0)) if self._monitor else 0
 
         if _IS_WIN and self.win is not None and self.win.winfo_exists():
+            gx = mon_left + x0 - pad
+            gy = mon_top + y0 - pad
+            gkey = (gx, gy, gw, gh, color, bool(reverse))
+            bucket = self._reusable_glow_cards.get(gkey)
+            if bucket:
+                reused = bucket.pop()
+                if not bucket:
+                    self._reusable_glow_cards.pop(gkey, None)
+                if reused.valid:
+                    self._glow_cards.append(reused)
+                    return
             owner = ctypes.windll.user32.GetAncestor(self.win.winfo_id(), 2) or self.win.winfo_id()
-            card = _Win32LayeredGlowCard(
-                owner, mon_left + x0 - pad, mon_top + y0 - pad, gw, gh, color, reverse=reverse
-            )
+            card = _Win32LayeredGlowCard(owner, gx, gy, gw, gh, color, reverse=reverse)
             if card.valid:
                 card.update_frame(glow2_frame_index(time.monotonic()), show=True)
                 self._glow_cards.append(card)
@@ -810,7 +865,21 @@ class BattlefieldOverlay:
         cat_keys = format_catapult_keys_hint(self._last_hotkeys)
         cat_hint = f"[{cat_keys}] Catapult B1\u2013B4   " if 0 <= best.siege_slot < NUM_SLOTS else f"[{cat_keys}] Siege B1\u2013B4   "
         sub_line = f"{focus_hint}{cat_hint}[{hk_scan}] Rescan   [{hk_hide}] Hide"
+        scan_warn = _scan_power_mismatch_note(scan)
+        if scan_warn:
+            status_col = self.theme.gold
         self._draw_top_hud(c, scale, title_line, sub_line, status_col)
+        if scan_warn:
+            hud_x = int(round(22 * scale))
+            wy = int(round(88 * scale))
+            ww = int(round(max(490, len(scan_warn) * 6.0 + 36) * scale))
+            wh = int(round(26 * scale))
+            c.create_rectangle(hud_x, wy, hud_x + ww, wy + wh, fill="#241908", outline=_SIEGE_GOLD, width=2)
+            c.create_text(
+                hud_x + int(round(12 * scale)), wy + wh * 0.5,
+                anchor="w", text=scan_warn, fill="#ffe08a",
+                font=("Segoe UI", max(7, int(round(8.2 * scale))), "bold"),
+            )
 
     # ── Mode 2: Reserves Highlight Overlay with VaalAuras Rotating Glow 2 ────
 
@@ -827,6 +896,7 @@ class BattlefieldOverlay:
         reserves_scroll_dy_ref: float = 0.0,
     ):
         """Highlight TAKE Reserve cards (green clockwise Glow 2), SWAP OUT Army cards (red reverse Glow 2), and ✓ CORRECT."""
+        can_reuse = (self._mode == "reserves_highlight" and self._monitor == monitor)
         self._mode = "reserves_highlight"
         self._last_loadout = loadout
         self._last_pool = list(pool)
@@ -834,7 +904,7 @@ class BattlefieldOverlay:
         self._last_reserves_y_offset_ref = float(reserves_y_offset_ref)
         self._last_reserves_max_rows = int(reserves_max_rows)
         self._last_reserves_scroll_dy_ref = float(reserves_scroll_dy_ref)
-        c, w, h, scale = self._begin_frame(monitor, hotkeys)
+        c, w, h, scale = self._begin_frame(monitor, hotkeys, reuse_glow_cards=can_reuse)
 
         army_boxes = reserves_army_boxes_for_screen(
             w, h, x_offset_ref=reserves_x_offset_ref, y_offset_ref=reserves_y_offset_ref
@@ -975,6 +1045,7 @@ class BattlefieldOverlay:
         title_line = f"VAALBATTLES  \u2022  MAP LOADOUT: {outcome_word}{siege_txt}  (Power {loadout.selected_power:,}){save_txt}"
         sub_line = f"{action_txt}   |   [{hk_scan}] Rescan   [{hk_hide}] Hide"
         self._draw_top_hud(c, scale, title_line, sub_line, accent)
+        self._discard_unused_stashed_glow_cards()
 
         # Kick off smooth 30 FPS constantly rotating VaalAuras Glow 2 animation (green forward, red reverse)!
         self._start_glow_animation()
@@ -1085,6 +1156,10 @@ class BattlefieldOverlay:
             if saved_p > 0:
                 lines.append((f"Saves +{saved_p:,} Power (+{saved_g:,}g) vs Current Army!", t.gold, True))
 
+        scan_warn = _scan_power_mismatch_note(scan or self._last_scan)
+        if scan_warn:
+            lines.append((scan_warn, _SIEGE_GOLD, True))
+
         if not has_reserves:
             lines.append(("", t.muted, False))
             lines.append((f"Tip: Open Reserves tab & press [{hk_scan}] once to scan", t.gold, True))
@@ -1154,6 +1229,8 @@ class BattlefieldOverlay:
         else:
             status_col = _TAKE_GREEN if best.victory else t.red
             outcome_word = "VICTORY" if best.victory else "DEFEAT"
+        if scan_warn:
+            status_col = t.gold
 
         c.create_rectangle(
             card_x, card_y, card_x + card_w, card_y + card_h,

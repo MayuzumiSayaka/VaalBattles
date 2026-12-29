@@ -393,7 +393,10 @@ def _find_plaque_interior(bgr: np.ndarray, *, tall_plaque: bool = False) -> np.n
         y_top = max(0, int(h * 0.20))
         y_bot = min(h, max(y_top + 4, int(h * 0.86)))
         band = gray[y_top:y_bot, :]
-        col_in_box = ((band <= 44).sum(axis=0) >= 2) & (band.min(axis=0) <= 36)
+        if h <= 18:
+            col_in_box = ((band <= 44).sum(axis=0) >= 1) & (band.min(axis=0) <= 32)
+        else:
+            col_in_box = ((band <= 44).sum(axis=0) >= 2) & (band.min(axis=0) <= 36)
 
     cx = w // 2
     if not col_in_box[cx]:
@@ -410,7 +413,8 @@ def _find_plaque_interior(bgr: np.ndarray, *, tall_plaque: bool = False) -> np.n
         rx += 1
 
     sub = gray[:, lx:rx + 1]
-    row_in_box = ((sub <= 44).mean(axis=1) >= 0.22) & (sub.min(axis=1) <= 36)
+    min_row_frac = 0.12 if h <= 18 else 0.22
+    row_in_box = ((sub <= 46).mean(axis=1) >= min_row_frac) & (sub.min(axis=1) <= 38)
     cy = h // 2
     if not row_in_box[cy]:
         valid_r = np.where(row_in_box)[0]
@@ -424,7 +428,7 @@ def _find_plaque_interior(bgr: np.ndarray, *, tall_plaque: bool = False) -> np.n
     while by + 1 < h and row_in_box[by + 1]:
         by += 1
 
-    if tall_plaque:
+    if tall_plaque or h <= 18:
         if rx - lx >= 4 and gray[ty:by + 1, lx].mean() > 50:
             lx += 1
         if rx - lx >= 4 and gray[ty:by + 1, rx].mean() > 50:
@@ -438,7 +442,10 @@ def _find_plaque_interior(bgr: np.ndarray, *, tall_plaque: bool = False) -> np.n
         rx = max(lx, rx - 1)
         ty = min(by, ty + 1)
         by = max(ty, by - 1)
-    return bgr[ty:by + 1, lx:rx + 1]
+    out = bgr[ty:by + 1, lx:rx + 1]
+    if h <= 18 and (out.shape[0] < 5 or out.shape[1] < 6):
+        return bgr
+    return out
 
 
 class _FastDigitOcr:
@@ -512,24 +519,29 @@ class _FastDigitOcr:
         if bgr_crop is None or bgr_crop.size == 0:
             return None
         h, w = bgr_crop.shape[:2]
-        if h < 8 or w < 6:
+        if h < 6 or w < 6:
             return None
 
         crop = _find_plaque_interior(bgr_crop, tall_plaque=tall_plaque) if has_plaque_box else bgr_crop
         ch, cw = crop.shape[:2]
-        if ch < 6 or cw < 4:
+        if ch < 5 or cw < 4:
             return None
 
+        low_res = scale < 0.85
+        tiny_plaque = low_res and has_plaque_box and not tall_plaque and ch <= 11
         min_c = crop.min(axis=2)
         max_c = crop.max(axis=2)
-        thresh = 118 if has_plaque_box else 132
-        ink = (min_c >= thresh) & ((max_c.astype(np.int16) - min_c.astype(np.int16)) <= 80)
+        if has_plaque_box:
+            thresh = 94 if tiny_plaque else (108 if low_res else 118)
+        else:
+            thresh = 114 if low_res else 132
+        ink = (min_c >= thresh) & ((max_c.astype(np.int16) - min_c.astype(np.int16)) <= (85 if low_res else 80))
 
         n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
-        min_h = max(6, int(round(7.0 * scale)))
+        min_h = max(4, int(round(6.0 * scale))) if low_res else max(6, int(round(7.0 * scale)))
         max_h = max(18, int(round(26.0 * scale)))
-        min_w = max(2, int(round(2.0 * scale)))
-        min_area = max(6, int(round(7.0 * scale * scale)))
+        min_w = 1 if low_res else max(2, int(round(2.0 * scale)))
+        min_area = max(4, int(round(7.0 * scale * scale))) if low_res else max(6, int(round(7.0 * scale * scale)))
 
         cands: list[tuple[int, int, int, int, int, int]] = []
         for lb in range(1, n_labels):
@@ -550,13 +562,15 @@ class _FastDigitOcr:
 
         # Isolate the dominant horizontal digit baseline (drops commas, icon fragments, and stray sparks)
         best_band: list[tuple[int, int, int, int, int, int]] = []
+        h_lo = 0.65 if low_res else 0.72
+        h_hi = 1.50 if low_res else 1.38
         for ref in cands:
             ref_yc = ref[2] + ref[4] * 0.5
             ref_h = ref[4]
             band = [
                 c for c in cands
                 if abs((c[2] + c[4] * 0.5) - ref_yc) <= max(3.0, ref_h * 0.35)
-                and (ref_h * 0.72 <= c[4] <= ref_h * 1.38)
+                and (ref_h * h_lo <= c[4] <= ref_h * h_hi)
             ]
             if len(band) > len(best_band) or (
                 len(band) == len(best_band) and sum(c[5] for c in band) > sum(c[5] for c in best_band)
@@ -568,8 +582,8 @@ class _FastDigitOcr:
 
         best_band.sort(key=lambda c: c[1])
         med_h = float(np.median([c[4] for c in best_band]))
-        # Inside single-number card plaques, bridge dropped-comma gaps (e.g. '1,242') without splitting off leading '1'.
-        max_gap = max(14, int(round(med_h * 1.45))) if has_plaque_box else max(11, int(round(med_h * 1.15)))
+        # Bridge dropped-comma gaps (e.g. '1,242' or '75,783') without splitting off leading digits.
+        max_gap = max(14, int(round(med_h * 1.55))) if has_plaque_box else max(12, int(round(med_h * 1.45)))
         groups: list[list[tuple[int, int, int, int, int, int]]] = [[best_band[0]]]
         for c in best_band[1:]:
             prev = groups[-1][-1]
@@ -589,10 +603,18 @@ class _FastDigitOcr:
         if reader is None:
             return None
 
-        # Pack kept digit blobs onto a clean strip (closes removed-comma gaps & excludes rejected ink)
+        # Pack kept digit blobs onto a clean strip (closes removed-comma gaps while preserving exact positions of split digits)
         gray_full = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
         kept_ids = {c[0] for c in best_group}
-        rejected_mask = (labels > 0) & (~np.isin(labels, list(kept_ids)))
+        if low_res:
+            # At low resolution, only suppress substantial rejected blobs (commas/borders/icons), not 1-2px digit tips
+            suppress_ids = [
+                lb for lb in range(1, n_labels)
+                if lb not in kept_ids and (int(stats[lb][4]) >= 4 or int(stats[lb][3]) >= min_h)
+            ]
+            rejected_mask = np.isin(labels, suppress_ids) if suppress_ids else np.zeros_like(labels, dtype=bool)
+        else:
+            rejected_mask = (labels > 0) & (~np.isin(labels, list(kept_ids)))
 
         y_min = max(0, min(c[2] for c in best_group) - 2)
         y_max = min(ch, max(c[2] + c[4] for c in best_group) + 3)
@@ -600,25 +622,46 @@ class _FastDigitOcr:
         normal_gap = max(2, int(round(2.0 * scale)))
         max_keep_gap = max(3, int(round(3.5 * scale)))
 
-        strips: list[np.ndarray] = []
-        for idx, (lb, bx, _by, bw, _bh, _area) in enumerate(best_group):
-            if idx > 0:
-                prev = best_group[idx - 1]
-                raw_gap = bx - (prev[1] + prev[3])
-                gap_px = normal_gap if raw_gap > max_keep_gap else max(1, raw_gap)
-                strips.append(np.zeros((out_h, gap_px), dtype=np.uint8))
+        # Compute packed x-origin per kept blob: keep native spacing for touching/split strokes, compress comma gaps.
+        dst_xs: list[int] = []
+        cursor = 1
+        prev_end = best_group[0][1]
+        for idx, (_lb, bx, _by, bw, _bh, _area) in enumerate(best_group):
+            if idx == 0:
+                dst_xs.append(1)
+                cursor = 1 + bw
+                prev_end = bx + bw
+            else:
+                raw_gap = bx - prev_end
+                step = normal_gap if raw_gap > max_keep_gap else raw_gap
+                x_dst = max(1, cursor + step)
+                dst_xs.append(x_dst)
+                cursor = max(cursor, x_dst + bw)
+                prev_end = max(prev_end, bx + bw)
 
+        total_w = max(4, cursor + 2)
+        clean = np.zeros((out_h, total_w), dtype=np.uint8)
+        dil_k = np.ones((3, 3), dtype=np.uint8)
+        for x_dst, (lb, bx, _by, bw, _bh, _area) in zip(dst_xs, best_group):
             sx0 = max(0, bx - 1)
             sx1 = min(cw, bx + bw + 1)
             blob_mask = (labels[y_min:y_max, sx0:sx1] == lb).astype(np.uint8) * 255
-            blob_dil = cv2.dilate(blob_mask, np.ones((3, 3), dtype=np.uint8), iterations=1)
+            blob_dil = cv2.dilate(blob_mask, dil_k, iterations=1)
             blob_dil[rejected_mask[y_min:y_max, sx0:sx1]] = 0
             sub_gray = gray_full[y_min:y_max, sx0:sx1]
-            strips.append(np.where(blob_dil > 0, sub_gray, 0).astype(np.uint8))
+            patch = np.where(blob_dil > 0, sub_gray, 0).astype(np.uint8)
+            dx0 = x_dst - (bx - sx0)
+            dx1 = dx0 + patch.shape[1]
+            px0 = max(0, -dx0)
+            dx0 = max(0, dx0)
+            px1 = patch.shape[1] - max(0, dx1 - total_w)
+            dx1 = min(total_w, dx1)
+            if dx1 > dx0 and px1 > px0:
+                np.maximum(clean[:, dx0:dx1], patch[:, px0:px1], out=clean[:, dx0:dx1])
 
-        clean = np.concatenate(strips, axis=1)
         inv = np.pad(255 - clean, 8, constant_values=255)
-        up = cv2.resize(inv, None, fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC)
+        up_f = max(2.5, min(4.0, 28.0 / max(5.0, float(out_h)))) if low_res else 2.5
+        up = cv2.resize(inv, None, fx=up_f, fy=up_f, interpolation=cv2.INTER_CUBIC)
         uh, uw = up.shape[:2]
         try:
             reads = reader.recognize(
@@ -659,6 +702,7 @@ class BattlefieldScanner:
         self._live_ocr_cache: dict[str, tuple[np.ndarray, object]] = {}
         self._reserves_roi_thumbs: dict[str, np.ndarray] = {}
         self._reserves_frame_buf: np.ndarray | None = None
+        self._last_reserves_occluded_army: frozenset[int] = frozenset()
         self._load_templates()
 
     def reset_live_ocr_cache(self):
@@ -1170,23 +1214,24 @@ class BattlefieldScanner:
         if not ambiguous_keys:
             return
 
-        def _det_power(d: DetectedSlot, tr: Troop | None = None) -> int:
+        def _det_power(d: DetectedSlot, tr: Troop | None = None, *, use_tier: bool = False) -> int:
             troop = tr or d.troop
-            mult = 1.0 if d.tier <= 0 else (1.5 if d.tier == 1 else 2.0)
+            mult = (1.0 if d.tier <= 0 else (1.5 if d.tier == 1 else 2.0)) if use_tier else 1.0
             return int(round(troop.power * mult * d.count))
 
         if total_power is not None and total_power > 0 and len(ambiguous_keys) <= 4:
-            fixed_power = sum(_det_power(d) for k, d in slots.items() if k not in ambiguous_keys)
-            target_rem = total_power - fixed_power
             cand_lists = [slots[k].ambiguous_candidates for k in ambiguous_keys]
-            exact_matches = []
-            for combo in product(*cand_lists):
-                if sum(_det_power(slots[k], tr) for k, tr in zip(ambiguous_keys, combo)) == target_rem:
-                    exact_matches.append(combo)
-            if len(exact_matches) == 1:
-                for k, tr in zip(ambiguous_keys, exact_matches[0]):
-                    slots[k].troop = tr
-                return
+            for use_tier in (False, True):
+                fixed_power = sum(_det_power(d, use_tier=use_tier) for k, d in slots.items() if k not in ambiguous_keys)
+                target_rem = total_power - fixed_power
+                exact_matches = []
+                for combo in product(*cand_lists):
+                    if sum(_det_power(slots[k], tr, use_tier=use_tier) for k, tr in zip(ambiguous_keys, combo)) == target_rem:
+                        exact_matches.append(combo)
+                if len(exact_matches) == 1:
+                    for k, tr in zip(ambiguous_keys, exact_matches[0]):
+                        slots[k].troop = tr
+                    return
 
         has_sanguar = any(
             d.troop.faction == "Sanguar"
@@ -1459,32 +1504,76 @@ class BattlefieldScanner:
         txt = self._ocr.read_text(crop).lower()
         return "invent" in txt
 
+    @staticmethod
+    def _is_card_slot_occluded(frame_bgr: np.ndarray, box: tuple[int, int, int, int]) -> bool:
+        """True when a non-matching card box contains bright tooltip/drag art instead of a dark empty slot."""
+        x0, y0, x1, y1 = box
+        roi = frame_bgr[y0:y1, x0:x1]
+        if roi.size == 0:
+            return False
+        # Empty YOUR ARMY slots are dark crossed-sword boxes (std <= 19, p95 <= 46); tooltips have std >= 23, p95 >= 74.
+        return float(roi.std()) >= 21.0 and float(np.percentile(roi, 95)) >= 58.0
+
+    def _find_reserves_layout(
+        self, frame_bgr: np.ndarray
+    ) -> tuple[
+        tuple[float, float, int],
+        tuple[tuple[int, int, int, int], ...],
+        tuple[tuple[int, int, int, int], ...],
+        dict[tuple[str, int], tuple[str | None, float]],
+    ] | None:
+        """Identify which Reserves modal layout (if any) is open with strict consensus to prevent Atlas false hits."""
+        if frame_bgr is None or frame_bgr.size == 0:
+            return None
+        if self._has_battlefield_power_bar(frame_bgr):
+            return None
+        h, w = frame_bgr.shape[:2]
+        best: tuple[
+            tuple[int, float],
+            tuple[float, float, int],
+            tuple[tuple[int, int, int, int], ...],
+            tuple[tuple[int, int, int, int], ...],
+            dict[tuple[str, int], tuple[str | None, float]],
+        ] | None = None
+
+        for x_off, y_off, max_rows in RESERVES_LAYOUTS_REF:
+            cand_army = reserves_army_boxes_for_screen(w, h, x_offset_ref=x_off, y_offset_ref=y_off)
+            cand_res = reserves_pool_boxes_for_screen(w, h, x_offset_ref=x_off, y_offset_ref=y_off, max_rows=max_rows)
+            cand_cache: dict[tuple[str, int], tuple[str | None, float]] = {}
+            army_scores: list[float] = []
+            res_scores: list[float] = []
+            for idx, box in enumerate(cand_army):
+                m = self._match_card_cell(frame_bgr, box)
+                cand_cache[("army", idx)] = m
+                if m[0] and m[1] >= 0.72:
+                    army_scores.append(m[1])
+            for idx, box in enumerate(cand_res[:min(12, len(cand_res))]):
+                m = self._match_card_cell(frame_bgr, box)
+                cand_cache[("res", idx)] = m
+                if m[0] and m[1] >= 0.72:
+                    res_scores.append(m[1])
+            all_scores = army_scores + res_scores
+            total_hits = len(all_scores)
+            # Real Reserves screens match >= 0.78-0.98 across many cards; require >=3 strong matches (or 2 very strong
+            # cross-panel matches for brand-new 2-squad players) so Atlas map terrain never false-triggers Reserves.
+            if total_hits >= 3 or (
+                len(army_scores) >= 1 and len(res_scores) >= 1 and (max(army_scores) + max(res_scores)) >= 1.56
+            ):
+                key = (total_hits, sum(all_scores))
+                if best is None or key > best[0]:
+                    best = (key, (x_off, y_off, max_rows), cand_army, cand_res, cand_cache)
+
+        if best is None:
+            return None
+        return best[1], best[2], best[3], best[4]
+
     def detect_reserves_layout_fast(self, frame_bgr: np.ndarray) -> tuple[float, float, int] | None:
         """Ultra-fast (~20ms, zero OCR) Reserves detector supporting Endgame & Campaign, with or without Inventory.
 
         Returns `(x_offset_ref, y_offset_ref, max_pool_rows)` or `None` if Reserves is closed.
         """
-        if frame_bgr is None or frame_bgr.size == 0:
-            return None
-        h, w = frame_bgr.shape[:2]
-        for x_off, y_off, max_rows in RESERVES_LAYOUTS_REF:
-            army_boxes = reserves_army_boxes_for_screen(w, h, x_offset_ref=x_off, y_offset_ref=y_off)
-            res_boxes = reserves_pool_boxes_for_screen(w, h, x_offset_ref=x_off, y_offset_ref=y_off, max_rows=max_rows)
-            army_hits = 0
-            res_hits = 0
-            for box in army_boxes[:4]:
-                fname, score = self._match_card_cell(frame_bgr, box)
-                if fname and score >= 0.58:
-                    army_hits += 1
-            for box in res_boxes[:min(12, len(res_boxes))]:
-                fname, score = self._match_card_cell(frame_bgr, box)
-                if fname and score >= 0.58:
-                    res_hits += 1
-                    if res_hits >= 2:
-                        return (x_off, y_off, max_rows)
-            if (army_hits >= 1 and res_hits >= 1) or army_hits >= 3:
-                return (x_off, y_off, max_rows)
-        return None
+        found = self._find_reserves_layout(frame_bgr)
+        return found[0] if found is not None else None
 
     def detect_reserves_offset_fast(self, frame_bgr: np.ndarray) -> float | None:
         """Return horizontal offset (`0.0`, `-333.0`, `-95.0`, `-428.0`) if Reserves is open, else `None`."""
@@ -1514,13 +1603,14 @@ class BattlefieldScanner:
                     ssum += score
             return hits, ssum
 
-        # Fast path (~3ms): if unshifted rows already align cleanly, check tiny +-4px polish and return.
+        # Fast path (~3ms): if unshifted rows already align cleanly, require a clear gain before shifting away from 0.0
+        # so compression/hover noise never jitters scroll_dy between 0 and 4 and flickers the Reserves overlay.
         h0, s0 = _score_dy(0.0)
         if h0 >= 2 and (s0 / h0) >= 0.72:
             best = (h0, s0, 0.0)
             for dy in (4.0, 8.0):
                 hc, sc = _score_dy(dy)
-                if (hc, sc) > (best[0], best[1]):
+                if hc > best[0] or (hc == best[0] and sc >= best[1] + 0.05 * max(1, best[0])):
                     best = (hc, sc, dy)
             return best[2]
 
@@ -1627,41 +1717,56 @@ class BattlefieldScanner:
             return True
         return False
 
+    @staticmethod
+    def _slot_power_totals(slots: dict[int, DetectedSlot]) -> tuple[int, int]:
+        """Return (base_power_sum, tiered_power_sum); PoE2's UI displays base troop.power * count even for chevron tiers."""
+        base_tot = sum(int(d.troop.power) * int(d.count) for d in slots.values())
+        tier_tot = sum(
+            int(round(d.troop.power * (1.0 if d.tier <= 0 else (1.5 if d.tier == 1 else 2.0)) * d.count))
+            for d in slots.values()
+        )
+        return base_tot, tier_tot
+
     def _repair_single_slot_count_from_total(
         self, slots: dict[int, DetectedSlot], total_power: int | None
     ) -> None:
         """Auto-repair an unambiguous single-slot OCR count drop using the verified displayed Total Power."""
         if not slots or not total_power or total_power <= 0:
             return
-        cur_total = sum(
-            int(round(d.troop.power * (1.0 if d.tier == 0 else (1.5 if d.tier == 1 else 2.0)) * d.count))
-            for d in slots.values()
-        )
-        diff = int(total_power) - cur_total
-        if diff == 0:
+        base_total, tier_total = self._slot_power_totals(slots)
+        if int(total_power) in (base_total, tier_total):
             return
-        lead_drop_repairs: list[tuple[int, int]] = []
-        repairs: list[tuple[int, int]] = []
-        for idx, d in slots.items():
-            unit_p = d.troop.power * (1.0 if d.tier == 0 else (1.5 if d.tier == 1 else 2.0))
-            if unit_p <= 0:
-                continue
-            delta_f = diff / unit_p
-            delta = int(round(delta_f))
-            if abs(delta_f - delta) > 1e-4:
-                continue
-            cand_cnt = d.count + delta
-            if self._is_plausible_single_char_ocr_fix(d.count, cand_cnt):
-                repairs.append((idx, cand_cnt))
-                a_s, b_s = str(int(d.count)), str(int(cand_cnt))
-                if len(b_s) == len(a_s) + 1 and b_s.endswith(a_s):
-                    lead_drop_repairs.append((idx, cand_cnt))
-        if len(lead_drop_repairs) == 1:
-            fix_idx, fix_cnt = lead_drop_repairs[0]
-            slots[fix_idx].count = fix_cnt
-        elif len(repairs) == 1:
-            fix_idx, fix_cnt = repairs[0]
-            slots[fix_idx].count = fix_cnt
+        for use_tier in (False, True):
+            cur_total = tier_total if use_tier else base_total
+            diff = int(total_power) - cur_total
+            if diff == 0:
+                return
+            lead_drop_repairs: list[tuple[int, int]] = []
+            repairs: list[tuple[int, int]] = []
+            for idx, d in slots.items():
+                unit_p = d.troop.power * (
+                    (1.0 if d.tier <= 0 else (1.5 if d.tier == 1 else 2.0)) if use_tier else 1.0
+                )
+                if unit_p <= 0:
+                    continue
+                delta_f = diff / unit_p
+                delta = int(round(delta_f))
+                if abs(delta_f - delta) > 1e-4:
+                    continue
+                cand_cnt = d.count + delta
+                if self._is_plausible_single_char_ocr_fix(d.count, cand_cnt):
+                    repairs.append((idx, cand_cnt))
+                    a_s, b_s = str(int(d.count)), str(int(cand_cnt))
+                    if len(b_s) == len(a_s) + 1 and b_s.endswith(a_s):
+                        lead_drop_repairs.append((idx, cand_cnt))
+            if len(lead_drop_repairs) == 1:
+                fix_idx, fix_cnt = lead_drop_repairs[0]
+                slots[fix_idx].count = fix_cnt
+                return
+            if len(repairs) == 1:
+                fix_idx, fix_cnt = repairs[0]
+                slots[fix_idx].count = fix_cnt
+                return
 
     def scan_reserves_live_state(
         self,
@@ -1676,12 +1781,15 @@ class BattlefieldScanner:
         dict[int, tuple[str, int, int | None]],
     ]:
         """Scroll-aware live scan of YOUR ARMY (8) and visible RESERVE TROOPS at any scroll position."""
+        self._last_reserves_occluded_army = frozenset()
         layout = self.detect_reserves_layout_fast(frame_bgr)
         if layout is None:
             return None, 0.0, (False, False, False, 0.0), {}, {}
         x_off, y_off, max_rows = layout
         scroll_dy = self._detect_reserves_scroll_shift(frame_bgr, x_off, y_off, max_rows)
         sb_info = self._detect_reserves_scrollbar(frame_bgr, x_off, y_off, max_rows)
+        if not sb_info[1] and abs(scroll_dy) <= 4.0:
+            scroll_dy = 0.0
         h, w = frame_bgr.shape[:2]
         scale = h / REFERENCE_H
         army_boxes = reserves_army_boxes_for_screen(w, h, x_offset_ref=x_off, y_offset_ref=y_off)
@@ -1691,6 +1799,7 @@ class BattlefieldScanner:
 
         raw_army: dict[int, tuple[str, int, tuple[int, int, int, int]]] = {}
         raw_res: dict[int, tuple[str, int, tuple[int, int, int, int]]] = {}
+        occluded_army: set[int] = set()
         key_counts: dict[tuple[str, int], int] = {}
 
         for idx, box in enumerate(army_boxes):
@@ -1699,6 +1808,9 @@ class BattlefieldScanner:
                 tier = self._detect_card_tier(frame_bgr, box, scale)
                 raw_army[idx] = (fname, tier, box)
                 key_counts[(fname, tier)] = key_counts.get((fname, tier), 0) + 1
+            elif self._is_card_slot_occluded(frame_bgr, box):
+                occluded_army.add(idx)
+        self._last_reserves_occluded_army = frozenset(occluded_army)
         for idx, box in enumerate(res_boxes):
             fname, score = self._match_card_cell(frame_bgr, box)
             if fname and score >= 0.54:
@@ -1743,42 +1855,17 @@ class BattlefieldScanner:
     def _scan_reserves_screen(self, frame_bgr: np.ndarray, scale: float) -> ScanResult | None:
         """Detect and scan the Reserves screen (Endgame WORLD or Campaign MISSIONS, with or without Inventory)."""
         h, w = frame_bgr.shape[:2]
-
-        matched_layout: tuple[float, float, int] | None = None
-        army_boxes: tuple[tuple[int, int, int, int], ...] = ()
-        reserve_boxes: tuple[tuple[int, int, int, int], ...] = ()
-        probe_cache: dict[tuple[str, int], tuple[str | None, float]] = {}
-
-        for x_off, y_off, max_rows in RESERVES_LAYOUTS_REF:
-            cand_army = reserves_army_boxes_for_screen(w, h, x_offset_ref=x_off, y_offset_ref=y_off)
-            cand_res = reserves_pool_boxes_for_screen(w, h, x_offset_ref=x_off, y_offset_ref=y_off, max_rows=max_rows)
-            cand_cache: dict[tuple[str, int], tuple[str | None, float]] = {}
-            army_hits = 0
-            res_hits = 0
-            for idx in range(4):
-                m = self._match_card_cell(frame_bgr, cand_army[idx])
-                cand_cache[("army", idx)] = m
-                if m[0] and m[1] >= 0.58:
-                    army_hits += 1
-            for idx in range(2):
-                m = self._match_card_cell(frame_bgr, cand_res[idx])
-                cand_cache[("res", idx)] = m
-                if m[0] and m[1] >= 0.58:
-                    res_hits += 1
-            if res_hits >= 2 or (army_hits >= 1 and res_hits >= 1) or army_hits >= 3:
-                matched_layout = (x_off, y_off, max_rows)
-                army_boxes = cand_army
-                reserve_boxes = cand_res
-                probe_cache = cand_cache
-                break
-
-        if matched_layout is None:
+        found = self._find_reserves_layout(frame_bgr)
+        if found is None:
             return None
+        matched_layout, army_boxes, reserve_boxes, probe_cache = found
         matched_x_off, matched_y_off, matched_max_rows = matched_layout
         scroll_dy_ref = self._detect_reserves_scroll_shift(frame_bgr, matched_x_off, matched_y_off, matched_max_rows)
         has_sb, sb_above, sb_below, sb_frac = self._detect_reserves_scrollbar(
             frame_bgr, matched_x_off, matched_y_off, matched_max_rows
         )
+        if not sb_above and abs(scroll_dy_ref) <= 4.0:
+            scroll_dy_ref = 0.0
         if abs(scroll_dy_ref) >= 0.5:
             reserve_boxes = reserves_pool_boxes_for_screen(
                 w, h,
@@ -1853,13 +1940,10 @@ class BattlefieldScanner:
         self._disambiguate_side(reserve_slots, None)
 
         if roster_slots and army_total_power:
-            calc_p = sum(
-                int(round(d.troop.power * (1.0 if d.tier == 0 else (1.5 if d.tier == 1 else 2.0)) * d.count))
-                for d in roster_slots.values()
-            )
-            if calc_p != army_total_power:
+            base_p, tier_p = self._slot_power_totals(roster_slots)
+            if army_total_power not in (base_p, tier_p):
                 warnings.append(
-                    f"Active army power check: summed {calc_p:,} vs displayed {army_total_power:,}. Verify counts if needed."
+                    f"Active army power check: summed {base_p:,} vs displayed {army_total_power:,}. Verify counts if needed."
                 )
 
         return ScanResult(
@@ -2349,13 +2433,10 @@ class BattlefieldScanner:
         self._repair_single_slot_count_from_total(enemy_slots, enemy_total)
 
         if enemy_slots and enemy_total:
-            calc_e = sum(
-                int(round(d.troop.power * (1.0 if d.tier == 0 else (1.5 if d.tier == 1 else 2.0)) * d.count))
-                for d in enemy_slots.values()
-            )
-            if calc_e != enemy_total:
+            base_e, tier_e = self._slot_power_totals(enemy_slots)
+            if enemy_total not in (base_e, tier_e):
                 warnings.append(
-                    f"Map enemy power check: summed {calc_e:,} vs displayed {enemy_total:,}. Verify counts if needed."
+                    f"Map enemy power check: summed {base_e:,} vs displayed {enemy_total:,}. Verify counts if needed."
                 )
 
         dy_ref = (oy / scale) - ATLAS_ROW_BACK_REF_Y[0]
@@ -2429,8 +2510,25 @@ class BattlefieldScanner:
                             ambiguous_candidates=cands,
                         )
 
-        # 3. Multi-biome adaptive lattice fallback (handles Desert Canyon & other zoomed/shifted arenas!)
-        if len(enemy_slots) < 3 and len(roster_slots) >= 2:
+        # 3. Multi-biome adaptive lattice fallback (handles Desert Canyon & shifted/zoomed Atlas arenas!)
+        # Also trigger when canonical positions miss part of the displayed enemy army power.
+        e_total_hint: int | None = None
+        if len(roster_slots) >= 2 and 3 <= len(enemy_slots) < 7 and self._has_battlefield_power_bar(frame_bgr):
+            e_box_hint = ref_bottom_center_box_to_screen(*CENTER_ENEMY_POWER_REF, w, h)
+            e_total_hint = self._ocr.read_int(
+                frame_bgr[e_box_hint[1]:e_box_hint[3], e_box_hint[0]:e_box_hint[2]], has_plaque_box=False, scale=scale
+            )
+        canon_enemy_pwr = sum(d.troop.power * d.count for d in enemy_slots.values())
+        need_biome_fit = len(roster_slots) >= 2 and (
+            len(enemy_slots) < 3
+            or (
+                e_total_hint is not None
+                and e_total_hint > 0
+                and len(enemy_slots) < 7
+                and canon_enemy_pwr < int(e_total_hint * 0.80)
+            )
+        )
+        if need_biome_fit:
             fitted = self._detect_biome_enemy_lattice(frame_bgr, scale)
             if fitted is not None:
                 fit_enemy_c, fit_player_c = fitted
@@ -2451,7 +2549,14 @@ class BattlefieldScanner:
                                     center=det_center,
                                     ambiguous_candidates=cands,
                                 )
-                if len(fit_enemies) > len(enemy_slots):
+                fit_enemy_pwr = sum(d.troop.power * d.count for d in fit_enemies.values())
+                better_pwr = (
+                    e_total_hint is not None
+                    and e_total_hint > 0
+                    and len(fit_enemies) >= len(enemy_slots)
+                    and abs(fit_enemy_pwr - e_total_hint) < abs(canon_enemy_pwr - e_total_hint)
+                )
+                if len(fit_enemies) > len(enemy_slots) or better_pwr:
                     enemy_slots = fit_enemies
                     enemy_centers = fit_enemy_c
                     player_centers = fit_player_c
@@ -2489,7 +2594,7 @@ class BattlefieldScanner:
             player_deployed = self._ocr.read_int(
                 frame_bgr[p_box[1]:p_box[3], p_box[0]:p_box[2]], has_plaque_box=False, scale=scale
             )
-            enemy_total = self._ocr.read_int(
+            enemy_total = e_total_hint if e_total_hint is not None else self._ocr.read_int(
                 frame_bgr[e_box[1]:e_box[3], e_box[0]:e_box[2]], has_plaque_box=False, scale=scale
             )
 
@@ -2538,16 +2643,13 @@ class BattlefieldScanner:
         )
 
         if roster_slots and roster_total:
-            calc_p = sum(
-                int(round(d.troop.power * (1.0 if d.tier == 0 else (1.5 if d.tier == 1 else 2.0)) * d.count))
-                for d in roster_slots.values()
-            )
-            if calc_p != roster_total:
-                warnings.append(f"Roster power check: summed {calc_p:,} vs displayed {roster_total:,}. Verify counts if needed.")
+            base_p, tier_p = self._slot_power_totals(roster_slots)
+            if roster_total not in (base_p, tier_p):
+                warnings.append(f"Roster power check: summed {base_p:,} vs displayed {roster_total:,}. Verify counts if needed.")
         if enemy_slots and enemy_total:
-            calc_e = sum(d.troop.power * d.count for d in enemy_slots.values())
-            if calc_e != enemy_total:
-                warnings.append(f"Enemy power check: summed {calc_e:,} vs displayed {enemy_total:,}. Verify counts if needed.")
+            base_e, tier_e = self._slot_power_totals(enemy_slots)
+            if enemy_total not in (base_e, tier_e):
+                warnings.append(f"Enemy power check: summed {base_e:,} vs displayed {enemy_total:,}. Verify counts if needed.")
 
         return ScanResult(
             frame_size=(w, h),

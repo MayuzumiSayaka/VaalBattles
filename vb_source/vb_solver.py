@@ -409,8 +409,8 @@ def _daze_factor(
 ) -> float:
     """Return outgoing action factor in [0, 1] after live enemy Daze sources.
 
-    A full-sized live dazer suppresses actions completely (0.0); a tiny token stack
-    below 25% of target power scales suppression smoothly so 1 troop cannot stun-lock 500.
+    Full suppression requires a live dazer at >=55% of target power; smaller stacks
+    scale suppression smoothly so undersized dazers cannot permanently stun-lock huge stacks.
     """
     tr = eff.squad.troop
     if tr.unstoppable:
@@ -434,7 +434,7 @@ def _daze_factor(
         return 1.0
     own_frac = own_hp_now / (eff.squad.count * eff.unit_hp)
     own_power = max(1.0, eff.squad.total_power * own_frac)
-    suppression = min(1.0, (dazer_power / own_power) / 0.25)
+    suppression = min(1.0, (dazer_power / own_power) / 0.55)
     return max(0.0, 1.0 - suppression)
 
 
@@ -1251,7 +1251,7 @@ def _mc_chunk_worker(
                             dazer_p += np.where(e_alive[:, os_i], e_hp[:, os_i] * inv_e_init_hp[:, os_i] * e_init_pwr[os_i], 0.0)
                 if dazer_p.any():
                     own_p = np.maximum(1.0, p_hp[:, s] * inv_p_init_hp[s] * p_init_pwr[s])
-                    d_factor = np.maximum(0.0, 1.0 - np.minimum(1.0, (dazer_p / own_p) * np.float32(4.0)))
+                    d_factor = np.maximum(0.0, 1.0 - np.minimum(1.0, (dazer_p / own_p) / np.float32(0.55)))
             dealt = np.where(has_t, p_hp[:, s] * p_dps_rate[:, s] * p_mult[s, t_slot] * e_dr[rows, t_slot] * d_factor * dt, 0.0)
             dmg_e[rows, t_slot] += dealt
 
@@ -1278,7 +1278,7 @@ def _mc_chunk_worker(
                             dazer_p += np.where(p_alive[:, os_i], p_hp[:, os_i] * inv_p_init_hp[os_i] * p_init_pwr[os_i], 0.0)
                 if dazer_p.any():
                     own_p = np.maximum(1.0, e_hp[:, s] * inv_e_init_hp[:, s] * e_init_pwr[s])
-                    raw_df = np.maximum(0.0, 1.0 - np.minimum(1.0, (dazer_p / own_p) * np.float32(4.0)))
+                    raw_df = np.maximum(0.0, 1.0 - np.minimum(1.0, (dazer_p / own_p) / np.float32(0.55)))
                     d_factor = np.where(e_unstop_run[:, s], 1.0, raw_df)
             dealt = np.where(has_t, e_hp[:, s] * e_dps_rate[:, s] * e_mult[s, t_slot] * d_factor * dt, 0.0)
             # Cap effective attributed kill damage by target's remaining HP so overkill never inflates threat

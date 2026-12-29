@@ -32,6 +32,10 @@ if sys.platform == "win32":
     _USER32.FindWindowW.restype = wintypes.HWND
     _USER32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     _USER32.GetWindowRect.restype = wintypes.BOOL
+    _USER32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _USER32.GetClientRect.restype = wintypes.BOOL
+    _USER32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+    _USER32.ClientToScreen.restype = wintypes.BOOL
     _USER32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
     _USER32.GetAncestor.restype = wintypes.HWND
     _USER32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
@@ -289,6 +293,22 @@ def find_poe2_hwnd() -> int | None:
     return None
 
 
+def find_poe2_client_rect() -> tuple[int, int, int, int] | None:
+    """Return (left, top, right, bottom) screen coordinates of PoE2's client area, or None."""
+    hwnd = find_poe2_hwnd()
+    if not hwnd or _USER32 is None or wintypes is None:
+        return None
+    rc = wintypes.RECT()
+    pt = wintypes.POINT(0, 0)
+    if not _USER32.GetClientRect(hwnd, ctypes.byref(rc)):
+        return None
+    if rc.right <= rc.left or rc.bottom <= rc.top:
+        return None
+    if not _USER32.ClientToScreen(hwnd, ctypes.byref(pt)):
+        return None
+    return (int(pt.x), int(pt.y), int(pt.x + rc.right), int(pt.y + rc.bottom))
+
+
 def find_poe2_window_rect() -> tuple[int, int, int, int] | None:
     """Return (left, top, right, bottom) of Path of Exile 2 window, or None if not running."""
     hwnd = find_poe2_hwnd()
@@ -428,6 +448,21 @@ def get_poe2_monitor_rect(*, max_age: float = 2.0) -> dict[str, int]:
                 best_mon = mon
         if best_mon is not None:
             result = dict(best_mon)
+        # If PoE2 runs in Windowed mode (client area strictly smaller than its monitor), align capture and
+        # overlay directly to the game client area so overlay widgets never land in wrong spots on screen.
+        client_rc = find_poe2_client_rect()
+        if client_rc is not None:
+            cl, ct, cr, cb = client_rc
+            cw, ch = cr - cl, cb - ct
+            ml, mt = int(result["left"]), int(result["top"])
+            mw, mh = int(result["width"]), int(result["height"])
+            if cw >= 640 and ch >= 360 and (cw < mw - 4 or ch < mh - 4):
+                il = max(ml, cl)
+                it = max(mt, ct)
+                ir = min(ml + mw, cr)
+                ib = min(mt + mh, cb)
+                if ir - il >= 640 and ib - it >= 360:
+                    result = {"left": il, "top": it, "width": ir - il, "height": ib - it}
     _MON_CACHE = (now, poe_hwnd, dict(result))
     return result
 

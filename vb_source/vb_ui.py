@@ -3382,8 +3382,11 @@ class VaalBattlesApp:
                         layout, scroll_dy, sb_info, live_army, live_res = self.scanner.scan_reserves_live_state(
                             frame, target_squads=target_sqs
                         )
+                        occluded_army = getattr(self.scanner, "_last_reserves_occluded_army", frozenset())
                         self._ui_queue.put(
-                            lambda: self._on_reserves_watch_result(layout, scroll_dy, sb_info, live_army, live_res, mon)
+                            lambda: self._on_reserves_watch_result(
+                                layout, scroll_dy, sb_info, live_army, live_res, mon, occluded_army=occluded_army
+                            )
                         )
                     except Exception:
                         self._ui_queue.put(self._clear_reserves_watch_busy)
@@ -3585,6 +3588,8 @@ class VaalBattlesApp:
         live_army: dict[int, tuple[str, int, int | None]],
         live_reserves: dict[int, tuple[str, int, int | None]],
         mon: dict[str, int],
+        *,
+        occluded_army: frozenset[int] = frozenset(),
     ):
         self._reserves_watch_busy = False
         if not self._watch_reserves_overlay or self.last_loadout is None:
@@ -3592,6 +3597,19 @@ class VaalBattlesApp:
         if layout is not None:
             x_offset_ref, y_offset_ref, max_rows = layout
             _sb_has, sb_above, sb_below, sb_frac = sb_info
+            # Preserve tooltip-occluded YOUR ARMY cards from the same open Reserves layout so hovering
+            # a card tooltip never makes the overlay flicker or flip SWAP OUT / TAKE labels.
+            prev_layout = getattr(self, "_cached_reserves_layout", None)
+            prev_army: dict[int, tuple[str, int, int | None]] = (
+                dict(getattr(self, "_cached_reserves_live_army", {})) if prev_layout == layout else {}
+            )
+            merged_army = dict(live_army)
+            for idx in occluded_army:
+                if idx not in merged_army and idx in prev_army:
+                    merged_army[idx] = prev_army[idx]
+            self._cached_reserves_layout = layout
+            self._cached_reserves_live_army = dict(merged_army)
+
             self._reserves_screen_open = True
             self._last_reserves_x_offset_ref = float(x_offset_ref)
             self._last_reserves_y_offset_ref = float(y_offset_ref)
@@ -3599,7 +3617,7 @@ class VaalBattlesApp:
             self._last_reserves_scroll_dy_ref = float(scroll_dy_ref)
             live_rec = reconcile_live_reserves(
                 self.last_loadout,
-                live_army,
+                merged_army,
                 live_reserves,
                 scroll_has_above=sb_above,
                 scroll_has_below=sb_below,
@@ -3636,6 +3654,8 @@ class VaalBattlesApp:
         elif self._reserves_screen_open:
             self._reserves_screen_open = False
             self._last_reserves_live_sig = None
+            self._cached_reserves_layout = None
+            self._cached_reserves_live_army = {}
             if self.overlay.visible and self.overlay.mode == "reserves_highlight":
                 self.overlay.hide()
                 self._update_overlay_button()
