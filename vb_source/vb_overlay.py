@@ -43,7 +43,7 @@ from vb_solver import (
 )
 from vb_theme import AppTheme, TRANSPARENT_KEY, get_theme, hex_to_rgba
 from vb_troops import ARTWORK_REL, load_portrait_pil
-from vb_win32 import exclude_hwnd_from_capture, format_catapult_keys_hint, make_click_through
+from vb_win32 import format_catapult_keys_hint, make_click_through
 
 # High-contrast distinct colors per battlefield slot so players can match Roster -> Slot at a glance!
 SLOT_COLORS: tuple[str, ...] = (
@@ -186,7 +186,6 @@ class _Win32LayeredGlowCard:
         self._old_obj = old_obj
         self._bits = bits
         self._hwnd = hwnd
-        exclude_hwnd_from_capture(int(hwnd.value) if getattr(hwnd, "value", None) else None)
 
     @property
     def valid(self) -> bool:
@@ -380,6 +379,7 @@ class BattlefieldOverlay:
         created = False
         if self.win is None or not self.win.winfo_exists():
             win = tk.Toplevel(self.root)
+            win.title("VaalBattles Overlay")
             win.overrideredirect(True)
             win.attributes("-topmost", True)
             win.attributes("-transparentcolor", TRANSPARENT_KEY)

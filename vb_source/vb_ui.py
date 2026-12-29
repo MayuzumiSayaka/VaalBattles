@@ -88,6 +88,7 @@ from vb_win32 import (
     HOTKEY_LABELS,
     activate_main_window,
     capture_game_frame,
+    flush_dwm,
     format_catapult_keys_hint,
     get_poe2_monitor_rect,
     is_app_or_poe2_in_foreground,
@@ -2102,6 +2103,7 @@ class VaalBattlesApp:
         if was_visible:
             self.overlay.hide()
             self.root.update()
+            flush_dwm()
 
         def _worker():
             t0 = time.perf_counter()
@@ -3375,7 +3377,9 @@ class VaalBattlesApp:
                     lower_current_thread_priority()
                     try:
                         mon = get_poe2_monitor_rect()
-                        frame = self.scanner.capture_reserves_frame_if_changed(mon, key="reserves_watch")
+                        frame = self.scanner.capture_reserves_frame_if_changed(
+                            mon, key="reserves_watch", prefer_window_capture=True
+                        )
                         if frame is None:
                             self._ui_queue.put(self._clear_reserves_watch_busy)
                             return

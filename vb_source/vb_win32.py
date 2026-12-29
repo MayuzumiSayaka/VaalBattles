@@ -48,6 +48,12 @@ if sys.platform == "win32":
     _USER32.SetWindowPos.restype = wintypes.BOOL
     _USER32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
     _USER32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+    _USER32.GetDC.argtypes = [wintypes.HWND]
+    _USER32.GetDC.restype = wintypes.HDC
+    _USER32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    _USER32.ReleaseDC.restype = ctypes.c_int
+    _USER32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+    _USER32.PrintWindow.restype = wintypes.BOOL
     _USER32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     _USER32.ShowWindow.restype = wintypes.BOOL
     _USER32.SetForegroundWindow.argtypes = [wintypes.HWND]
@@ -71,10 +77,34 @@ if sys.platform == "win32":
     _KERNEL32.GetCurrentThread.restype = wintypes.HANDLE
     _KERNEL32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
     _KERNEL32.SetThreadPriority.restype = wintypes.BOOL
+    _GDI32 = ctypes.windll.gdi32
+    _GDI32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    _GDI32.CreateCompatibleDC.restype = wintypes.HDC
+    _GDI32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+    _GDI32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+    _GDI32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    _GDI32.SelectObject.restype = wintypes.HGDIOBJ
+    _GDI32.GetDIBits.argtypes = [
+        wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT,
+        ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT,
+    ]
+    _GDI32.GetDIBits.restype = ctypes.c_int
+    _GDI32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    _GDI32.DeleteObject.restype = wintypes.BOOL
+    _GDI32.DeleteDC.argtypes = [wintypes.HDC]
+    _GDI32.DeleteDC.restype = wintypes.BOOL
+    try:
+        _DWMAPI = ctypes.windll.dwmapi
+        _DWMAPI.DwmFlush.argtypes = []
+        _DWMAPI.DwmFlush.restype = ctypes.c_long
+    except Exception:
+        _DWMAPI = None
 else:
     wintypes = None
     _USER32 = None
     _KERNEL32 = None
+    _GDI32 = None
+    _DWMAPI = None
 
 _BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 _THREAD_PRIORITY_BELOW_NORMAL = -1
@@ -549,8 +579,86 @@ def capture_game_frame() -> tuple[np.ndarray, dict[str, int]]:
     return bgr, mon
 
 
+def flush_dwm() -> None:
+    """Wait one DWM compositor frame after hiding overlays so screen grabs never catch a ghost frame."""
+    if _DWMAPI is None:
+        return
+    try:
+        _DWMAPI.DwmFlush()
+    except Exception:
+        pass
+
+
+def capture_poe2_window_frame(mon: dict[str, int]) -> np.ndarray | None:
+    """Capture PoE2's own window surface without topmost overlays (lets overlays stay recordable)."""
+    if _USER32 is None or _GDI32 is None:
+        return None
+    hwnd = find_poe2_hwnd()
+    if not hwnd:
+        return None
+    client_rc = find_poe2_client_rect()
+    if client_rc is None:
+        return None
+    cl, ct, cr, cb = client_rc
+    cw, ch = cr - cl, cb - ct
+    ml, mt = int(mon.get("left", 0)), int(mon.get("top", 0))
+    mw, mh = int(mon.get("width", 0)), int(mon.get("height", 0))
+    if cw < 640 or ch < 360 or mw <= 0 or mh <= 0:
+        return None
+    ox, oy = ml - cl, mt - ct
+    if ox < 0 or oy < 0 or ox + mw > cw or oy + mh > ch:
+        return None
+
+    sdc = mdc = bmp = old = None
+    try:
+        sdc = _USER32.GetDC(0)
+        if not sdc:
+            return None
+        mdc = _GDI32.CreateCompatibleDC(sdc)
+        if not mdc:
+            return None
+        bmp = _GDI32.CreateCompatibleBitmap(sdc, cw, ch)
+        if not bmp:
+            return None
+        old = _GDI32.SelectObject(mdc, bmp)
+        # PW_CLIENTONLY (1) | PW_RENDERFULLCONTENT (2) grabs PoE2's DWM surface underneath overlays.
+        if not _USER32.PrintWindow(hwnd, mdc, 3):
+            return None
+        buf = np.empty((ch, cw, 4), dtype=np.uint8)
+        bmi = (ctypes.c_int32 * 10)(40, cw, -ch, (32 << 16) | 1)
+        if not _GDI32.GetDIBits(mdc, bmp, 0, ch, buf.ctypes.data_as(ctypes.c_void_p), bmi, 0):
+            return None
+        bgr = buf[oy:oy + mh, ox:ox + mw, :3]
+        if bgr.shape != (mh, mw, 3) or (not bgr[::16, ::16].any() and not bgr.any()):
+            return None
+        return np.ascontiguousarray(bgr)
+    except Exception:
+        return None
+    finally:
+        if mdc and old:
+            try:
+                _GDI32.SelectObject(mdc, old)
+            except Exception:
+                pass
+        if bmp:
+            try:
+                _GDI32.DeleteObject(bmp)
+            except Exception:
+                pass
+        if mdc:
+            try:
+                _GDI32.DeleteDC(mdc)
+            except Exception:
+                pass
+        if sdc:
+            try:
+                _USER32.ReleaseDC(0, sdc)
+            except Exception:
+                pass
+
+
 def exclude_hwnd_from_capture(hwnd: int | None) -> bool:
-    """Best-effort Win32 WDA_EXCLUDEFROMCAPTURE so screen captures never read our own overlay."""
+    """Best-effort Win32 WDA_EXCLUDEFROMCAPTURE when a caller explicitly opts out of capture."""
     if _USER32 is None or not hwnd:
         return False
     try:
@@ -559,8 +667,8 @@ def exclude_hwnd_from_capture(hwnd: int | None) -> bool:
         return False
 
 
-def make_click_through(window, *, no_activate: bool = True, exclude_from_capture: bool = True):
-    """Configure a Tk Toplevel as a transparent click-through topmost Win32 overlay."""
+def make_click_through(window, *, no_activate: bool = True, exclude_from_capture: bool = False):
+    """Configure a Tk Toplevel as a transparent click-through topmost Win32 overlay (recordable by default)."""
     if _USER32 is None:
         return
     try:

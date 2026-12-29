@@ -715,23 +715,29 @@ class BattlefieldScanner:
             self._reserves_roi_thumbs.pop(key, None)
 
     def capture_reserves_frame_if_changed(
-        self, mon: dict[str, int], *, key: str = "reserves_watch"
+        self,
+        mon: dict[str, int],
+        *,
+        key: str = "reserves_watch",
+        prefer_window_capture: bool = False,
     ) -> np.ndarray | None:
         """Grab only the Reserves modal ROI (~50% of screen) and skip scanning when pixels are unchanged."""
-        from vb_win32 import capture_game_frame, capture_game_region
+        from vb_win32 import capture_game_frame, capture_game_region, capture_poe2_window_frame
 
         w = int(mon.get("width", 0))
         h = int(mon.get("height", 0))
         if w <= 0 or h <= 0:
             return None
         rx0, ry0, rx1, ry1 = ref_center_box_to_screen(170.0, 88.0, 1510.0, 865.0, w, h)
-        roi = capture_game_region(mon, (rx0, ry0, rx1, ry1))
-        if roi.size == 0 or (not roi[::8, ::8].any() and not roi.any()):
-            frame, _ = capture_game_frame()
-            roi = frame[ry0:ry1, rx0:rx1]
-            full_frame = frame
+        full_frame = capture_poe2_window_frame(mon) if prefer_window_capture else None
+        if full_frame is not None:
+            roi = full_frame[ry0:ry1, rx0:rx1]
         else:
-            full_frame = None
+            roi = capture_game_region(mon, (rx0, ry0, rx1, ry1))
+            if roi.size == 0 or (not roi[::8, ::8].any() and not roi.any()):
+                frame, _ = capture_game_frame()
+                roi = frame[ry0:ry1, rx0:rx1]
+                full_frame = frame
 
         if roi.size == 0:
             return None
