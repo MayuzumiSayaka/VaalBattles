@@ -1575,26 +1575,37 @@ def simulate_live_battle_state(
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
         )
 
-    # Scale each deployed squad cleanly by live depletion fraction (frontline absorbs attrition slightly faster than backline!)
+    # Scale each deployed squad cleanly by live depletion fraction (frontline absorbs attrition faster than backline
+    # while redistributing any clamped frontline overflow to the backline so total remaining power matches HUD power!)
     def _deplete_grid(grid: Sequence[Squad | None], ratio: float) -> list[Squad | None]:
         out: list[Squad | None] = [None] * NUM_SLOTS
         active = [(i, sq) for i, sq in enumerate(grid[:NUM_SLOTS]) if sq is not None and sq.count > 0]
         if not active:
             return out
-        # Frontline slots take heavier early attrition (~1.25x loss share) than backline (~0.75x) while exact total ratio matches HUD power!
         loss_frac = max(0.0, min(1.0, 1.0 - ratio))
-        has_front = any(i < NUM_COLS for i, _ in active)
-        has_back = any(i >= NUM_COLS for i, _ in active)
-        weights = []
-        for i, sq in active:
-            w = (1.25 if i < NUM_COLS else 0.75) if (has_front and has_back) else 1.0
-            weights.append(w * sq.total_power)
-        w_sum = sum(weights) or 1.0
-        tot_pwr = sum(sq.total_power for _, sq in active) or 1.0
+        front = [(i, sq) for i, sq in active if i < NUM_COLS]
+        back = [(i, sq) for i, sq in active if i >= NUM_COLS]
+        front_pwr = sum(sq.total_power for _, sq in front)
+        back_pwr = sum(sq.total_power for _, sq in back)
+        tot_pwr = float(front_pwr + back_pwr) or 1.0
         target_lost_pwr = tot_pwr * loss_frac
-        for (i, sq), w in zip(active, weights):
-            slot_lost = target_lost_pwr * (w / w_sum)
-            keep_frac = max(0.0, min(1.0, 1.0 - slot_lost / max(1.0, float(sq.total_power))))
+        target_rem_pwr = max(0.0, tot_pwr - target_lost_pwr)
+
+        if front and back:
+            w_front = 1.25 * front_pwr
+            w_back = 0.75 * back_pwr
+            front_loss = min(float(front_pwr), target_lost_pwr * (w_front / (w_front + w_back)))
+            back_loss = min(float(back_pwr), target_lost_pwr - front_loss)
+            rem_loss = target_lost_pwr - front_loss - back_loss
+            if rem_loss > 0.0:
+                front_loss = min(float(front_pwr), front_loss + rem_loss)
+            front_keep = max(0.0, min(1.0, 1.0 - front_loss / max(1.0, float(front_pwr))))
+            back_keep = max(0.0, min(1.0, 1.0 - back_loss / max(1.0, float(back_pwr))))
+        else:
+            front_keep = back_keep = max(0.0, min(1.0, ratio))
+
+        for i, sq in active:
+            keep_frac = front_keep if i < NUM_COLS else back_keep
             rem_cnt = int(round(sq.count * keep_frac))
             if rem_cnt > 0:
                 out[i] = Squad(
@@ -1602,16 +1613,19 @@ def simulate_live_battle_state(
                     roster_index=sq.roster_index, tier=sq.tier,
                     source=sq.source, reserve_index=sq.reserve_index,
                 )
-        # Ensure at least 1 unit remains if power > 0
+        # Ensure at least 1 unit remains if power > 0, picking the closest unit power to target_rem_pwr
         if not any(out) and active:
-            i0, sq0 = max(active, key=lambda x: x[1].total_power)
+            i0, sq0 = min(active, key=lambda x: abs(x[1].troop.power - target_rem_pwr))
             out[i0] = Squad(troop=sq0.troop, count=1, roster_index=sq0.roster_index, tier=sq0.tier)
         return out
 
     live_p = _deplete_grid(initial_player_grid, p_pct)
     live_e = _deplete_grid(initial_enemy_grid, e_pct)
+    # If aggregate depletion already zeroed the siege guard slot while combat is still ongoing,
+    # don't let the heuristic fabricate an instant t=0 siege loss against a near-dead enemy.
+    live_siege = siege_slot if (NUM_COLS <= siege_slot < NUM_SLOTS and live_p[siege_slot - NUM_COLS] is not None) else -1
     mc = simulate_battle_monte_carlo(
-        live_p, live_e, n_simulations=max(2_000, min(25_000, int(n_simulations))), siege_slot=siege_slot, seed=2026
+        live_p, live_e, n_simulations=max(2_000, min(25_000, int(n_simulations))), siege_slot=live_siege, seed=2026
     )
     return LiveBattleUpdate(
         player_power_now=p_now,

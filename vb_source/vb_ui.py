@@ -2148,6 +2148,8 @@ class VaalBattlesApp:
         self.last_scan = scan
         if monitor is not None:
             self.last_monitor = monitor
+        if scan.battlefield_detected:
+            self._apply_atlas_eb1_memory(scan)
         self.session_log.record(
             "scan",
             f"Scanned {scan.screen_type} in {_format_seconds(scan_s)}",
@@ -2282,7 +2284,6 @@ class VaalBattlesApp:
         else:
             self.siege_slot_var.set("Auto")
 
-        self._apply_atlas_eb1_memory(scan)
         self.enemy_grid = scan.enemy_grid()
         self.current_player_grid = scan.player_grid()
         self.roster = [None] * NUM_SLOTS
@@ -2317,7 +2318,9 @@ class VaalBattlesApp:
             if idx != 4 and idx in scan.enemy_slots and idx in prev_slots
             and scan.enemy_slots[idx].troop.id == prev_slots[idx].troop.id
         )
-        if same_troop_slots < 5:
+        non_eb1_count = sum(1 for idx in scan.enemy_slots if idx != 4)
+        min_match = min(5, max(3, non_eb1_count))
+        if same_troop_slots < min_match:
             return False
         prev_pwr = getattr(self, "_last_atlas_enemy_power", None)
         same_total = bool(prev_pwr and scan.enemy_total_power and int(prev_pwr) == int(scan.enemy_total_power))
@@ -3848,6 +3851,35 @@ class VaalBattlesApp:
                         )
                     return
             self._live_start_streak = 0
+            return
+
+        # Active combat: detect retreat/return to pre-battle prep (START BATTLE reappeared or 0 player vs full enemy reset)
+        returned_to_prep = bool(in_prep) or (
+            p_val == 0
+            and e_val is not None
+            and e_val > self._live_e_last
+            and self._live_e_last < int(self._live_e_init * 0.85)
+            and e_val >= int(self._live_e_init * 0.90)
+        )
+        if returned_to_prep:
+            slog = getattr(self, "session_log", None)
+            if slog is not None:
+                finished = slog.finish_live_battle(status="ended")
+                if finished is not None:
+                    slog.record(
+                        "live_battle_end",
+                        "Live battle ended (returned to prep)",
+                        actual=finished.get("actual"),
+                    )
+                    self._save_prefs()
+            self._disarm_live_battle(clear_update=True)
+            ov = getattr(self, "overlay", None)
+            if ov is not None and getattr(ov, "visible", False) and getattr(ov, "mode", None) == "live_battle":
+                ov.hide()
+                if hasattr(self, "_update_overlay_button"):
+                    self._update_overlay_button()
+            if hasattr(self, "_render_outcome_banner"):
+                self._render_outcome_banner()
             return
 
         # Active combat: clamp monotonically and require 2 consecutive polls for sudden huge drops (prevents 1-frame 0 glitches -> false DEFEAT)

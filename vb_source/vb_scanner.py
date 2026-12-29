@@ -1355,8 +1355,8 @@ class BattlefieldScanner:
         if roi.size == 0 or (not roi[::4, ::4].any() and not roi.any()):
             # Exclusive Fullscreen / MPO can return an all-black GDI ROI; fall back to full capture once.
             frame, _ = grab_full()
-            in_prep = self.is_start_battle_button_visible(frame) if check_prep else False
             hud_ok, p_val, e_val = self.scan_live_battle_powers(frame)
+            in_prep = self.is_start_battle_button_visible(frame) if (check_prep or p_val == 0) else False
             return hud_ok, p_val, e_val, in_prep
 
         def _sub(box: tuple[int, int, int, int]) -> np.ndarray:
@@ -1376,6 +1376,12 @@ class BattlefieldScanner:
                 p_pwr = self._read_cached_live_int("live_p", _sub(p_box), scale)
                 e_pwr = self._read_cached_live_int("live_e", _sub(e_box), scale)
                 if p_pwr is not None or e_pwr is not None:
+                    # During active combat (check_prep=False), check START BATTLE only when p_pwr==0 so
+                    # retreating/returning to pre-battle prep (0 deployed power) never triggers a false DEFEAT.
+                    if not check_prep and p_pwr == 0:
+                        prep_box = ref_bottom_center_box_to_screen(*START_BATTLE_BTN_REF, w, h)
+                        prep_crop = grab_region(mon, prep_box)
+                        in_prep = self._read_cached_start_btn(prep_crop)
                     return True, p_pwr, e_pwr, in_prep
 
         # Only grab the small top-center fallback strip when bottom bar is absent
@@ -2468,20 +2474,24 @@ class BattlefieldScanner:
                             ambiguous_candidates=cands,
                         )
 
-        # 5. Read total power readouts (for shared-portrait disambiguation & EB0 recovery)
-        r_box = ref_roster_box_to_screen(*ROSTER_TOTAL_POWER_REF, w, h)
-        p_box = ref_bottom_center_box_to_screen(*CENTER_PLAYER_POWER_REF, w, h)
-        e_box = ref_bottom_center_box_to_screen(*CENTER_ENEMY_POWER_REF, w, h)
+        # 5. Read total power readouts (only when at least one battlefield/roster slot matched)
+        roster_total: int | None = None
+        player_deployed: int | None = None
+        enemy_total: int | None = None
+        if enemy_slots or roster_slots or player_slots:
+            r_box = ref_roster_box_to_screen(*ROSTER_TOTAL_POWER_REF, w, h)
+            p_box = ref_bottom_center_box_to_screen(*CENTER_PLAYER_POWER_REF, w, h)
+            e_box = ref_bottom_center_box_to_screen(*CENTER_ENEMY_POWER_REF, w, h)
 
-        roster_total = self._ocr.read_int(
-            frame_bgr[r_box[1]:r_box[3], r_box[0]:r_box[2]], has_plaque_box=False, scale=scale
-        )
-        player_deployed = self._ocr.read_int(
-            frame_bgr[p_box[1]:p_box[3], p_box[0]:p_box[2]], has_plaque_box=False, scale=scale
-        )
-        enemy_total = self._ocr.read_int(
-            frame_bgr[e_box[1]:e_box[3], e_box[0]:e_box[2]], has_plaque_box=False, scale=scale
-        )
+            roster_total = self._ocr.read_int(
+                frame_bgr[r_box[1]:r_box[3], r_box[0]:r_box[2]], has_plaque_box=False, scale=scale
+            )
+            player_deployed = self._ocr.read_int(
+                frame_bgr[p_box[1]:p_box[3], p_box[0]:p_box[2]], has_plaque_box=False, scale=scale
+            )
+            enemy_total = self._ocr.read_int(
+                frame_bgr[e_box[1]:e_box[3], e_box[0]:e_box[2]], has_plaque_box=False, scale=scale
+            )
 
         # 6. Disambiguate Twilight Order vs Sanguar shared portraits & recover hidden EB0 (only when battlefield enemies exist)
         self._disambiguate_side(roster_slots, roster_total)
