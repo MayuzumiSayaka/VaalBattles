@@ -73,19 +73,6 @@ def _fmt_sims_short(n: int) -> str:
         return f"{n / 1_000_000:.1f}M".replace(".0M", "M")
     return f"{n // 1000}k" if n >= 1000 else str(n)
 
-
-def _scan_power_mismatch_note(scan: ScanResult | None) -> str:
-    """Return a concise warning string when a scan's summed troop power disagrees with PoE2's displayed total."""
-    if scan is None or not getattr(scan, "warnings", None):
-        return ""
-    for w in scan.warnings:
-        wl = str(w).lower()
-        if "power check:" in wl:
-            # Trim verbose suffix for compact HUD display
-            short = str(w).split(". Verify")[0].strip()
-            return f"\u26a0 {short} \u2014 verify counts / rescan"
-    return ""
-
 _IS_WIN = sys.platform == "win32"
 
 
@@ -865,21 +852,7 @@ class BattlefieldOverlay:
         cat_keys = format_catapult_keys_hint(self._last_hotkeys)
         cat_hint = f"[{cat_keys}] Catapult B1\u2013B4   " if 0 <= best.siege_slot < NUM_SLOTS else f"[{cat_keys}] Siege B1\u2013B4   "
         sub_line = f"{focus_hint}{cat_hint}[{hk_scan}] Rescan   [{hk_hide}] Hide"
-        scan_warn = _scan_power_mismatch_note(scan)
-        if scan_warn:
-            status_col = self.theme.gold
         self._draw_top_hud(c, scale, title_line, sub_line, status_col)
-        if scan_warn:
-            hud_x = int(round(22 * scale))
-            wy = int(round(88 * scale))
-            ww = int(round(max(490, len(scan_warn) * 6.0 + 36) * scale))
-            wh = int(round(26 * scale))
-            c.create_rectangle(hud_x, wy, hud_x + ww, wy + wh, fill="#241908", outline=_SIEGE_GOLD, width=2)
-            c.create_text(
-                hud_x + int(round(12 * scale)), wy + wh * 0.5,
-                anchor="w", text=scan_warn, fill="#ffe08a",
-                font=("Segoe UI", max(7, int(round(8.2 * scale))), "bold"),
-            )
 
     # ── Mode 2: Reserves Highlight Overlay with VaalAuras Rotating Glow 2 ────
 
@@ -1156,10 +1129,6 @@ class BattlefieldOverlay:
             if saved_p > 0:
                 lines.append((f"Saves +{saved_p:,} Power (+{saved_g:,}g) vs Current Army!", t.gold, True))
 
-        scan_warn = _scan_power_mismatch_note(scan or self._last_scan)
-        if scan_warn:
-            lines.append((scan_warn, _SIEGE_GOLD, True))
-
         if not has_reserves:
             lines.append(("", t.muted, False))
             lines.append((f"Tip: Open Reserves tab & press [{hk_scan}] once to scan", t.gold, True))
@@ -1229,8 +1198,6 @@ class BattlefieldOverlay:
         else:
             status_col = _TAKE_GREEN if best.victory else t.red
             outcome_word = "VICTORY" if best.victory else "DEFEAT"
-        if scan_warn:
-            status_col = t.gold
 
         c.create_rectangle(
             card_x, card_y, card_x + card_w, card_y + card_h,

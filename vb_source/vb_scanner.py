@@ -1768,6 +1768,57 @@ class BattlefieldScanner:
                 slots[fix_idx].count = fix_cnt
                 return
 
+    def _reconcile_enemy_counts_with_total(
+        self,
+        slots: dict[int, DetectedSlot],
+        enemy_total: int | None,
+        *,
+        required_power: int | None = None,
+    ) -> None:
+        """Auto-repair missing or multi-slot truncated enemy counts using PoE2's verified displayed Enemy Power."""
+        if not slots or not enemy_total or enemy_total <= 0:
+            return
+        if required_power and enemy_total < required_power:
+            return
+        base_tot, tier_tot = self._slot_power_totals(slots)
+        has_zero = any(d.count <= 0 for d in slots.values())
+        if not has_zero and (
+            enemy_total in (base_tot, tier_tot)
+            or abs(enemy_total - base_tot) <= max(20, int(enemy_total * 0.08))
+        ):
+            return
+        if not has_zero and base_tot >= int(enemy_total * 0.92):
+            return
+
+        pos_pwrs = sorted(int(d.troop.power) * int(d.count) for d in slots.values() if d.count > 0)
+        # Upper-half median stays anchored to healthy slots even when 3-4 of 8 cards dropped digits.
+        ref_pwr = float(np.median(pos_pwrs[len(pos_pwrs) // 2:])) if pos_pwrs else 0.0
+        suspect = [
+            idx for idx, d in sorted(slots.items())
+            if d.count <= 0 or (len(pos_pwrs) >= 2 and ref_pwr > 0.0 and (d.troop.power * d.count) < ref_pwr * 0.30)
+        ]
+
+        if suspect:
+            healthy_pwr = sum(int(d.troop.power) * int(d.count) for i, d in slots.items() if i not in suspect)
+            deficit = int(enemy_total) - healthy_pwr
+            if deficit > 0:
+                weights = [math.sqrt(max(1.0, float(slots[i].troop.power))) for i in suspect]
+                tot_w = sum(weights)
+                if tot_w > 0.0:
+                    for idx, w in zip(suspect, weights):
+                        d = slots[idx]
+                        unit_p = max(1, int(d.troop.power))
+                        est_cnt = max(1, int(round((deficit * (w / tot_w)) / unit_p)))
+                        if d.count <= 0 or est_cnt > d.count:
+                            d.count = est_cnt
+                    return
+
+        if base_tot > 0 and base_tot < int(enemy_total * 0.85):
+            ratio = float(enemy_total) / float(base_tot)
+            for d in slots.values():
+                if d.count > 0:
+                    d.count = max(1, int(round(d.count * ratio)))
+
     def scan_reserves_live_state(
         self,
         frame_bgr: np.ndarray,
@@ -2359,12 +2410,12 @@ class BattlefieldScanner:
                 cands = self.catalog.by_medium_portrait.get(fname, ())
                 if cands:
                     count = self._read_card_count(frame_bgr, box, scale)
-                    if count is not None and count > 0:
+                    if (count is not None and count > 0) or score >= 0.68:
                         tier = self._detect_card_tier(frame_bgr, box, scale)
                         enemy_slots[slot_idx] = DetectedSlot(
                             slot=slot_idx,
                             troop=cands[0],
-                            count=count,
+                            count=int(count) if (count is not None and count > 0) else 0,
                             confidence=score,
                             center=((box[0] + box[2]) * 0.5, (box[1] + box[3]) * 0.5),
                             ambiguous_candidates=cands,
@@ -2431,6 +2482,10 @@ class BattlefieldScanner:
 
         self._disambiguate_side(enemy_slots, enemy_total)
         self._repair_single_slot_count_from_total(enemy_slots, enemy_total)
+        self._reconcile_enemy_counts_with_total(enemy_slots, enemy_total, required_power=req_power)
+        enemy_slots = {k: v for k, v in enemy_slots.items() if v.count > 0}
+        if len(enemy_slots) < 2:
+            return None
 
         if enemy_slots and enemy_total:
             base_e, tier_e = self._slot_power_totals(enemy_slots)
@@ -2606,6 +2661,7 @@ class BattlefieldScanner:
         if enemy_slots:
             self._recover_hidden_eb0(frame_bgr, enemy_slots, enemy_centers, enemy_total, scale, warnings)
             self._repair_single_slot_count_from_total(enemy_slots, enemy_total)
+            self._reconcile_enemy_counts_with_total(enemy_slots, enemy_total)
 
         # 7. Minor offset polish if canonical positions shifted slightly
         if enemy_slots and len(enemy_slots) >= 2:
