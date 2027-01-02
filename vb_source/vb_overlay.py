@@ -1425,7 +1425,7 @@ class BattlefieldOverlay:
         )
         hc = self._ensure_hud_window("top_hud", mon, hud_x, hud_y, hud_w, hud_h)
         hc.delete("all")
-        if c is None:
+        if _c is None:
             self._photos.clear()
         self._paint_top_hud_card(
             hc, hud_w, hud_h, scale, title_line, sub_line, accent_col,
