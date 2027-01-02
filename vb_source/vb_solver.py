@@ -2261,9 +2261,23 @@ def select_best_army_from_pool(
         )
     else:
         e_eff = compute_side_effective(e_grid, (None,) * NUM_SLOTS)
+        lock_s = (
+            int(locked_siege_slot)
+            if (has_siege_weapon and locked_siege_slot is not None and NUM_COLS <= int(locked_siege_slot) < NUM_SLOTS)
+            else None
+        )
+        # In Siege mode (7 deployed squads), an 8th kept active squad still contributes its power to Army Power.
+        def _effective_army_power(team: Sequence[Squad]) -> int:
+            pwr = sum(sq.total_power for sq in team)
+            if has_siege_weapon and active_army:
+                team_ids = {id(sq) for sq in team}
+                extra_bench = max((sq.total_power for sq in active_army if id(sq) not in team_ids), default=0)
+                pwr += extra_bench
+            return pwr
+
         # Check whether ANY deploy_cap-squad subset of pool can satisfy required_power
         top_power_pool = sorted(pool, key=lambda s: s.total_power, reverse=True)
-        max_possible_power = sum(s.total_power for s in top_power_pool[:deploy_cap])
+        max_possible_power = _effective_army_power(top_power_pool[:deploy_cap])
         enforce_req = required_power > 0 and max_possible_power >= required_power
 
         # Rank all pool squads by counter-adjusted score
@@ -2312,9 +2326,22 @@ def select_best_army_from_pool(
             sim_cache[sig] = res
             return res
 
+        def _siege_valid_grid(g: Sequence[Squad | None]) -> bool:
+            if not has_siege_weapon:
+                return True
+            if lock_s is not None:
+                return g[lock_s] is None
+            return any(g[bs] is None for bs in range(NUM_COLS, NUM_SLOTS))
+
+        def _grid_score(res: BattleResult) -> float:
+            if not has_siege_weapon:
+                return res.score
+            return res.score + _best_siege_slot_for_result(res, locked_siege_slot=lock_s)[1]
+
         def _fast_2opt(start_g: tuple[Squad | None, ...]) -> BattleResult:
             """Fast pairwise 2-opt polish using dt=1.0 (10x faster than full 3-cycle polish for pool screening)."""
             b = _fast_eval(start_g)
+            b_sc = _grid_score(b)
             for _ in range(4):
                 imp = False
                 cur = list(b.player_grid)
@@ -2323,13 +2350,15 @@ def select_best_army_from_pool(
                         if cur[i] is None and cur[j] is None:
                             continue
                         cur[i], cur[j] = cur[j], cur[i]
-                        if has_siege_weapon and not any(cur[bs] is None for bs in range(NUM_COLS, NUM_SLOTS)):
+                        if not _siege_valid_grid(cur):
                             cur[i], cur[j] = cur[j], cur[i]
                             continue
                         cand = _fast_eval(tuple(cur))
                         cur[i], cur[j] = cur[j], cur[i]
-                        if cand.score > b.score + 1e-6:
+                        c_sc = _grid_score(cand)
+                        if c_sc > b_sc + 1e-6:
                             b = cand
+                            b_sc = c_sc
                             imp = True
                 if not imp:
                     break
@@ -2337,9 +2366,9 @@ def select_best_army_from_pool(
 
         def _team_rank_score(res: BattleResult, team: Sequence[Squad]) -> float:
             keep_n = sum(1 for sq in team if sq.source == "army")
-            pwr = sum(sq.total_power for sq in team)
+            pwr = _effective_army_power(team)
             req_pen = -1e12 if (enforce_req and pwr < required_power) else 0.0
-            return res.score + keep_n * 0.5 + req_pen
+            return _grid_score(res) + keep_n * 0.5 + req_pen
 
         # Evaluate each seed via fast 2-opt polish
         best_res: BattleResult | None = None
@@ -2349,11 +2378,12 @@ def select_best_army_from_pool(
         for raw_seed in seeds:
             team = _enforce_required_power(raw_seed, pool, required_power if enforce_req else 0, deploy_cap)
             seed_grid = _arrange_seed_grid(team)
-            if has_siege_weapon and not any(seed_grid[bs] is None for bs in range(NUM_COLS, NUM_SLOTS)):
+            if has_siege_weapon and not _siege_valid_grid(seed_grid):
                 gl = list(seed_grid)
-                ef = next((i for i in range(NUM_COLS) if gl[i] is None), -1)
+                target_empty = lock_s if lock_s is not None else (NUM_SLOTS - 1)
+                ef = next((i for i in range(NUM_SLOTS) if i != target_empty and gl[i] is None), -1)
                 if ef >= 0:
-                    gl[ef], gl[NUM_SLOTS - 1] = gl[NUM_SLOTS - 1], None
+                    gl[ef], gl[target_empty] = gl[target_empty], None
                     seed_grid = tuple(gl)
             opt = _fast_2opt(seed_grid)
             rk = _team_rank_score(opt, team)
@@ -2376,27 +2406,28 @@ def select_best_army_from_pool(
             improved = False
             cur_grid = list(best_res.player_grid)
             cur_ids = {id(sq) for sq in cur_grid if sq is not None}
-            cur_pwr = sum(sq.total_power for sq in cur_grid if sq is not None)
 
             for cand in shortlist:
                 if id(cand) in cur_ids:
                     continue
                 slot_trials: list[tuple[float, int, tuple[Squad | None, ...]]] = []
                 for slot in range(NUM_SLOTS):
+                    if lock_s is not None and slot == lock_s:
+                        continue
                     old_sq = cur_grid[slot]
                     # Never fill the reserved Siege backline slot when already at deploy_cap
                     if old_sq is None and sum(1 for x in cur_grid if x is not None) >= deploy_cap:
                         continue
-                    new_pwr = cur_pwr - (old_sq.total_power if old_sq is not None else 0) + cand.total_power
-                    if enforce_req and new_pwr < required_power:
-                        continue
                     trial_grid = list(cur_grid)
                     trial_grid[slot] = cand
-                    if has_siege_weapon and not any(trial_grid[bs] is None for bs in range(NUM_COLS, NUM_SLOTS)):
+                    if not _siege_valid_grid(trial_grid):
+                        continue
+                    trial_squads = [sq for sq in trial_grid if sq is not None]
+                    if enforce_req and _effective_army_power(trial_squads) < required_power:
                         continue
                     tg = tuple(trial_grid)
                     r0 = _fast_eval(tg)
-                    slot_trials.append((r0.score, slot, tg))
+                    slot_trials.append((_grid_score(r0), slot, tg))
                 if not slot_trials:
                     continue
                 slot_trials.sort(key=lambda x: x[0], reverse=True)
@@ -2410,7 +2441,6 @@ def select_best_army_from_pool(
                         best_team = trial_team
                         cur_grid = list(best_res.player_grid)
                         cur_ids = {id(sq) for sq in cur_grid if sq is not None}
-                        cur_pwr = sum(sq.total_power for sq in cur_grid if sq is not None)
                         improved = True
                         break
             if not improved:

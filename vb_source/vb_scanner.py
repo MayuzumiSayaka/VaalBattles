@@ -1576,13 +1576,26 @@ class BattlefieldScanner:
             cand_cache: dict[tuple[str, int], tuple[str | None, float]] = {}
             army_scores: list[float] = []
             res_scores: list[float] = []
-            for idx, box in enumerate(cand_army):
+            # Probe top row of both panels first (8 cells) to bail early on non-Reserves screens like Atlas Maps.
+            for idx, box in enumerate(cand_army[:4]):
                 m = self._match_card_cell(frame_bgr, box)
                 cand_cache[("army", idx)] = m
                 if m[0] and m[1] >= 0.72:
                     army_scores.append(m[1])
-            for idx, box in enumerate(cand_res[:min(12, len(cand_res))]):
+            for idx, box in enumerate(cand_res[:min(4, len(cand_res))]):
                 m = self._match_card_cell(frame_bgr, box)
+                cand_cache[("res", idx)] = m
+                if m[0] and m[1] >= 0.72:
+                    res_scores.append(m[1])
+            if not army_scores and not res_scores:
+                continue
+            for idx in range(4, len(cand_army)):
+                m = self._match_card_cell(frame_bgr, cand_army[idx])
+                cand_cache[("army", idx)] = m
+                if m[0] and m[1] >= 0.72:
+                    army_scores.append(m[1])
+            for idx in range(4, min(12, len(cand_res))):
+                m = self._match_card_cell(frame_bgr, cand_res[idx])
                 cand_cache[("res", idx)] = m
                 if m[0] and m[1] >= 0.72:
                     res_scores.append(m[1])
@@ -1622,7 +1635,8 @@ class BattlefieldScanner:
         return self.detect_reserves_layout_fast(frame_bgr) is not None
 
     def _detect_reserves_scroll_shift(
-        self, frame_bgr: np.ndarray, x_off: float, y_off: float, max_rows: int
+        self, frame_bgr: np.ndarray, x_off: float, y_off: float, max_rows: int,
+        *, probe_cache: dict[tuple[str, int], tuple[str | None, float]] | None = None,
     ) -> float:
         """Detect vertical scroll offset (0..86 ref px) to align cleanly with complete unclipped Reserve rows."""
         h, w = frame_bgr.shape[:2]
@@ -1633,8 +1647,9 @@ class BattlefieldScanner:
             )
             hits = 0
             ssum = 0.0
-            for box in boxes[:min(8, len(boxes))]:
-                fname, score = self._match_card_cell(frame_bgr, box)
+            for idx, box in enumerate(boxes[:min(8, len(boxes))]):
+                cached = probe_cache.get(("res", idx)) if (dy_ref == 0.0 and probe_cache is not None) else None
+                fname, score = cached if cached is not None else self._match_card_cell(frame_bgr, box)
                 if fname and score >= 0.56:
                     hits += 1
                     ssum += score
@@ -1870,18 +1885,18 @@ class BattlefieldScanner:
     ]:
         """Scroll-aware live scan of YOUR ARMY (8) and visible RESERVE TROOPS at any scroll position."""
         self._last_reserves_occluded_army = frozenset()
-        layout = self.detect_reserves_layout_fast(frame_bgr)
-        if layout is None:
+        found = self._find_reserves_layout(frame_bgr)
+        if found is None:
             return None, 0.0, (False, False, False, 0.0), {}, {}
+        layout, army_boxes, unshifted_res_boxes, probe_cache = found
         x_off, y_off, max_rows = layout
-        scroll_dy = self._detect_reserves_scroll_shift(frame_bgr, x_off, y_off, max_rows)
+        scroll_dy = self._detect_reserves_scroll_shift(frame_bgr, x_off, y_off, max_rows, probe_cache=probe_cache)
         sb_info = self._detect_reserves_scrollbar(frame_bgr, x_off, y_off, max_rows)
         if not sb_info[1] and abs(scroll_dy) <= 4.0:
             scroll_dy = 0.0
         h, w = frame_bgr.shape[:2]
         scale = h / REFERENCE_H
-        army_boxes = reserves_army_boxes_for_screen(w, h, x_offset_ref=x_off, y_offset_ref=y_off)
-        res_boxes = reserves_pool_boxes_for_screen(
+        res_boxes = unshifted_res_boxes if scroll_dy == 0.0 else reserves_pool_boxes_for_screen(
             w, h, x_offset_ref=x_off, y_offset_ref=y_off, max_rows=max_rows, scroll_dy_ref=scroll_dy
         )
 
@@ -1891,7 +1906,8 @@ class BattlefieldScanner:
         key_counts: dict[tuple[str, int], int] = {}
 
         for idx, box in enumerate(army_boxes):
-            fname, score = self._match_card_cell(frame_bgr, box)
+            cached = probe_cache.get(("army", idx))
+            fname, score = cached if cached is not None else self._match_card_cell(frame_bgr, box)
             if fname and score >= 0.54:
                 tier = self._detect_card_tier(frame_bgr, box, scale)
                 raw_army[idx] = (fname, tier, box)
@@ -1900,7 +1916,8 @@ class BattlefieldScanner:
                 occluded_army.add(idx)
         self._last_reserves_occluded_army = frozenset(occluded_army)
         for idx, box in enumerate(res_boxes):
-            fname, score = self._match_card_cell(frame_bgr, box)
+            cached = probe_cache.get(("res", idx)) if scroll_dy == 0.0 else None
+            fname, score = cached if cached is not None else self._match_card_cell(frame_bgr, box)
             if fname and score >= 0.54:
                 tier = self._detect_card_tier(frame_bgr, box, scale)
                 raw_res[idx] = (fname, tier, box)

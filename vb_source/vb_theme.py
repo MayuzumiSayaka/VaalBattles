@@ -414,7 +414,8 @@ def render_header_backdrop(theme: AppTheme, width: int, height: int) -> Image.Im
         cursor += chunk.width
         flip = not flip
     # Smooth left-side dark scrim behind title/subtitle + general atmospheric vignette (1D row stretched vertically).
-    scrim_end = max(1, int(width * 0.44))
+    # Clamp scrim_end in absolute px so pre-rendering at 2560px doesn't darken the entire default window.
+    scrim_end = min(max(1, int(width * 0.44)), 520)
     row_alpha = bytearray(width * 4)
     for x in range(width):
         a = int(round(178 - 72 * (x / float(scrim_end)))) if x < scrim_end else 106

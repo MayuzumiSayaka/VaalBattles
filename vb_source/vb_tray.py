@@ -40,6 +40,7 @@ if sys.platform == "win32":
     _WM_TRAY = _WM_USER + 20
     _WM_ACTIVATE_INSTANCE = _WM_APP + 1
     _WM_UPDATE_ICON = _WM_APP + 2
+    _WM_UPDATE_TIP = _WM_APP + 3
     _WM_LBUTTONUP = 0x0202
     _WM_LBUTTONDBLCLK = 0x0203
     _WM_RBUTTONUP = 0x0205
@@ -540,8 +541,7 @@ class SystemTrayIcon:
         if not tray_supported() or not self._hwnd:
             return
         try:
-            nid = self._make_nid(_NIF_TIP)
-            _SHELL32.Shell_NotifyIconW(_NIM_MODIFY, ctypes.byref(nid))
+            _USER32.PostMessageW(self._hwnd, _WM_UPDATE_TIP, 0, 0)
         except Exception:
             pass
 
@@ -597,6 +597,8 @@ class SystemTrayIcon:
         except Exception:
             state = {}
         ov_on = bool(state.get("overlay_visible", False))
+        hk_scan = str(state.get("scan_hotkey") or "F7")
+        hk_ov = str(state.get("overlay_hotkey") or "F8")
 
         menu = _USER32.CreatePopupMenu()
         if not menu:
@@ -604,8 +606,8 @@ class SystemTrayIcon:
         try:
             _USER32.AppendMenuW(menu, _MF_STRING, _CMD_OPEN, "Open VaalBattles")
             _USER32.SetMenuDefaultItem(menu, _CMD_OPEN, 0)
-            _USER32.AppendMenuW(menu, _MF_STRING, _CMD_SCAN, "Scan Battlefield (F7)")
-            _USER32.AppendMenuW(menu, _MF_STRING, _CMD_OVERLAY, "Hide Overlay (F8)" if ov_on else "Show Overlay (F8)")
+            _USER32.AppendMenuW(menu, _MF_STRING, _CMD_SCAN, f"Scan Battlefield ({hk_scan})")
+            _USER32.AppendMenuW(menu, _MF_STRING, _CMD_OVERLAY, f"Hide Overlay ({hk_ov})" if ov_on else f"Show Overlay ({hk_ov})")
             _USER32.AppendMenuW(menu, _MF_SEPARATOR, 0, None)
             _USER32.AppendMenuW(menu, _MF_STRING, _CMD_EXIT, "Exit VaalBattles")
 
@@ -666,6 +668,13 @@ class SystemTrayIcon:
                         _USER32.DestroyIcon(old_hicon)
                     except Exception:
                         pass
+                return 0
+            elif msg == _WM_UPDATE_TIP:
+                try:
+                    nid = self._make_nid(_NIF_TIP)
+                    _SHELL32.Shell_NotifyIconW(_NIM_MODIFY, ctypes.byref(nid))
+                except Exception:
+                    pass
                 return 0
             elif msg == _WM_CLOSE:
                 _USER32.DestroyWindow(hwnd)

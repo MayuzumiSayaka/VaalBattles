@@ -1086,15 +1086,13 @@ class RoundedButton(tk.Canvas):
         self._hovered = False
         self._bg_photos: dict[str, object] = {}
         self._icon_photos: dict[str, object] = {}
-        self._kbd_photos: dict[str, object] = {}
         self._bg_item = None
         self._icon_item = None
         self._text_item = None
-        self._kbd_bg_item = None
         self._kbd_text_item = None
         self._last_size = (0, 0)
 
-        w, h = self._measure()
+        w, h = self._measure(parent)
         super().__init__(
             parent, width=w, height=h, bg=self._outer_bg,
             bd=0, highlightthickness=0, cursor="hand2", takefocus=True,
@@ -1126,8 +1124,9 @@ class RoundedButton(tk.Canvas):
         self._backdrop_crop = crop
         self._rebuild()
 
-    def _measure(self) -> tuple[int, int]:
-        f = _get_font("Segoe UI", self._font_size, "bold")
+    def _measure(self, master: tk.Misc | None = None) -> tuple[int, int]:
+        m = master if master is not None else self
+        f = _get_font("Segoe UI", self._font_size, "bold", master=m)
         tw = f.measure(self._text) if self._text else 0
         th = f.metrics("linespace")
         w = self._padx * 2 + tw
@@ -1136,7 +1135,7 @@ class RoundedButton(tk.Canvas):
         if self._icon is not None:
             w += 19 if self._text else 16
         if self._kbd:
-            kf = _get_font("Segoe UI", max(7, self._font_size - 1), "bold")
+            kf = _get_font("Segoe UI", max(7, self._font_size - 1), "bold", master=m)
             w += kf.measure(self._kbd) + 18
         h = max(26 if self._compact else 32, th + self._pady * 2)
         return max(self._min_width, w), h
@@ -1216,14 +1215,13 @@ class RoundedButton(tk.Canvas):
         self.delete("all")
         self._bg_photos.clear()
         self._icon_photos.clear()
-        self._kbd_photos.clear()
 
         t = self._theme
         n_bg, h_bg, n_rim, h_rim, n_fg, h_fg = self._palette()
         rad = ui_radius((h // 2) if self._capsule else self._radius)
-        f = _get_font("Segoe UI", self._font_size, "bold")
+        f = _get_font("Segoe UI", self._font_size, "bold", master=self)
         tw = f.measure(self._text) if self._text else 0
-        kf = _get_font("Segoe UI", max(7, self._font_size - 1), "bold")
+        kf = _get_font("Segoe UI", max(7, self._font_size - 1), "bold", master=self)
         kw = (kf.measure(self._kbd) + 12) if self._kbd else 0
         content_w = tw + (13 if self._dot_color else 0) + (14 + (6 if self._text else 0) if self._icon is not None else 0) + ((kw + 8) if self._kbd else 0)
         cx = max(self._padx, (w - content_w) / 2.0)
@@ -1274,7 +1272,6 @@ class RoundedButton(tk.Canvas):
         else:
             self._text_item = None
 
-        self._kbd_bg_item = None
         if kbd_pos is not None:
             kx0, ky0, kw_i, kh_i = kbd_pos
             kbd_fg = mix_hex(n_fg, "#ffffff", 0.10) if self._primary else t.muted
@@ -1299,8 +1296,6 @@ class RoundedButton(tk.Canvas):
             self.itemconfigure(self._icon_item, image=self._icon_photos[key])
         if self._text_item is not None:
             self.itemconfigure(self._text_item, fill=fg)
-        if self._kbd_bg_item is not None and key in self._kbd_photos:
-            self.itemconfigure(self._kbd_bg_item, image=self._kbd_photos[key])
         if self._kbd_text_item is not None:
             kbd_fg = mix_hex(fg, "#ffffff", 0.10) if self._primary else (self._theme.text if key == "hover" else self._theme.muted)
             self.itemconfigure(self._kbd_text_item, fill=kbd_fg)
@@ -1512,10 +1507,12 @@ class RoundedDropdown(tk.Canvas):
         self._font_size = font_size
         self._hovered = False
         self._popup: tk.Toplevel | None = None
+        self._popup_anim_job = None
+        self._popup_hires = False
         self._photo = None
         self._chev_photo = None
 
-        w, h = self._measure()
+        w, h = self._measure(parent)
         super().__init__(
             parent, width=w, height=h, bg=self._outer_bg,
             bd=0, highlightthickness=0, cursor="hand2", takefocus=True,
@@ -1531,8 +1528,8 @@ class RoundedDropdown(tk.Canvas):
         val = str(self._var.get())
         return f"{self._prefix}{val}" if self._prefix else val
 
-    def _measure(self) -> tuple[int, int]:
-        f = _get_font("Segoe UI", self._font_size, "bold")
+    def _measure(self, master: tk.Misc | None = None) -> tuple[int, int]:
+        f = _get_font("Segoe UI", self._font_size, "bold", master=master if master is not None else self)
         max_w = max((f.measure(f"{self._prefix}{c}") for c in self._choices), default=f.measure(self._display_text()))
         return max_w + 30, 28
 
@@ -1541,7 +1538,19 @@ class RoundedDropdown(tk.Canvas):
             return
         self._render()
 
+    def _stop_popup_anim(self):
+        if self._popup_anim_job is not None:
+            try:
+                self.after_cancel(self._popup_anim_job)
+            except tk.TclError:
+                pass
+            self._popup_anim_job = None
+        if self._popup_hires:
+            self._popup_hires = False
+            release_hires_timer()
+
     def _close_popup(self):
+        self._stop_popup_anim()
         pop = self._popup
         self._popup = None
         if pop is not None:
@@ -1592,7 +1601,7 @@ class RoundedDropdown(tk.Canvas):
         inner.pack(fill="both", expand=True)
 
         cur_val = str(self._var.get())
-        f = _get_font("Segoe UI", 9, "bold")
+        f = _get_font("Segoe UI", 9, "bold", master=self)
         min_w = max(self.winfo_width(), int(self["width"]), max((f.measure(str(c)) + 34 for c in self._choices), default=96))
         for ch in self._choices:
             is_sel = str(ch) == cur_val
@@ -1640,11 +1649,46 @@ class RoundedDropdown(tk.Canvas):
         x = self.winfo_rootx()
         y = self.winfo_rooty() + self.winfo_height() + 3
         sh = self.winfo_screenheight()
+        drop_up = False
         if y + pop_h > sh - 16:
             y = max(8, self.winfo_rooty() - pop_h - 3)
-        top.geometry(f"{pop_w}x{pop_h}+{x}+{y}")
-        top.deiconify()
-        top.lift()
+            drop_up = True
+
+        if self.winfo_viewable() and pop_h > 36:
+            start_h = max(18, pop_h // 4)
+            sy = (y + pop_h - start_h) if drop_up else y
+            top.geometry(f"{pop_w}x{start_h}+{x}+{sy}")
+            top.deiconify()
+            top.lift()
+            acquire_hires_timer()
+            self._popup_hires = True
+            t0 = time.perf_counter()
+            dur = 0.095
+
+            def _slide_pop():
+                self._popup_anim_job = None
+                if self._popup is not top or not top.winfo_exists():
+                    self._stop_popup_anim()
+                    return
+                u = min(1.0, (time.perf_counter() - t0) / dur)
+                eased = 1.0 - (1.0 - u) ** 4
+                cur_h = max(start_h, round(start_h + (pop_h - start_h) * eased))
+                cy = (y + pop_h - cur_h) if drop_up else y
+                try:
+                    top.geometry(f"{pop_w}x{cur_h}+{x}+{cy}")
+                except tk.TclError:
+                    self._stop_popup_anim()
+                    return
+                if u < 1.0:
+                    self._popup_anim_job = self.after(8, _slide_pop)
+                else:
+                    self._stop_popup_anim()
+
+            self._popup_anim_job = self.after(8, _slide_pop)
+        else:
+            top.geometry(f"{pop_w}x{pop_h}+{x}+{y}")
+            top.deiconify()
+            top.lift()
         top.bind("<Escape>", lambda _e: self._close_popup())
         top.bind("<FocusOut>", lambda _e: self.after(10, self._check_focus_close))
 
@@ -2015,7 +2059,7 @@ class SegmentedControl(tk.Canvas):
         self._buttons = {val: _SegButtonProxy(self, val) for val, _ in self._seg_options}
 
         super().__init__(
-            parent, width=self._compute_req_width(), height=self._height, bg=self._outer_bg,
+            parent, width=self._compute_req_width(parent), height=self._height, bg=self._outer_bg,
             bd=0, highlightthickness=0, cursor="hand2", takefocus=True,
         )
         self._hires = False
@@ -2039,8 +2083,8 @@ class SegmentedControl(tk.Canvas):
         if self.winfo_exists():
             self._rebuild_geometry()
 
-    def _compute_req_width(self) -> int:
-        f = _get_font("Segoe UI", self._font_size, "bold")
+    def _compute_req_width(self, master: tk.Misc | None = None) -> int:
+        f = _get_font("Segoe UI", self._font_size, "bold", master=master if master is not None else self)
         pad = 16 if self._compact else 22
         if self._equal_width:
             max_w = max((f.measure(lbl) + pad for _, lbl in self._seg_options), default=56)
@@ -2167,7 +2211,7 @@ class SegmentedControl(tk.Canvas):
             for i in range(n):
                 bounds.append((inner_pad + i * seg_w, inner_pad + (i + 1) * seg_w))
         else:
-            f = _get_font("Segoe UI", self._font_size, "bold")
+            f = _get_font("Segoe UI", self._font_size, "bold", master=self)
             widths = [f.measure(lbl) + (16 if self._compact else 22) for _, lbl in self._seg_options]
             tot = max(1, sum(widths))
             cx = float(inner_pad)
@@ -2297,7 +2341,7 @@ class ThemeSwatchStrip(tk.Frame):
         self._tile_jobs: dict[str, str] = {}
 
         tile_h = 36 if horizontal else 52
-        f = _get_font("Segoe UI", 8, "bold")
+        f = _get_font("Segoe UI", 8, "bold", master=self)
         for col, name in enumerate(APP_THEME_NAMES):
             req_w = (f.measure(name) + 40) if horizontal else 78
             if horizontal:
@@ -2395,7 +2439,7 @@ class ThemeSwatchStrip(tk.Frame):
             logo_sz = 18 if self._horizontal else 22
             logo_img = load_theme_logo_icon(name, logo_sz)
             if self._horizontal:
-                f = _get_font("Segoe UI", 8, "bold")
+                f = _get_font("Segoe UI", 8, "bold", master=c)
                 tw = f.measure(name)
                 total_w = (logo_sz + 5 if logo_img is not None else 0) + tw
                 x0 = max(5, (w - total_w) / 2.0)
@@ -2483,13 +2527,13 @@ class RoundedPillLabel(tk.Canvas):
         self._prefix_fg = prefix_fg
         self._pill_photo = None
         self._icon_photo = None
-        w, h = self._measure()
+        w, h = self._measure(parent)
         super().__init__(parent, width=w, height=h, bg=self._outer_bg, bd=0, highlightthickness=0)
         self._render()
 
-    def _measure(self) -> tuple[int, int]:
+    def _measure(self, master: tk.Misc | None = None) -> tuple[int, int]:
         weight = "bold" if self._bold else "normal"
-        f = _get_font("Segoe UI", self._font_size, weight)
+        f = _get_font("Segoe UI", self._font_size, weight, master=master if master is not None else self)
         tw = f.measure(self._text) if self._text else 12
         pw = (f.measure(self._prefix_text) + 4) if self._prefix_text else 0
         th = f.metrics("linespace")
@@ -2511,7 +2555,7 @@ class RoundedPillLabel(tk.Canvas):
             self.create_rectangle(1, 1, w - 2, h - 2, fill=self._fill, outline=self._border)
         weight = "bold" if self._bold else "normal"
         if self._prefix_text:
-            f = _get_font("Segoe UI", self._font_size, weight)
+            f = _get_font("Segoe UI", self._font_size, weight, master=self)
             pw = f.measure(self._prefix_text)
             self.create_text(self._padx, h / 2.0, text=self._prefix_text, fill=self._prefix_fg or self._fg, font=("Segoe UI", self._font_size, weight), anchor="w")
             self.create_text(self._padx + pw + 4, h / 2.0, text=self._text, fill=self._fg, font=("Segoe UI", self._font_size, weight), anchor="w")

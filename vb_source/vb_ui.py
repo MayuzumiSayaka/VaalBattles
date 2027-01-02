@@ -529,6 +529,7 @@ class BattleLogDialog(tk.Toplevel):
         on_limit_change,
         on_save_log,
         on_clear_battles,
+        scan_hotkey: str = "F7",
     ):
         super().__init__(parent)
         self.withdraw()
@@ -537,6 +538,7 @@ class BattleLogDialog(tk.Toplevel):
         self._on_limit_change = on_limit_change
         self._on_save_log = on_save_log
         self._on_clear_battles = on_clear_battles
+        self._scan_hotkey = str(scan_hotkey or "F7")
 
         self.title("Battle Log & Logging")
         self.configure(bg=theme.bg)
@@ -687,7 +689,7 @@ class BattleLogDialog(tk.Toplevel):
         if not battles:
             tk.Label(
                 self.inner,
-                text="No battles logged yet.\nScan a Battlefield with F7 to record predicted vs actual results here.",
+                text=f"No battles logged yet.\nScan a Battlefield with {self._scan_hotkey} to record predicted vs actual results here.",
                 bg=t.bg, fg=t.muted, font=("Segoe UI", 10), justify="center", pady=48,
             ).pack(fill="x")
             return
@@ -1327,11 +1329,13 @@ class VaalBattlesApp:
         self.minimize_mode_var = tk.StringVar(value="tray" if self.minimize_to_tray_var.get() else "taskbar")
         self.auto_save_logs_var = tk.BooleanVar(value=bool(self.settings.get("auto_save_logs", False)))
         self.auto_save_log_dir_var = tk.StringVar(value=str(self.settings.get("auto_save_log_dir", "") or ""))
+        self.hotkeys = sanitize_hotkeys(self.settings.get("hotkeys"))
+        hk_scan = self.hotkeys["scan"]
         res_n = sum(1 for s in self.saved_pool if s.source == "reserve")
         init_hint = (
-            f"Ready ({res_n} Reserves saved). Press F7 on Reserves, a Map/Mission, or a Battlefield."
+            f"Ready ({res_n} Reserves saved). Press {hk_scan} on Reserves, a Map/Mission, or a Battlefield."
             if res_n > 0
-            else "Ready. Press F7 on your Reserves screen to save troops, then F7 on a Map or Battlefield."
+            else f"Ready. Press {hk_scan} on your Reserves screen to save troops, then {hk_scan} on a Map or Battlefield."
         )
         self.status_var = tk.StringVar(value=init_hint)
 
@@ -1345,7 +1349,6 @@ class VaalBattlesApp:
         self._set_window_icon()
 
         # Hotkeys (validated against PoE2's default controls)
-        self.hotkeys = sanitize_hotkeys(self.settings.get("hotkeys"))
         self.hotkey_mgr = GlobalHotkeyManager(self.hotkeys)
         self.hotkey_mgr.start()
         self._digit_watcher = BattlefieldKeyWatcher(self.hotkeys)
@@ -1370,7 +1373,11 @@ class VaalBattlesApp:
                 on_scan=self.scan_live_game,
                 on_toggle_overlay=self.toggle_overlay,
                 on_exit=self._request_close,
-                get_state=lambda: {"overlay_visible": self.overlay.visible},
+                get_state=lambda: {
+                    "overlay_visible": self.overlay.visible,
+                    "scan_hotkey": self.hotkeys["scan"],
+                    "overlay_hotkey": self.hotkeys["toggle_overlay"],
+                },
             )
             self._tray.start()
             self._update_tray_tooltip()
@@ -1622,7 +1629,7 @@ class VaalBattlesApp:
                 self._header_state["static_built"] = True
                 x_text = 18
                 if self._logo_master is not None:
-                    emblem = self._logo_master.resize((48, 48), Image.Resampling.LANCZOS)
+                    emblem = self._logo_master.resize((54, 54), Image.Resampling.LANCZOS)
                     self._logo_photo = ImageTk.PhotoImage(emblem, master=self.root)
                     self._logo_item_id = self.header_canvas.create_image(36, header_h // 2, image=self._logo_photo, tags=("hdr_art",))
                     x_text = 68
@@ -2211,7 +2218,7 @@ class VaalBattlesApp:
         ToggleRow(
             c2, "Auto-overlay on scan", self.auto_overlay_var, t,
             command=self._save_prefs,
-            subtitle="Show the in-game HUD immediately after pressing F7",
+            subtitle=f"Show the in-game HUD immediately after pressing {self.hotkeys['scan']}",
             bg=t.panel,
         ).pack(fill="x", pady=4)
         ToggleRow(
@@ -2570,9 +2577,6 @@ class VaalBattlesApp:
         self._save_prefs()
         # Instant in-place repaint across main window + any open dialogs (keeps Settings pill glide intact).
         refresh_ui_corners(self.root)
-        recomp = getattr(self, "_recomposite_header_buttons", None)
-        if callable(recomp):
-            recomp()
         self._render_all()
         if self.overlay.edit_mode:
             self.overlay.refresh_edit_mode()
@@ -2729,6 +2733,7 @@ class VaalBattlesApp:
             on_limit_change=self._set_battle_log_limit,
             on_save_log=self.save_session_log,
             on_clear_battles=self._clear_battle_history,
+            scan_hotkey=self.hotkeys["scan"],
         )
 
     def _set_battle_log_limit(self, limit: int):
@@ -2798,7 +2803,7 @@ class VaalBattlesApp:
         self._disarm_live_battle(clear_update=True)
         self.overlay.hide()
         self._update_overlay_button()
-        self.status_var.set("Board cleared. Press F7 on Reserves, a Map/Mission, or a Battlefield in PoE2.")
+        self.status_var.set(f"Board cleared. Press {self.hotkeys['scan']} on Reserves, a Map/Mission, or a Battlefield in PoE2.")
         self._render_all()
 
     def _load_sample_battle(self, *, solve_now: bool = True):
@@ -3548,7 +3553,7 @@ class VaalBattlesApp:
         if res is None:
             _set_verdict("NO BATTLE", t.muted, show_check=False)
             self._draw_power_balance_bar(0, 0)
-            _set_kpis("Press F7 to scan", "", "--", "")
+            _set_kpis(f"Press {self.hotkeys['scan']} to scan", "", "--", "")
             return
 
         self._draw_power_balance_bar(res.player_initial_power, res.enemy_initial_power)
@@ -4384,7 +4389,7 @@ class VaalBattlesApp:
         if not has_any:
             tk.Label(
                 self.guide_inner,
-                text="Press Re-solve or press F7 in Path of Exile 2 to identify the deadliest enemy to focus first.",
+                text=f"Press Re-solve or press {self.hotkeys['scan']} in Path of Exile 2 to identify the deadliest enemy to focus first.",
                 bg=t.panel, fg=t.muted, font=("Segoe UI", 8), wraplength=360, justify="left", anchor="w",
             ).pack(fill="x", pady=2)
 
