@@ -4631,6 +4631,9 @@ class VaalBattlesApp:
         if layout is None:
             self._watch_reserves_scan = False
             self._pending_reserves_scan_sig = None
+            if self.overlay.visible and self.overlay.mode == "reserves_saved":
+                self.overlay.hide()
+                self._update_overlay_button()
             return
         if scan is None:
             self._pending_reserves_scan_sig = cur_sig

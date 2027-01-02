@@ -166,7 +166,7 @@ def _hud_size_bounds(widget_key: str, mon_w: int, mon_h: int, scale: float) -> t
         min_w = max(150, int(round(165 * scale)))
         min_h = max(48, int(round(56 * scale)))
         max_w = min(max(min_w, mon_w - 16), int(round(980 * scale)))
-        max_h = min(max(min_h, mon_h - 16), int(round(300 * scale)))
+        max_h = min(max(min_h, mon_h - 16), int(round(420 * scale)))
     return min_w, min_h, max_w, max_h
 
 
@@ -684,11 +684,11 @@ class BattlefieldOverlay:
         def_y = int(round(100 * scale))
         return def_x, def_y, hud_w, hud_h
 
-    def _default_top_hud_box(self, mon_w: int, mon_h: int, scale: float, content_w: int) -> tuple[int, int, int, int]:
-        """Top-right placement clear of VaalAuras top-left buffs/debuffs and above PoE2's Reserves modal."""
+    def _default_top_hud_box(self, mon_w: int, mon_h: int, scale: float, content_w: int, content_h: int = 0) -> tuple[int, int, int, int]:
+        """Top-left placement clear of PoE2's centered Reserves modal and top-right minimap."""
         hud_w = min(max(165, mon_w - 16), max(int(round(490 * scale)), int(content_w)))
-        hud_h = max(54, int(round(62 * scale)))
-        def_x = max(16, mon_w - hud_w - int(round(22 * scale)))
+        hud_h = max(54, int(round(62 * scale)), int(content_h))
+        def_x = int(round(22 * scale))
         def_y = int(round(18 * scale))
         return def_x, def_y, hud_w, hud_h
 
@@ -774,12 +774,22 @@ class BattlefieldOverlay:
         self._hud_canvas.configure(bg=hud_bg)
         self._hud_win.configure(bg=hud_bg)
         was_hidden = (not self._hud_active) or (not self._fg_shown)
+        if not was_hidden:
+            try:
+                was_hidden = self._hud_win.state() == "withdrawn"
+            except tk.TclError:
+                pass
         if created or self._hud_geom != target_geom:
             self._hud_win.geometry(target_geom)
             self._hud_win.update_idletasks()
             self._hud_geom = target_geom
         if created or was_hidden:
             self._hud_win.deiconify()
+        if self._full_active:
+            try:
+                self._hud_win.lift()
+            except tk.TclError:
+                pass
         # Click-through during normal gameplay so clicks pass cleanly to PoE2; use Edit Mode to move/resize.
         make_click_through(self._hud_win, no_activate=True)
         self._hud_widget_key = widget_key
@@ -1133,6 +1143,11 @@ class BattlefieldOverlay:
         was_hidden = (not self._full_active) or (not self._fg_shown)
         self._ensure_window(self._monitor)
         assert self.win is not None and self.canvas is not None
+        if not was_hidden:
+            try:
+                was_hidden = self.win.state() == "withdrawn"
+            except tk.TclError:
+                pass
         if was_hidden:
             self.win.deiconify()
             make_click_through(self.win, no_activate=True)
@@ -1344,6 +1359,7 @@ class BattlefieldOverlay:
         focus_txt: str = "",
         saved_txt: str = "",
         hk_hide: str = "",
+        extra_rows: list[tuple[str, str, str]] | None = None,
     ):
         t = self.theme
         pad_l = max(13, int(round(15 * scale)))
@@ -1354,8 +1370,9 @@ class BattlefieldOverlay:
             edge="left", stripe_w=max(3, int(round(3.5 * scale))),
         )
 
+        hdr_h = max(54, int(round(62 * scale))) if extra_rows else hud_h
         # Row 1: Sleek rounded-rect [100% WIN] badge + crosshair Focus target; [F8] centered vertically on right
-        row1_y = max(16, int(round(hud_h * 0.34)))
+        row1_y = max(16, int(round(hdr_h * 0.34)))
         pill_txt = title_line
         pw = max(68, int(round(len(pill_txt) * 6.4 * scale + 18 * scale)))
         ph = max(20, int(round(22 * scale)))
@@ -1381,10 +1398,10 @@ class BattlefieldOverlay:
             )
 
         if hk_hide and not in_edit:
-            _draw_canvas_kbd(hc, hud_w - pad_r, hud_h * 0.5, hk_hide, t, scale, anchor_right=True)
+            _draw_canvas_kbd(hc, hud_w - pad_r, hdr_h * 0.5, hk_hide, t, scale, anchor_right=True)
 
         # Row 2: Losses · Saved highlight · sims (tight symmetric middot spacing)
-        row2_y = max(row1_y + 18, int(round(hud_h * 0.72)))
+        row2_y = max(row1_y + 18, int(round(hdr_h * 0.72)))
         if row2_y < hud_h - (18 if in_edit else 6):
             cx = pad_l
             fs = max(7, int(round(8.0 * scale)))
@@ -1403,6 +1420,44 @@ class BattlefieldOverlay:
             if sep_sims and sims_tail:
                 hc.create_text(cx, row2_y, anchor="w", text=f"· {sims_tail}", fill=t.muted, font=("Segoe UI", fs))
 
+        if extra_rows and hud_h > hdr_h + 18:
+            hc.create_line(pad_l, hdr_h, hud_w - pad_r, hdr_h, fill=t.line, width=1)
+            cur_y = hdr_h + max(6, int(round(7 * scale)))
+            row_h = max(21, int(round(22 * scale)))
+            gap = max(3, int(round(4 * scale)))
+            max_y = hud_h - max(6, int(round(7 * scale)))
+            bw = max(56, int(round(62 * scale)))
+            bh = max(14, int(round(15 * scale)))
+            for idx, (tag_txt, body_txt, tag_col) in enumerate(extra_rows):
+                rem = len(extra_rows) - idx
+                if cur_y + row_h > max_y:
+                    if rem > 0 and cur_y + 12 <= max_y + 4:
+                        hc.create_text(
+                            pad_l, cur_y + 5, anchor="w",
+                            text=f"+{rem} more swap{'s' if rem != 1 else ''}",
+                            fill=t.muted, font=("Segoe UI", max(7, int(round(7.4 * scale))), "bold"),
+                        )
+                    break
+                draw_canvas_rounded_rect(
+                    hc, pad_l, cur_y, hud_w - pad_r, cur_y + row_h,
+                    radius=5 * scale, fill=t.panel_2, outline=t.line, width=1,
+                )
+                py_c = cur_y + row_h * 0.5
+                draw_canvas_rounded_rect(
+                    hc, pad_l + 5, py_c - bh * 0.5, pad_l + 5 + bw, py_c + bh * 0.5,
+                    radius=4 * scale, fill=mix_hex(t.panel_2, tag_col, 0.22),
+                    outline=mix_hex(t.panel_2, tag_col, 0.65), width=1,
+                )
+                hc.create_text(
+                    pad_l + 5 + bw * 0.5, py_c, text=tag_txt, fill=tag_col,
+                    font=("Segoe UI", max(6, int(round(6.6 * scale))), "bold"),
+                )
+                hc.create_text(
+                    pad_l + bw + 12, py_c, anchor="w", text=body_txt, fill=t.text,
+                    font=("Segoe UI", max(7, int(round(7.8 * scale))), "bold"),
+                )
+                cur_y += row_h + gap
+
     def _draw_top_hud(
         self,
         _c: tk.Canvas | None,
@@ -1414,12 +1469,29 @@ class BattlefieldOverlay:
         focus_txt: str = "",
         saved_txt: str = "",
         hk_hide: str = "",
+        extra_rows: list[tuple[str, str, str]] | None = None,
+        max_w_px: int | None = None,
     ):
         mon = self._monitor or {"left": 0, "top": 0, "width": 1920, "height": 1080}
         mon_w = int(mon.get("width", 1920))
         mon_h = int(mon.get("height", 1080))
-        content_w = int(round(max(440, (len(sub_line) + len(saved_txt)) * 5.8 + 56, (len(title_line) + len(focus_txt)) * 7.2 + 92) * scale))
-        def_x, def_y, def_w, def_h = self._default_top_hud_box(mon_w, mon_h, scale, content_w)
+        extra_max_len = max((len(body) for _tag, body, _col in (extra_rows or ())), default=0)
+        content_w = int(round(max(
+            440,
+            (len(sub_line) + len(saved_txt)) * 5.8 + 78,
+            (len(title_line) + len(focus_txt)) * 7.2 + 96,
+            extra_max_len * 5.8 + 112 if extra_rows else 0,
+        ) * scale))
+        if max_w_px is not None:
+            content_w = min(content_w, max(int(round(260 * scale)), int(max_w_px)))
+        base_h = max(54, int(round(62 * scale)))
+        content_h = base_h + (
+            int(round((14 + min(len(extra_rows), 13) * 26) * scale))
+            if extra_rows else 0
+        )
+        def_x, def_y, def_w, def_h = self._default_top_hud_box(mon_w, mon_h, scale, content_w, content_h)
+        if max_w_px is not None:
+            def_w = min(def_w, max(int(round(260 * scale)), int(max_w_px)))
         hud_x, hud_y, hud_w, hud_h = self._resolve_hud_rect(
             "top_hud", def_x, def_y, def_w, def_h, mon_w, mon_h, scale
         )
@@ -1429,7 +1501,7 @@ class BattlefieldOverlay:
             self._photos.clear()
         self._paint_top_hud_card(
             hc, hud_w, hud_h, scale, title_line, sub_line, accent_col,
-            focus_txt=focus_txt, saved_txt=saved_txt, hk_hide=hk_hide,
+            focus_txt=focus_txt, saved_txt=saved_txt, hk_hide=hk_hide, extra_rows=extra_rows,
         )
 
     def _attach_glow2_card(
@@ -1948,9 +2020,48 @@ class BattlefieldOverlay:
         hk_hide = self._last_hotkeys.get("toggle_overlay", "F8")
         title_line = outcome_word
         sub_line = f"Power {loadout.selected_power:,}{siege_txt}  \u2022  {action_txt}"
+
+        # Build explicit troop checklist for the top-left Reserves guide when modal sits clear of the left margin
+        extra_rows: list[tuple[str, str, str]] | None = None
+        modal_left_px = army_boxes[0][0] if army_boxes else int(round(610 * scale))
+        left_avail_w = modal_left_px - int(round(36 * scale))
+        if left_avail_w >= int(round(340 * scale)):
+            pool_by_res = {sq.reserve_index: sq for sq in pool if sq.source == "reserve" and sq.reserve_index >= 0}
+            pool_by_army = {sq.roster_index: sq for sq in pool if sq.source == "army" and sq.roster_index >= 0}
+            rows_list: list[tuple[str, str, str]] = []
+            for res_idx, target_slot in sorted(loadout.take_reserves.items()):
+                sq = pool_by_res.get(res_idx)
+                r_num, c_num = divmod(res_idx, 4)
+                dst_a = loadout.reserve_to_army_slot.get(res_idx)
+                dst_txt = (
+                    f"\u2192 {_ROSTER_CODES[dst_a]}"
+                    if (dst_a is not None and 0 <= dst_a < len(_ROSTER_CODES))
+                    else f"\u2192 {SHORT_SLOT_LABELS[target_slot]}"
+                )
+                name_txt = f"{sq.display_name} \u00d7{sq.count:,}" if sq is not None else f"Slot R{r_num + 1}-C{c_num + 1}"
+                rows_list.append(("+ TAKE", f"R{r_num + 1}-C{c_num + 1} {name_txt} {dst_txt}", _TAKE_GREEN))
+            for sq in loadout.offscreen_take_up:
+                rows_list.append(("\u25b2 UP", f"Scroll up for {sq.display_name} \u00d7{sq.count:,}", _SIEGE_GOLD))
+            for sq in loadout.offscreen_take_down:
+                rows_list.append(("\u25bc DOWN", f"Scroll down for {sq.display_name} \u00d7{sq.count:,}", _SIEGE_GOLD))
+            for a_idx in loadout.swap_out_army:
+                sq = pool_by_army.get(a_idx)
+                slot_lbl = _ROSTER_CODES[a_idx] if 0 <= a_idx < len(_ROSTER_CODES) else f"A{a_idx + 1}"
+                name_txt = f"{sq.display_name} \u00d7{sq.count:,}" if sq is not None else "Army squad"
+                rows_list.append(("- OUT", f"{slot_lbl} {name_txt}", _SWAP_AMBER))
+            if rows_list:
+                extra_rows = rows_list
+
+        sub_line = (
+            f"Power {loadout.selected_power:,}{siege_txt}"
+            if extra_rows
+            else f"Power {loadout.selected_power:,}{siege_txt}  \u2022  {action_txt}"
+        )
         self._draw_top_hud(
             c, scale, title_line, sub_line, accent,
             saved_txt=save_txt.lstrip(" \u2022"), hk_hide=hk_hide,
+            extra_rows=extra_rows,
+            max_w_px=left_avail_w if extra_rows else None,
         )
         self._discard_unused_stashed_glow_cards()
 
@@ -2156,16 +2267,25 @@ class BattlefieldOverlay:
                     fill=t.muted, font=("Segoe UI", max(6, int(round(7.0 * scale))), "bold"),
                 )
                 cur_y += max(15, int(round(17 * scale)))
-                row_h = max(24, int(round(26 * scale)))
-                for kind, payload in swaps:
+                compact_rows = len(swaps) > 10
+                row_h = max(20, int(round((22 if compact_rows else 26) * scale)))
+                row_gap = max(2, int(round((3 if compact_rows else 5) * scale)))
+                for idx, (kind, payload) in enumerate(swaps):
+                    rem = len(swaps) - idx
                     if cur_y + row_h > max_body_y:
+                        if rem > 0 and cur_y + 12 <= max_body_y + 4:
+                            hc.create_text(
+                                pad, cur_y + 4, anchor="w",
+                                text=f"+{rem} more swap{'s' if rem != 1 else ''}",
+                                fill=t.muted, font=("Segoe UI", max(7, int(round(7.4 * scale))), "bold"),
+                            )
                         break
                     draw_canvas_rounded_rect(hc, pad, cur_y, card_w - pad, cur_y + row_h, radius=6 * scale, fill=t.panel_2, outline=t.line, width=1)
                     is_take = kind == "TAKE"
                     p_col = _TAKE_GREEN if is_take else _SWAP_AMBER
                     p_txt = "+ TAKE" if is_take else "- OUT"
                     bw = max(44, int(round(48 * scale)))
-                    bh = max(15, int(round(16 * scale)))
+                    bh = max(14, int(round((14 if compact_rows else 16) * scale)))
                     py_c = cur_y + row_h * 0.5
                     draw_canvas_rounded_rect(
                         hc, pad + 6, py_c - bh * 0.5, pad + 6 + bw, py_c + bh * 0.5,
@@ -2185,7 +2305,7 @@ class BattlefieldOverlay:
                         )
                     else:
                         hc.create_text(tx_row, py_c, anchor="w", text=clean_payload, fill=t.text, font=("Segoe UI", max(7, int(round(8.0 * scale))), "bold"))
-                    cur_y += row_h + max(4, int(round(5 * scale)))
+                    cur_y += row_h + row_gap
             elif status_note and cur_y + 20 < max_body_y:
                 hc.create_text(
                     pad, cur_y, anchor="nw", text=status_note,
@@ -2505,7 +2625,8 @@ class BattlefieldOverlay:
         def_x, def_y, def_w, def_h = self._default_atlas_box(w, h, scale, row_est, active_scan)
         def_w = max(def_w, int(round(408 * scale)))
         # Exact body height: header + 2x2 KPI grid + footer (214) + optional Focus strip (42) + swaps/status note
-        need_h = 214 + (42 if focus_label else 0) + ((24 + len(swaps) * 32) if swaps else (32 if status_note else 0))
+        swap_row_step = 26 if len(swaps) > 10 else 32
+        need_h = 214 + (42 if focus_label else 0) + ((24 + len(swaps) * swap_row_step) if swaps else (32 if status_note else 0))
         def_h = max(def_h, int(round(need_h * scale)))
         card_x, card_y, card_w, card_h = self._resolve_hud_rect(
             "atlas_card", def_x, def_y, def_w, def_h, w, h, scale
