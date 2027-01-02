@@ -643,8 +643,17 @@ class BattleLogDialog(tk.Toplevel):
                 else:
                     _sync_bl_sb()
 
+        def _sync_bl_w(_e=None):
+            if self.canvas.winfo_exists() and self.inner.winfo_exists():
+                w = self.canvas.winfo_width()
+                if w > 1 and (w != self._bl_last_w or self.inner.winfo_width() != w):
+                    self._bl_last_w = w
+                    self.canvas.itemconfigure(self._inner_win, width=w)
+
         self.inner.bind("<Configure>", _sync_bl_sb)
+        self.inner.bind("<Map>", _sync_bl_w, add="+")
         self.canvas.bind("<Configure>", _on_bl_cfg)
+        self.canvas.bind("<Map>", _sync_bl_w, add="+")
         self.canvas.configure(yscrollcommand=self._sb.set)
         self.canvas.pack(side="left", fill="both", expand=True)
         self.bind("<MouseWheel>", lambda e: self._scroller.wheel(e, enabled=self._sb_packed))
@@ -1024,8 +1033,17 @@ class TroopPickerDialog(tk.Toplevel):
                 else:
                     _sync_tp_sb()
 
+        def _sync_tp_w(_e=None):
+            if self.canvas.winfo_exists() and self.inner.winfo_exists():
+                w = self.canvas.winfo_width()
+                if w > 1 and (w != self._tp_last_w or self.inner.winfo_width() != w):
+                    self._tp_last_w = w
+                    self.canvas.itemconfigure(self._win_id, width=w)
+
         self.inner.bind("<Configure>", _sync_tp_sb)
+        self.inner.bind("<Map>", _sync_tp_w, add="+")
         self.canvas.bind("<Configure>", _on_tp_cfg)
+        self.canvas.bind("<Map>", _sync_tp_w, add="+")
         self.canvas.configure(yscrollcommand=self._sb.set)
         self.canvas.pack(side="left", fill="both", expand=True)
 
@@ -1993,8 +2011,17 @@ class VaalBattlesApp:
                 else:
                     _sync_army_sb()
 
+        def _sync_army_w(_e=None):
+            if self.army_canvas.winfo_exists() and self.army_inner.winfo_exists():
+                w = self.army_canvas.winfo_width()
+                if w > 1 and (w != self._army_last_w or self.army_inner.winfo_width() != w):
+                    self._army_last_w = w
+                    self.army_canvas.itemconfigure(self._army_win, width=w)
+
         self.army_inner.bind("<Configure>", _sync_army_sb)
+        self.army_inner.bind("<Map>", _sync_army_w, add="+")
         self.army_canvas.bind("<Configure>", _on_army_cfg)
+        self.army_canvas.bind("<Map>", _sync_army_w, add="+")
         self.army_canvas.configure(yscrollcommand=asb.set)
         self.army_canvas.pack(side="left", fill="both", expand=True)
 
