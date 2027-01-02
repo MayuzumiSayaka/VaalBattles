@@ -108,8 +108,8 @@ APP_THEMES: dict[str, AppTheme] = {
         muted="#cbb592",
         accent="#e3bc68",
         accent_hi="#fff0c4",
-        primary="#966a22",
-        primary_hover="#b5832f",
+        primary="#7c5210",
+        primary_hover="#996719",
         primary_border="#f0cf82",
         primary_fg="#fffbf0",
         btn_hover="#4a3622",
@@ -142,8 +142,8 @@ APP_THEMES: dict[str, AppTheme] = {
         muted="#9db38a",
         accent="#93e03f",
         accent_hi="#d8ff96",
-        primary="#316318",
-        primary_hover="#438522",
+        primary="#245210",
+        primary_hover="#337018",
         primary_border="#8ee040",
         primary_fg="#f4fce8",
         btn_hover="#2e4124",
@@ -249,32 +249,96 @@ def apply_ttk_theme(widget: tk.Misc, theme: AppTheme) -> None:
         if style.theme_use() != "clam":
             style.theme_use("clam")
         for style_name in ("VaalBattles.Vertical.TScrollbar", "Vertical.TScrollbar"):
+            style.layout(
+                style_name,
+                [
+                    (
+                        "Vertical.Scrollbar.trough",
+                        {
+                            "sticky": "ns",
+                            "children": [
+                                ("Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"}),
+                            ],
+                        },
+                    )
+                ],
+            )
             style.configure(
                 style_name,
                 background=theme.panel_3,
                 troughcolor=theme.panel,
                 arrowcolor=theme.accent,
-                bordercolor=theme.panel,
-                lightcolor=theme.panel_3,
-                darkcolor=theme.panel_3,
+                bordercolor=theme.panel_border,
+                lightcolor=theme.panel_border,
+                darkcolor=theme.panel_border,
                 gripcount=0,
+                width=9,
                 relief="flat",
             )
             style.map(
                 style_name,
-                background=[("pressed", theme.accent_hi), ("active", theme.accent)],
-                arrowcolor=[("pressed", theme.panel), ("active", theme.accent_hi)],
+                background=[("pressed", theme.accent_hi), ("active", theme.panel_border)],
             )
     except Exception:
         pass
 
 
+def optimize_window_resize(window: tk.Misc) -> None:
+    """Clear Win32 CS_HREDRAW|CS_VREDRAW on Tk window classes so live resizing only paints exposed strips."""
+    if sys.platform != "win32":
+        return
+    try:
+        user32 = ctypes.windll.user32
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            get_cls = user32.GetClassLongPtrW
+            set_cls = user32.SetClassLongPtrW
+            get_cls.restype = ctypes.c_size_t
+            set_cls.restype = ctypes.c_size_t
+            get_cls.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            set_cls.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+        else:
+            get_cls = user32.GetClassLongW
+            set_cls = user32.SetClassLongW
+            get_cls.restype = ctypes.c_uint32
+            set_cls.restype = ctypes.c_uint32
+            get_cls.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            set_cls.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32]
+        hwnds: list[int] = []
+        try:
+            frame_id = window.wm_frame()
+            if frame_id:
+                hwnds.append(int(frame_id, 16))
+        except Exception:
+            pass
+        root_id = window.winfo_id()
+        if root_id:
+            hwnds.append(int(root_id))
+            parent_id = user32.GetParent(root_id)
+            if parent_id and parent_id not in hwnds:
+                hwnds.append(int(parent_id))
+        for child in window.winfo_children():
+            if child.winfo_exists():
+                cid = child.winfo_id()
+                if cid:
+                    hwnds.append(int(cid))
+                    break
+        gcl_style = -26
+        redraw_bits = 0x0003  # CS_VREDRAW | CS_HREDRAW
+        for hw in hwnds:
+            style = get_cls(hw, gcl_style)
+            if style & redraw_bits:
+                set_cls(hw, gcl_style, style & ~redraw_bits)
+    except Exception:
+        pass
+
+
 def apply_dark_titlebar(window: tk.Misc, theme: AppTheme):
-    """Apply Windows 11 dark titlebar + matching caption/border color (same as VaalAuras)."""
+    """Apply Windows 11 dark titlebar + matching caption/border color and fast Win32 resize flags."""
     if sys.platform != "win32":
         return
     try:
         window.update_idletasks()
+        optimize_window_resize(window)
         hwnd = ctypes.windll.user32.GetParent(window.winfo_id()) or window.winfo_id()
         dwmapi = ctypes.windll.dwmapi
         dark = ctypes.c_int(1)
@@ -349,16 +413,21 @@ def render_header_backdrop(theme: AppTheme, width: int, height: int) -> Image.Im
         base.paste(chunk, (cursor, 0))
         cursor += chunk.width
         flip = not flip
-    # Subtle dark vignette for high-contrast typography
-    shade = Image.new("RGBA", (width, height), (0, 0, 0, 105))
+    # Smooth left-side dark scrim behind title/subtitle + general atmospheric vignette (1D row stretched vertically).
+    scrim_end = max(1, int(width * 0.44))
+    row_alpha = bytearray(width * 4)
+    for x in range(width):
+        a = int(round(178 - 72 * (x / float(scrim_end)))) if x < scrim_end else 106
+        row_alpha[x * 4 + 3] = a
+    shade_row = Image.frombytes("RGBA", (width, 1), bytes(row_alpha))
+    shade = shade_row.resize((width, height), Image.Resampling.NEAREST)
     return Image.alpha_composite(base, shade)
 
 
 def build_ornament_rail(parent: tk.Misc, theme: AppTheme, *, height: int = 6) -> tk.Widget:
-    """Create a themed embossed metal ornament rail (or clean accent rail for Modern)."""
+    """Create a themed embossed metal ornament rail (quiet 1px hairline for Modern)."""
     if not theme.ornament_atlas:
-        frame = tk.Frame(parent, bg=theme.rail_bar, height=max(3, height // 2))
-        return frame
+        return tk.Frame(parent, bg=theme.line, height=1)
 
     atlas = load_artwork(theme.ornament_atlas)
     if atlas is None:
@@ -371,15 +440,17 @@ def build_ornament_rail(parent: tk.Misc, theme: AppTheme, *, height: int = 6) ->
 
     def _redraw(event=None):
         w = max(1, event.width if event else canvas.winfo_width())
-        if w == state["w"]:
+        # Pre-render horizontally tiled metal rail wide once so resizing never re-runs PIL.
+        if w <= state["w"]:
             return
-        state["w"] = w
+        target_w = max(w, 2560)
+        state["w"] = target_w
         canvas.delete("all")
         tw = max(1, int(round(tile_src.width * height / max(1, tile_src.height))))
         tile = tile_src.resize((tw, height), Image.Resampling.LANCZOS)
-        strip = Image.new("RGBA", (w, height), hex_to_rgba(theme.rail_bar))
+        strip = Image.new("RGBA", (target_w, height), hex_to_rgba(theme.rail_bar))
         x = 0
-        while x < w:
+        while x < target_w:
             strip.paste(tile, (x, 0))
             x += tw
         photo = ImageTk.PhotoImage(strip, master=canvas)

@@ -13,7 +13,7 @@ from tempfile import NamedTemporaryFile
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, ttk
+from tkinter import filedialog, font as tkfont, ttk
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageTk
 
@@ -100,16 +100,98 @@ from vb_win32 import (
 )
 
 # Visual diagonal layout normalized coordinates inside the planner battlefield canvas (mirrors in-game PoE2,
-# zoomed out with symmetric top/bottom padding so EB1's badge has breathing room just like B4).
+# balanced zoom with roomy edge margins so EB1/B4/EB4 never clip, zero nodes overlap, and zero nameplates
+# cross the diagonal river x = 0.335 + 0.28 * y).
 _CANVAS_PLAYER_POS: tuple[tuple[float, float], ...] = (
-    (0.213, 0.316), (0.352, 0.469), (0.491, 0.621), (0.630, 0.774),  # F1..F4 along left bank of canal
-    (0.130, 0.401), (0.269, 0.554), (0.408, 0.706), (0.546, 0.850),  # B1..B4 behind F1..B4
+    (0.242, 0.190), (0.296, 0.380), (0.350, 0.570), (0.402, 0.758),  # F1..F4 cleanly left of river (>=14.4% margin)
+    (0.082, 0.258), (0.136, 0.446), (0.190, 0.634), (0.244, 0.816),  # B1..B4 behind F1..F4 with roomy bottom inset
 )
 _CANVAS_ENEMY_POS: tuple[tuple[float, float], ...] = (
-    (0.371, 0.206), (0.509, 0.359), (0.648, 0.511), (0.787, 0.664),  # EF1..EF4 along right bank of canal
-    (0.454, 0.130), (0.593, 0.274), (0.731, 0.426), (0.870, 0.579),  # EB1..EB4 behind EF1..EF4
+    (0.525, 0.228), (0.578, 0.416), (0.630, 0.604), (0.682, 0.790),  # EF1..EF4 clearly right of river (>=12.5% margin)
+    (0.692, 0.162), (0.744, 0.348), (0.796, 0.534), (0.848, 0.720),  # EB1..EB4 behind EF1..EF4 with roomy top/right inset
 )
 _ROSTER_CODES: tuple[str, ...] = ("I-1", "I-2", "I-3", "I-4", "II-1", "II-2", "II-3", "II-4")
+
+from vb_ui_kit import (
+    RoundedButton,
+    RoundedDropdown,
+    RoundedFrame,
+    RoundedPillLabel,
+    RoundedSlider,
+    SegmentedControl,
+    TearFreeCanvasScroller,
+    ThemeSwatchStrip,
+    ToggleRow,
+    draw_canvas_crosshair,
+    draw_canvas_rounded_rect,
+    fmt_win_pct,
+    freeze_redraw,
+    get_ui_corners,
+    is_rounded_ui,
+    make_keycap,
+    make_rounded_pill_label,
+    mix_hex,
+    refresh_ui_corners,
+    render_crosshair_icon,
+    render_vector_icon,
+    set_ui_corners,
+    ui_radius,
+)
+
+
+def _short_troop_label(name: str, limit: int = 16) -> str:
+    """Display clean troop names with zero ugly '...' truncation."""
+    if len(name) <= limit:
+        return name
+    for full, short in (
+        ("Azak Spearfighter", "Spearfighter"),
+        ("Azak Throatcutter", "Throatcutter"),
+        ("Azak Shaman", "Azak Shaman"),
+        ("Skeleton Spriggan", "Skel. Spriggan"),
+        ("Skeleton ", "Skel. "),
+        ("Cultist ", "Cult. "),
+        ("Faridun ", "Far. "),
+        ("Ezomyte ", "Ezo. "),
+        ("Twilight ", "Twil. "),
+        ("Ancestral ", "Anc. "),
+        ("Gemling ", "Gem. "),
+        ("Azak ", ""),
+    ):
+        if name == full or name.startswith(full):
+            cand = short if name == full else (short + name[len(full):])
+            if len(cand) <= limit:
+                return cand
+    parts = name.split()
+    if len(parts) >= 2 and len(parts[-1]) <= limit:
+        return parts[-1]
+    return name[:limit].rstrip()
+
+
+def _short_matchup_tag(note: str) -> str:
+    """Condense matchup notes cleanly so battlefield counter pills NEVER truncate with '...'."""
+    s = str(note or "").strip()
+    s = s.replace("2.0x DMG vs ", "2× vs ").replace("4.0x DMG vs ", "4× vs ")
+    s = s.replace("Weak to ", "2× weak vs ")
+    # Strip trailing parentheticals or multi-word qualifiers like "Hedge Knight (x2)"
+    if "(" in s:
+        s = s.split("(", 1)[0].strip()
+    for full, abbr in (
+        ("Hedge Knight", "Knight"),
+        ("Ezomyte Cleaver", "Cleaver"),
+        ("Skeleton Spriggan", "Spriggan"),
+        ("Faridun Butcher", "Butcher"),
+        ("Cultist Archer", "Archer"),
+        ("Cultist Witch", "Witch"),
+        ("Azak Spearfighter", "Spearfighter"),
+        ("Azak Throatcutter", "Throatcutter"),
+        ("Azak Shaman", "Shaman"),
+    ):
+        s = s.replace(full, abbr)
+    # Remove any lingering ellipsis or extra second target after comma/slash
+    for sep in (",", "/"):
+        if sep in s and len(s) > 20:
+            s = s.split(sep, 1)[0].strip()
+    return s.rstrip(".… ")
 
 
 def _settings_path() -> Path:
@@ -171,6 +253,7 @@ def _load_settings() -> dict:
     defaults = {
         "settings_version": 2,
         "theme": DEFAULT_APP_THEME,
+        "ui_corners": "rounded",
         "objective": OBJECTIVE_PRESERVE,
         "allow_bench": True,
         "auto_siege": True,
@@ -199,6 +282,7 @@ def _load_settings() -> dict:
             defaults["settings_version"] = 2
     except Exception:
         pass
+    defaults["ui_corners"] = "square" if str(defaults.get("ui_corners", "rounded")).strip().lower() == "square" else "rounded"
     defaults["allow_bench"] = bool(defaults.get("allow_bench", True))
     defaults["auto_siege"] = bool(defaults.get("auto_siege", True))
     defaults["minimize_to_tray"] = bool(defaults.get("minimize_to_tray", False))
@@ -268,9 +352,11 @@ class HowToUseDialog(tk.Toplevel):
 
     def __init__(self, parent: tk.Misc, theme: AppTheme, hotkeys: dict[str, str]):
         super().__init__(parent)
+        self.withdraw()
         self.theme = theme
         hk_scan = hotkeys.get("scan", "F7")
         hk_ov = hotkeys.get("toggle_overlay", "F8")
+        hk_edit = hotkeys.get("edit_overlay", "F6")
         hk_win = hotkeys.get("show_window", "F9")
         hk_cat = format_catapult_keys_hint(hotkeys)
         hk_b1 = hotkeys.get("catapult_b1", "1")
@@ -281,124 +367,152 @@ class HowToUseDialog(tk.Toplevel):
         self.title("How to Use VaalBattles")
         self.configure(bg=theme.bg)
         self.transient(parent)
-        self.grab_set()
-        apply_dark_titlebar(self, theme)
 
         hdr = tk.Frame(self, bg=theme.panel, padx=16, pady=12)
         hdr.pack(fill="x")
+        title_row = tk.Frame(hdr, bg=theme.panel)
+        title_row.pack(fill="x")
+        tk.Label(title_row, text="●", bg=theme.panel, fg=theme.red, font=("Segoe UI", 9), padx=0, bd=0).pack(side="left", padx=(0, 6))
         tk.Label(
-            hdr, text=f"{theme.section_glyph}  HOW TO USE VAALBATTLES",
-            bg=theme.panel, fg=theme.accent_hi, font=(theme.title_font, 13, "bold"),
-        ).pack(anchor="w")
+            title_row, text="How to use VaalBattles",
+            bg=theme.panel, fg=theme.text, font=("Segoe UI", 14, "bold"), padx=0, bd=0,
+        ).pack(side="left")
         tk.Label(
             hdr, text="Four quick steps to pick your best troops and placements in Path of Exile 2.",
             bg=theme.panel, fg=theme.muted, font=("Segoe UI", 9),
         ).pack(anchor="w", pady=(2, 0))
-        build_ornament_rail(self, theme, height=4).pack(fill="x")
+        tk.Frame(self, bg=theme.line, height=1).pack(fill="x")
 
         # Pack footer first so the Got It button is always visible even on compact or high-DPI screens
-        ftr = tk.Frame(self, bg=theme.bg, padx=14, pady=10)
+        ftr = tk.Frame(self, bg=theme.panel, padx=14, pady=10)
         ftr.pack(side="bottom", fill="x")
-        styled_button(ftr, "Got It", self.destroy, theme, primary=True, padx=18, pady=5).pack(side="right")
+        RoundedButton(ftr, "Got It", self.destroy, theme, primary=True, padx=18, pady=5, outer_bg=theme.panel).pack(side="right")
 
-        body = tk.Frame(self, bg=theme.bg, padx=14, pady=8)
+        body = tk.Frame(self, bg=theme.bg, padx=14, pady=10)
         body.pack(fill="both", expand=True)
 
         steps = (
             (
                 "1",
-                f"Scan Your Reserves  [{hk_scan}]",
+                "Scan Your Reserves",
+                hk_scan,
                 "#3df58b",
-                f"Open your Reserves screen in Campaign or Endgame (works even with Inventory open) and press [{hk_scan}]. "
+                f"Open your Reserves screen in Campaign or Endgame (works even with Inventory open) and press {hk_scan}. "
                 "If your Reserves list has a scrollbar, scroll down and VaalBattles automatically merges and saves the rest of your troops. "
-                f"Press [{hk_scan}] again whenever you recruit or lose troops.",
+                f"Press {hk_scan} again whenever you recruit or lose troops.",
             ),
             (
                 "2",
-                f"Scan a Map or Mission  [{hk_scan}]",
+                "Scan a Map or Mission",
+                hk_scan,
                 "#6eb5ff",
-                f"Hover or click any mission or Atlas map to show the enemy troops, then press [{hk_scan}]. "
+                f"Hover or click any mission or Atlas map to show the enemy troops, then press {hk_scan}. "
                 "VaalBattles reads the enemies, Required Power, and Siege Weapon needs, then picks your strongest army.",
             ),
             (
                 "3",
                 "Swap Your Glowing Troops in Reserves",
-                "#3df58b",
+                "",
+                "#b388ff",
                 "Open Reserves again and swap your troops (hold Ctrl + Click in PoE2 to quick-move cards). "
                 "Green glowing cards in Reserves are the ones to take, red reverse-glowing cards in Your Army are the ones to swap out, "
                 "and completed slots flip to green \u2713 CORRECT automatically.",
             ),
             (
                 "4",
-                f"Place Your Army & Catapult on the Battlefield  [{hk_scan} / {hk_cat}]",
+                "Place Your Army & Catapult on the Battlefield",
+                f"{hk_scan} / {hk_cat}",
                 "#f5c249",
-                f"Enter the battle and press [{hk_scan}] before starting. VaalBattles shows where to place each squad, "
+                f"Enter the battle and press {hk_scan} before starting. VaalBattles shows where to place each squad, "
                 "marks the deadliest enemy to focus first, and lines up your Catapult with the Gate. "
-                "In case of VaalBattles not recognizing correctly where to place the Catapult, "
-                f"press [{hk_b1}], [{hk_b2}], [{hk_b3}] or [{hk_b4}] to move the Catapult to B1, B2, B3 or B4 anytime. "
+                f"In case of VaalBattles not recognizing correctly where to place the Catapult, press [{hk_b1}], [{hk_b2}], [{hk_b3}] or [{hk_b4}] to move it to B1, B2, B3 or B4 anytime. "
                 "Once the fight begins, the overlay switches to a live Win % tracker.",
             ),
         )
 
         wrap_w = 605
-        for num, title, accent, desc in steps:
-            card = tk.Frame(
-                body, bg=theme.panel, highlightthickness=1, highlightbackground=theme.panel_border,
-                padx=12, pady=8,
+        for num, title, kbd_hint, accent, desc in steps:
+            card = RoundedFrame(
+                body, bg=theme.panel, border=theme.panel_border, outer_bg=theme.bg,
+                radius=9, padx=12, pady=8,
             )
             card.pack(fill="x", pady=4)
 
             top = tk.Frame(card, bg=theme.panel)
             top.pack(fill="x")
-            tk.Label(
-                top, text=f" STEP {num} ", bg=theme.panel_3, fg=accent,
-                font=("Segoe UI", 8, "bold"), padx=6, pady=1,
+            make_rounded_pill_label(
+                top, f"STEP {num}",
+                bg=mix_hex(theme.panel, accent, 0.18), fg=accent, border=mix_hex(theme.panel, accent, 0.50),
+                outer_bg=theme.panel, font_size=7, bold=True, padx=7, pady=1, radius=5,
             ).pack(side="left")
             tk.Label(
-                top, text=f"  {title}", bg=theme.panel, fg=theme.text,
-                font=("Segoe UI", 10, "bold"),
-            ).pack(side="left")
+                top, text=title, bg=theme.panel, fg=theme.text,
+                font=("Segoe UI", 10, "bold"), padx=0, bd=0,
+            ).pack(side="left", padx=(8, 0))
+            if kbd_hint:
+                make_rounded_pill_label(
+                    top, kbd_hint,
+                    bg=theme.panel_3, fg=theme.accent_hi, border=theme.line,
+                    outer_bg=theme.panel, font_size=7, bold=True, padx=7, pady=1, radius=5,
+                ).pack(side="right")
 
             tk.Label(
                 card, text=desc, bg=theme.panel, fg=theme.muted,
                 font=("Segoe UI", 9), wraplength=wrap_w, justify="left", anchor="w",
             ).pack(fill="x", pady=(4, 0))
 
-        # Hotkeys & quick tips strip (wrapped so text never clips horizontally or vertically)
-        tips = tk.Frame(
-            body, bg=theme.panel_2, highlightthickness=1, highlightbackground=theme.line,
-            padx=12, pady=8,
+        # Hotkeys & quick tips strip (styled keycap chips + hanging-indent tips)
+        tips = RoundedFrame(
+            body, bg=theme.panel_2, border=theme.line, outer_bg=theme.bg,
+            radius=9, padx=12, pady=8,
         )
         tips.pack(fill="x", pady=(6, 0))
-        tk.Label(
-            tips,
-            text=(
-                f"Hotkeys:  [{hk_scan}] Smart Scan  |  [{hk_cat}] Catapult B1-B4  |  "
-                f"[{hk_ov}] Overlay  |  [{hk_win}] Focus Window"
-            ),
-            bg=theme.panel_2, fg=theme.accent_hi, font=("Segoe UI", 8, "bold"),
-            wraplength=wrap_w, justify="left", anchor="w",
-        ).pack(fill="x")
-        tk.Label(
-            tips,
-            text=(
-                "Tips:\n"
-                "  \u2022 Allow Benching: lets VaalBattles leave a fragile or costly squad out of the battle if sitting it out saves troops and still wins.\n"
-                "  \u2022 Monte Carlo: runs thousands of simulated fights with random blue and yellow enemy modifiers to estimate your real Win % and losses.\n"
-                "  \u2022 Click Keybinds in the top bar to change keys (keys PoE2 normally uses are blocked).\n"
-                "  \u2022 Use Minimize Losses to save gold and power, or Max Win Margin for close fights, and adjust the Simulations slider (10k to 1M)."
-            ),
-            bg=theme.panel_2, fg=theme.muted, font=("Segoe UI", 8),
-            wraplength=wrap_w, justify="left", anchor="w",
-        ).pack(fill="x", pady=(4, 0))
+        hk_bar = tk.Frame(tips, bg=theme.panel_2)
+        hk_bar.pack(fill="x", pady=(0, 6))
+        tk.Label(hk_bar, text="HOTKEYS", bg=theme.panel_2, fg=theme.muted, font=("Segoe UI", 7, "bold"), padx=0, bd=0).pack(side="left", padx=(0, 8))
+        for k_txt, k_lbl in (
+            (hk_scan, "Scan"),
+            (hk_cat, "Catapult"),
+            (hk_ov, "Overlay"),
+            (hk_edit, "Edit"),
+            (hk_win, "Window"),
+        ):
+            make_rounded_pill_label(
+                hk_bar, k_txt,
+                bg=theme.panel_3, fg=theme.text, border=theme.panel_border,
+                outer_bg=theme.panel_2, font_size=7, bold=True, padx=6, pady=1, radius=4,
+            ).pack(side="left", padx=(0, 4))
+            tk.Label(hk_bar, text=k_lbl, bg=theme.panel_2, fg=theme.muted, font=("Segoe UI", 8), padx=0, bd=0).pack(side="left", padx=(0, 10))
+
+        tk.Frame(tips, bg=theme.line, height=1).pack(fill="x", pady=(0, 6))
+        tip_items = (
+            "Allow Benching lets VaalBattles leave a fragile or costly squad out of the battle if sitting it out saves troops and still wins.",
+            "Monte Carlo runs thousands of simulated fights with random blue and yellow enemy modifiers to estimate your real Win % and losses.",
+            "Open Settings in the top bar to change themes and customize keybinds (keys PoE2 normally uses are protected).",
+            "Use Minimize losses to save gold and power, or Max win margin for close fights, and adjust the Simulations slider (10k to 1M).",
+        )
+        for tip_txt in tip_items:
+            trow = tk.Frame(tips, bg=theme.panel_2)
+            trow.pack(fill="x", pady=1)
+            tk.Label(trow, text="•", bg=theme.panel_2, fg=theme.accent, font=("Segoe UI", 8, "bold"), padx=0, bd=0).pack(side="left", anchor="n", padx=(2, 6))
+            tk.Label(
+                trow, text=tip_txt, bg=theme.panel_2, fg=theme.muted,
+                font=("Segoe UI", 8), wraplength=wrap_w - 22, justify="left", anchor="w", padx=0, bd=0,
+            ).pack(side="left", fill="x", expand=True)
 
         self.update_idletasks()
         win_w = max(668, self.winfo_reqwidth() + 12)
         req_h = max(560, self.winfo_reqheight() + 14)
         max_h = max(560, int(self.winfo_screenheight() * 0.90))
         final_h = min(req_h, max_h)
-        self.geometry(f"{win_w}x{final_h}")
+        px = parent.winfo_rootx() + max(0, (parent.winfo_width() - win_w) // 2)
+        py = parent.winfo_rooty() + max(0, (parent.winfo_height() - final_h) // 2)
+        self.geometry(f"{win_w}x{final_h}+{px}+{py}")
         self.minsize(min(win_w, 640), min(final_h, 620))
+        apply_dark_titlebar(self, theme)
+        self.deiconify()
+        self.lift()
+        self.grab_set()
         self.bind("<Escape>", lambda _e: self.destroy())
         self.bind("<Return>", lambda _e: self.destroy())
 
@@ -417,74 +531,132 @@ class BattleLogDialog(tk.Toplevel):
         on_clear_battles,
     ):
         super().__init__(parent)
+        self.withdraw()
         self.theme = theme
         self.session_log = session_log
         self._on_limit_change = on_limit_change
         self._on_save_log = on_save_log
         self._on_clear_battles = on_clear_battles
 
-        self.title("Battle Log & Diagnostics")
+        self.title("Battle Log & Logging")
         self.configure(bg=theme.bg)
         self.resizable(True, True)
         self.transient(parent)
+        self._crosshair_photo = ImageTk.PhotoImage(render_crosshair_icon(14, "#ff7b8f"), master=self)
         apply_ttk_theme(self, theme)
-        apply_dark_titlebar(self, theme)
 
         hdr = tk.Frame(self, bg=theme.panel, padx=16, pady=12)
         hdr.pack(fill="x")
         top_row = tk.Frame(hdr, bg=theme.panel)
         top_row.pack(fill="x")
+        tk.Label(top_row, text="●", bg=theme.panel, fg=theme.red, font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
         tk.Label(
-            top_row, text="\u25aa  BATTLE LOG", bg=theme.panel, fg=theme.accent_hi,
-            font=(theme.title_font, 13, "bold"),
+            top_row, text="Battle Log & Logging", bg=theme.panel, fg=theme.text,
+            font=("Segoe UI", 14, "bold"),
         ).pack(side="left")
 
         controls = tk.Frame(top_row, bg=theme.panel)
         controls.pack(side="right")
-        tk.Label(
-            controls, text="Keep last:", bg=theme.panel, fg=theme.muted, font=("Segoe UI", 8),
-        ).pack(side="left", padx=(0, 4))
-        self.limit_var = tk.IntVar(value=session_log.battle_limit)
-        limit_choices = list(range(MIN_BATTLE_LOG_LIMIT, MAX_BATTLE_LOG_LIMIT + 1))
-        lmenu = tk.OptionMenu(controls, self.limit_var, *limit_choices, command=self._handle_limit)
-        lmenu.configure(
-            bg=theme.panel_3, fg=theme.text, activebackground=theme.btn_hover, activeforeground=theme.text,
-            relief="flat", highlightthickness=1, highlightbackground=theme.btn_border, font=("Segoe UI", 8, "bold"),
-        )
-        lmenu["menu"].configure(bg=theme.panel_2, fg=theme.text)
-        lmenu.pack(side="left", padx=(0, 4))
-        tk.Label(
-            controls, text="battles (1-10)", bg=theme.panel, fg=theme.muted, font=("Segoe UI", 8),
-        ).pack(side="left", padx=(0, 10))
-        styled_button(
-            controls, "Save Session Log...", self._handle_save, theme, primary=True, padx=9, pady=3, font_size=8,
-        ).pack(side="left", padx=(0, 5))
-        styled_button(
-            controls, "Clear", self._handle_clear, theme, padx=8, pady=3, font_size=8,
+        self.limit_var = tk.StringVar(value=str(session_log.battle_limit))
+        limit_choices = tuple(str(n) for n in range(MIN_BATTLE_LOG_LIMIT, MAX_BATTLE_LOG_LIMIT + 1))
+        RoundedDropdown(
+            controls, self.limit_var, limit_choices, theme,
+            prefix="Keep last: ", command=self._handle_limit, outer_bg=theme.panel,
+        ).pack(side="left", padx=(0, 8))
+        RoundedButton(
+            controls, "Export session log", self._handle_save, theme,
+            primary=True, compact=True, padx=11, pady=4, font_size=8, outer_bg=theme.panel,
+        ).pack(side="left", padx=(0, 6))
+        RoundedButton(
+            controls, "Clear", self._handle_clear, theme,
+            compact=True, padx=10, pady=4, font_size=8, outer_bg=theme.panel,
+            bg_color=mix_hex(theme.panel, theme.red, 0.14),
+            border_color=mix_hex(theme.panel, theme.red, 0.55),
+            fg_color=theme.red,
         ).pack(side="left")
 
         self.sub_lbl = tk.Label(
             hdr, text="", bg=theme.panel, fg=theme.muted, font=("Segoe UI", 8), anchor="w", justify="left",
         )
         self.sub_lbl.pack(fill="x", pady=(6, 0))
-        tk.Frame(self, bg=theme.accent, height=2).pack(fill="x")
+        tk.Frame(self, bg=theme.line, height=1).pack(fill="x")
 
         wrap = tk.Frame(self, bg=theme.bg, padx=12, pady=10)
         wrap.pack(fill="both", expand=True)
         self.canvas = tk.Canvas(wrap, bg=theme.bg, highlightthickness=0, bd=0)
-        sb = ttk.Scrollbar(wrap, orient="vertical", style="VaalBattles.Vertical.TScrollbar", command=self.canvas.yview)
+        self._sb = ttk.Scrollbar(wrap, orient="vertical", style="VaalBattles.Vertical.TScrollbar", command=self.canvas.yview)
+        self._scroller = TearFreeCanvasScroller(self.canvas, self._sb, wheel_units=2)
+        self._sb_packed = False
+        self._bl_content_h = 0
+        self._bl_last_w = 0
+        self._bl_last_h = 0
         self.inner = tk.Frame(self.canvas, bg=theme.bg)
         self._inner_win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
-        self.inner.bind("<Configure>", lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
-        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(self._inner_win, width=e.width))
-        self.canvas.configure(yscrollcommand=sb.set)
+
+        def _toggle_bl_sb(view_h: int | None = None):
+            if not self.canvas.winfo_exists():
+                return
+            vh = self.canvas.winfo_height() if view_h is None else view_h
+            need = self._bl_content_h > max(10, vh + 2)
+            if need and not self._sb_packed:
+                self._sb.pack(side="right", fill="y")
+                self._sb_packed = True
+            elif not need and self._sb_packed:
+                self._sb.pack_forget()
+                self._sb_packed = False
+
+        def _sync_bl_sb(_e=None):
+            if not self.canvas.winfo_exists():
+                return
+            bbox = self.canvas.bbox("all")
+            if bbox:
+                self.canvas.configure(scrollregion=bbox)
+                self._bl_content_h = bbox[3] - bbox[1]
+                _toggle_bl_sb()
+
+        self._bl_resize_job = None
+
+        def _flush_bl_w():
+            self._bl_resize_job = None
+            if self.canvas.winfo_exists() and self._bl_last_w > 0:
+                self.canvas.itemconfigure(self._inner_win, width=self._bl_last_w)
+
+        def _on_bl_cfg(e):
+            if e.width != self._bl_last_w:
+                first = self._bl_last_w == 0
+                self._bl_last_w = e.width
+                if first or not self.canvas.winfo_viewable():
+                    self.canvas.itemconfigure(self._inner_win, width=e.width)
+                else:
+                    if self._bl_resize_job is not None:
+                        try:
+                            self.canvas.after_cancel(self._bl_resize_job)
+                        except tk.TclError:
+                            pass
+                    self._bl_resize_job = self.canvas.after(70, _flush_bl_w)
+            if e.height != self._bl_last_h:
+                self._bl_last_h = e.height
+                if self._bl_content_h > 0:
+                    _toggle_bl_sb(e.height)
+                else:
+                    _sync_bl_sb()
+
+        self.inner.bind("<Configure>", _sync_bl_sb)
+        self.canvas.bind("<Configure>", _on_bl_cfg)
+        self.canvas.configure(yscrollcommand=self._sb.set)
         self.canvas.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-        self.canvas.bind("<MouseWheel>", lambda e: self.canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
+        self.bind("<MouseWheel>", lambda e: self._scroller.wheel(e, enabled=self._sb_packed))
 
         self._render_battles()
-        self.geometry("760x600")
-        self.minsize(640, 460)
+        self.update_idletasks()
+        bw, bh = 780, 600
+        px = parent.winfo_rootx() + max(0, (parent.winfo_width() - bw) // 2)
+        py = parent.winfo_rooty() + max(0, (parent.winfo_height() - bh) // 2)
+        self.geometry(f"{bw}x{bh}+{px}+{py}")
+        self.minsize(660, 460)
+        apply_dark_titlebar(self, theme)
+        self.deiconify()
+        self.lift()
         self.bind("<Escape>", lambda _e: self.destroy())
 
     def _handle_limit(self, raw_val):
@@ -508,94 +680,172 @@ class BattleLogDialog(tk.Toplevel):
         battles = list(reversed(self.session_log.get_battles()))
         self.sub_lbl.configure(
             text=(
-                f"Showing {len(battles)} of up to {self.session_log.battle_limit} recent battles  |  "
-                f"{len(self.session_log.events)} app events recorded this session. "
-                "Use Save Session Log to export everything detected for troubleshooting."
+                f"Showing {len(battles)} of last {self.session_log.battle_limit} battles · "
+                f"{len(self.session_log.events)} session events recorded for logging"
             )
         )
         if not battles:
             tk.Label(
                 self.inner,
-                text="No battles logged yet.\nScan a Battlefield with [F7] to record predicted vs actual results here.",
+                text="No battles logged yet.\nScan a Battlefield with F7 to record predicted vs actual results here.",
                 bg=t.bg, fg=t.muted, font=("Segoe UI", 10), justify="center", pady=48,
             ).pack(fill="x")
             return
 
         for idx, b in enumerate(battles, start=1):
-            card = tk.Frame(self.inner, bg=t.panel, padx=12, pady=10, highlightthickness=1, highlightbackground=t.line)
-            card.pack(fill="x", pady=(0, 8))
+            card = RoundedFrame(
+                self.inner, bg=t.panel, border=t.line, outer_bg=t.bg,
+                radius=10, padx=14, pady=12,
+            )
+            card.pack(fill="x", pady=(0, 10))
 
             pred = b.get("predicted") or {}
             actual = b.get("actual") or {}
             ts = b.get("timestamp", "")
+            mission = str(b.get("mission_name") or "").strip()
             p_pwr = int(b.get("player_power", 0))
             e_pwr = int(b.get("enemy_power", 0))
             gate = b.get("gate_slot")
-            siege_txt = f"  |  Siege ({gate})" if b.get("siege") and gate else ("  |  Siege" if b.get("siege") else "")
+
             head = tk.Frame(card, bg=t.panel)
             head.pack(fill="x")
-            tk.Label(
-                head, text=f"#{idx}  {ts}  |  Power {p_pwr:,} vs {e_pwr:,}{siege_txt}",
-                bg=t.panel, fg=t.text, font=("Segoe UI", 9, "bold"),
-            ).pack(side="left")
+            tk.Label(head, text=f"#{idx}", bg=t.panel, fg=t.accent_hi, font=("Segoe UI", 9, "bold")).pack(side="left")
+            if mission:
+                tk.Label(head, text=f"  {mission}", bg=t.panel, fg=t.text, font=("Segoe UI", 9, "bold")).pack(side="left")
+            if ts:
+                tk.Label(head, text=f"  ·  {ts}", bg=t.panel, fg=t.muted, font=("Segoe UI", 8)).pack(side="left")
+            if b.get("siege"):
+                s_txt = f"Siege · {gate}" if gate else "Siege"
+                make_rounded_pill_label(
+                    head, s_txt,
+                    bg=mix_hex(t.panel, t.gold, 0.20), fg=t.gold, border=mix_hex(t.panel, t.gold, 0.55),
+                    outer_bg=t.panel, font_size=7, bold=True, padx=7, pady=1, capsule=True,
+                ).pack(side="left", padx=(8, 0))
 
             act_status = str(actual.get("status") or "not_tracked")
             act_loss = actual.get("player_loss_pct")
             if act_status == "victory":
-                badge_txt = f"ACTUAL: VICTORY ({act_loss:.1f}% lost)" if act_loss is not None else "ACTUAL: VICTORY"
+                badge_txt = f"VICTORY · {act_loss:.1f}% lost" if act_loss is not None else "VICTORY"
                 badge_fg = t.green if (act_loss is None or act_loss < 40.0) else t.gold
             elif act_status == "defeat":
-                badge_txt = f"ACTUAL: DEFEAT ({act_loss:.1f}% lost)" if act_loss is not None else "ACTUAL: DEFEAT"
+                badge_txt = f"DEFEAT · {act_loss:.1f}% lost" if act_loss is not None else "DEFEAT"
                 badge_fg = t.red
             elif act_status in ("fighting", "ended"):
-                badge_txt = f"ACTUAL: {act_status.upper()} ({act_loss:.1f}% lost)" if act_loss is not None else f"ACTUAL: {act_status.upper()}"
+                badge_txt = f"{act_status.upper()} · {act_loss:.1f}% lost" if act_loss is not None else act_status.upper()
                 badge_fg = t.gold
             else:
-                badge_txt = "LIVE OUTCOME NOT TRACKED"
+                badge_txt = "NOT TRACKED"
                 badge_fg = t.muted
-            tk.Label(head, text=badge_txt, bg=t.panel, fg=badge_fg, font=("Segoe UI", 8, "bold")).pack(side="right")
+            make_rounded_pill_label(
+                head, badge_txt,
+                bg=mix_hex(t.panel, badge_fg, 0.20), fg=badge_fg, border=mix_hex(t.panel, badge_fg, 0.55),
+                outer_bg=t.panel, font_size=7, bold=True, padx=9, pady=2, capsule=True,
+            ).pack(side="right")
 
             win_pct = float(pred.get("win_pct", 0.0))
+            win_str = fmt_win_pct(win_pct, is_fraction=False)
             l10 = int(pred.get("losses_p10", 0))
             l50 = int(pred.get("losses_p50", 0))
             l90 = int(pred.get("losses_p90", 0))
-            ploss_pct = float(pred.get("loss_pct", 0.0))
             focus = str(pred.get("focus_target") or "")
             sims = int(b.get("mc_simulations", 0))
-            pred_line = (
-                f"Predicted: {win_pct:.1f}% WIN ({sims:,} sims)  |  Losses: {l10:,}-{l90:,} (med {l50:,}, ~{ploss_pct:.0f}% pwr)"
-                + (f"  |  Focus: {focus}" if focus else "")
-            )
-            tk.Label(
-                card, text=pred_line, bg=t.panel, fg=t.accent_hi, font=("Segoe UI", 8), anchor="w", justify="left",
-            ).pack(fill="x", pady=(4, 2))
+            win_col = t.green if win_pct >= 95.0 else (t.gold if win_pct >= 70.0 else t.red)
 
-            p_list = ", ".join(f"{s['slot']} {s['troop']} x{s['count']}" for s in (b.get("player_grid") or ()))
-            e_list = ", ".join(f"{s['slot']} {s['troop']} x{s['count']}" for s in (b.get("enemy_grid") or ()))
-            tk.Label(
-                card, text=f"Your grid: {p_list or 'None'}", bg=t.panel, fg=t.muted, font=("Segoe UI", 8),
-                wraplength=690, justify="left", anchor="w",
-            ).pack(fill="x")
-            tk.Label(
-                card, text=f"Enemies:   {e_list or 'None'}", bg=t.panel, fg=t.muted, font=("Segoe UI", 8),
-                wraplength=690, justify="left", anchor="w",
-            ).pack(fill="x", pady=(1, 0))
+            # 3-column rounded KPI sub-card (matching vb_dialogs_after.png!)
+            kpi = RoundedFrame(
+                card, bg=t.panel_2, border=t.line, outer_bg=t.panel,
+                radius=8, padx=12, pady=8,
+            )
+            kpi.pack(fill="x", pady=(8, 8))
+            for c_idx in range(3):
+                kpi.columnconfigure(c_idx, weight=1)
+
+            c0 = tk.Frame(kpi, bg=t.panel_2)
+            c0.grid(row=0, column=0, sticky="w")
+            tk.Label(c0, text="POWER BALANCE", bg=t.panel_2, fg=t.muted, font=("Segoe UI", 7, "bold"), padx=0, bd=0).pack(anchor="w")
+            p_row = tk.Frame(c0, bg=t.panel_2)
+            p_row.pack(anchor="w", pady=(2, 0))
+            tk.Label(p_row, text=f"{p_pwr:,}", bg=t.panel_2, fg=t.text, font=("Segoe UI", 9, "bold"), padx=0, bd=0).pack(side="left", anchor="s")
+            tk.Label(p_row, text=" vs ", bg=t.panel_2, fg=t.muted, font=("Segoe UI", 8), padx=0, bd=0).pack(side="left", anchor="s")
+            tk.Label(p_row, text=f"{e_pwr:,}", bg=t.panel_2, fg=t.red, font=("Segoe UI", 9, "bold"), padx=0, bd=0).pack(side="left", anchor="s")
+            lost_p50 = pred.get("lost_power_p50")
+            if p_pwr > 0 and lost_p50 is not None:
+                surv_pwr = max(0, p_pwr - int(lost_p50))
+                tk.Label(p_row, text=f" → {surv_pwr:,} left", bg=t.panel_2, fg=t.green, font=("Segoe UI", 8, "bold"), padx=0, bd=0).pack(side="left", anchor="s")
+
+            c1 = tk.Frame(kpi, bg=t.panel_2)
+            c1.grid(row=0, column=1, sticky="w", padx=(12, 0))
+            tk.Label(c1, text=f"PREDICTED ({_format_sims_short(sims).upper()} SIMS)" if sims else "PREDICTED", bg=t.panel_2, fg=t.muted, font=("Segoe UI", 7, "bold"), padx=0, bd=0).pack(anchor="w")
+            pr_row = tk.Frame(c1, bg=t.panel_2)
+            pr_row.pack(anchor="w", pady=(2, 0))
+            tk.Label(pr_row, text=f"{win_str} win", bg=t.panel_2, fg=win_col, font=("Segoe UI", 9, "bold"), padx=0, bd=0).pack(side="left", anchor="s")
+            tk.Label(pr_row, text=f" · Est. {l10:,}-{l90:,} (med {l50:,})", bg=t.panel_2, fg=t.muted, font=("Segoe UI", 8), padx=0, bd=0).pack(side="left", anchor="s")
+
+            c2 = tk.Frame(kpi, bg=t.panel_2)
+            c2.grid(row=0, column=2, sticky="w", padx=(12, 0))
+            tk.Label(c2, text="FOCUS TARGET", bg=t.panel_2, fg=t.muted, font=("Segoe UI", 7, "bold"), padx=0, bd=0).pack(anchor="w")
+            f_row = tk.Frame(c2, bg=t.panel_2)
+            f_row.pack(anchor="w", pady=(2, 0))
+            if focus:
+                tk.Label(f_row, image=self._crosshair_photo, bg=t.panel_2, bd=0).pack(side="left", padx=(0, 4))
+                tk.Label(f_row, text=focus, bg=t.panel_2, fg="#ff859a", font=("Segoe UI", 8, "bold"), padx=0, bd=0).pack(side="left")
+            else:
+                tk.Label(f_row, text="None", bg=t.panel_2, fg=t.muted, font=("Segoe UI", 8), padx=0, bd=0).pack(side="left")
+
+            # Calm rounded unit pills: subtle neutral borders, color focused into slot prefix tags (gold vs coral)
+            for tag_lbl, grid_items, is_enemy in (
+                ("YOURS", b.get("player_grid") or (), False),
+                ("ENEMY", b.get("enemy_grid") or (), True),
+            ):
+                s_row = tk.Frame(card, bg=t.panel)
+                s_row.pack(fill="x", pady=(3, 2))
+                tk.Label(
+                    s_row, text=tag_lbl, bg=t.panel,
+                    fg=("#ff859a" if is_enemy else t.gold),
+                    font=("Segoe UI", 7, "bold"), width=7, anchor="w",
+                ).pack(side="left", anchor="n", pady=4)
+                pills_box = tk.Frame(s_row, bg=t.panel)
+                pills_box.pack(side="left", fill="x", expand=True)
+                line_f = tk.Frame(pills_box, bg=t.panel)
+                line_f.pack(fill="x", pady=(0, 4))
+                cur_w = 0
+                if not grid_items:
+                    tk.Label(line_f, text="None", bg=t.panel, fg=t.muted, font=("Segoe UI", 8)).pack(side="left")
+                pill_bg = mix_hex(t.panel_2, t.red, 0.06) if is_enemy else t.panel_2
+                pill_rim = t.line
+                slot_fg = "#ff859a" if is_enemy else t.gold
+                for s in grid_items:
+                    slot_p = str(s["slot"])
+                    body_p = f"{_short_troop_label(str(s['troop']), 16)} ×{s['count']}"
+                    ew = (len(slot_p) + len(body_p) + 1) * 6 + 22
+                    if cur_w > 0 and cur_w + ew > 610:
+                        line_f = tk.Frame(pills_box, bg=t.panel)
+                        line_f.pack(fill="x", pady=(0, 4))
+                        cur_w = 0
+                    make_rounded_pill_label(
+                        line_f, body_p,
+                        bg=pill_bg, fg=t.text,
+                        border=pill_rim, outer_bg=t.panel,
+                        font_size=7, bold=True, padx=7, pady=2, radius=5,
+                        prefix_text=slot_p, prefix_fg=slot_fg,
+                    ).pack(side="left", padx=(0, 5))
+                    cur_w += ew + 5
 
             tl = actual.get("timeline") or []
             if len(tl) >= 2:
                 first_t, last_t = tl[0], tl[-1]
                 tk.Label(
                     card,
-                    text=f"Live tracker ({actual.get('metric', 'power')}): You {first_t[1]:,} -> {last_t[1]:,}  |  Enemy {first_t[2]:,} -> {last_t[2]:,}  ({len(tl)} samples)",
+                    text=f"Live tracker ({actual.get('metric', 'power')}): You {first_t[1]:,} -> {last_t[1]:,} · Enemy {first_t[2]:,} -> {last_t[2]:,} ({len(tl)} samples)",
                     bg=t.panel, fg=t.text, font=("Segoe UI", 8), anchor="w",
-                ).pack(fill="x", pady=(3, 0))
+                ).pack(fill="x", pady=(4, 0))
 
             warns = b.get("warnings") or []
             if warns:
                 tk.Label(
-                    card, text="Warnings: " + " | ".join(str(w) for w in warns),
+                    card, text="Warnings: " + " · ".join(str(w) for w in warns),
                     bg=t.panel, fg=t.gold, font=("Segoe UI", 8), wraplength=690, justify="left", anchor="w",
-                ).pack(fill="x", pady=(3, 0))
+                ).pack(fill="x", pady=(4, 0))
 
 
 class TroopPickerDialog(tk.Toplevel):
@@ -612,6 +862,7 @@ class TroopPickerDialog(tk.Toplevel):
         on_confirm=None,
     ):
         super().__init__(parent)
+        self.withdraw()
         self.catalog = catalog
         self.theme = theme
         self.on_confirm = on_confirm
@@ -620,105 +871,219 @@ class TroopPickerDialog(tk.Toplevel):
 
         self.title(title)
         self.configure(bg=theme.bg)
-        self.geometry("560x580")
         self.transient(parent)
-        self.grab_set()
         apply_ttk_theme(self, theme)
-        apply_dark_titlebar(self, theme)
 
-        # Header & search bar
-        top = tk.Frame(self, bg=theme.panel, padx=12, pady=10)
+        # Clean search bar with magnifying glass + placeholder & crimson-active faction pills (matching vb_dialogs_after.png)
+        top = tk.Frame(self, bg=theme.panel, padx=14, pady=12)
         top.pack(fill="x")
-        tk.Label(
-            top, text=title, bg=theme.panel, fg=theme.accent_hi,
-            font=(theme.title_font, 12, "bold"),
-        ).pack(anchor="w")
 
-        ctrl = tk.Frame(top, bg=theme.panel)
-        ctrl.pack(fill="x", pady=(8, 0))
-        tk.Label(ctrl, text="Search:", bg=theme.panel, fg=theme.muted, font=("Segoe UI", 9)).pack(side="left")
+        search_box = RoundedFrame(
+            top, bg=theme.panel_2, border=theme.line, outer_bg=theme.panel,
+            radius=8, padx=10, pady=5,
+        )
+        search_box.pack(fill="x", pady=(0, 8))
+        self._search_ico = ImageTk.PhotoImage(render_vector_icon("search", 14, theme.muted), master=self)
+        tk.Label(search_box, image=self._search_ico, bg=theme.panel_2, bd=0).pack(side="left", padx=(0, 8))
         self.search_var = tk.StringVar()
+        self._placeholder = "Search troops, traits, or counters..."
+        self._showing_ph = True
         entry = tk.Entry(
-            ctrl, textvariable=self.search_var, bg=theme.panel_2, fg=theme.text,
-            insertbackground=theme.accent_hi, relief="flat", highlightthickness=1,
-            highlightbackground=theme.panel_border, font=("Segoe UI", 10),
+            search_box, textvariable=self.search_var, bg=theme.panel_2, fg=theme.muted,
+            insertbackground=theme.accent_hi, relief="flat", bd=0, highlightthickness=0, font=("Segoe UI", 10),
         )
-        entry.pack(side="left", fill="x", expand=True, padx=(6, 10), ipady=3)
-        entry.focus_set()
+        entry.insert(0, self._placeholder)
 
-        tk.Label(ctrl, text="Faction:", bg=theme.panel, fg=theme.muted, font=("Segoe UI", 9)).pack(side="left")
+        def _on_focus_in(_e):
+            if self._showing_ph:
+                self._showing_ph = False
+                entry.delete(0, "end")
+                entry.configure(fg=theme.text)
+
+        def _on_focus_out(_e):
+            if not entry.get().strip():
+                self._showing_ph = True
+                entry.configure(fg=theme.muted)
+                entry.insert(0, self._placeholder)
+
+        entry.bind("<FocusIn>", _on_focus_in)
+        entry.bind("<FocusOut>", _on_focus_out)
+        entry.pack(side="left", fill="x", expand=True)
+
         self.faction_var = tk.StringVar(value="All")
-        factions = ["All", "None", "Ezomyte", "Karui", "Maraketh", "Sanguar"]
-        fmenu = tk.OptionMenu(ctrl, self.faction_var, *factions, command=lambda _v: self._refresh_list())
-        fmenu.configure(
-            bg=theme.panel_3, fg=theme.text, activebackground=theme.btn_hover,
-            activeforeground=theme.text, relief="flat", highlightthickness=1,
-            highlightbackground=theme.btn_border, font=("Segoe UI", 9),
-        )
-        fmenu["menu"].configure(bg=theme.panel_2, fg=theme.text)
-        fmenu.pack(side="left", padx=(4, 0))
+        factions = (("All", "All"), ("Ezomyte", "Ezomyte"), ("Karui", "Karui"), ("Maraketh", "Maraketh"), ("Sanguar", "Sanguar"), ("None", "None"))
+        SegmentedControl(
+            top, self.faction_var, factions, theme,
+            command=self._refresh_list, compact=True, primary_active=True,
+            bg=theme.panel_2, outer_bg=theme.panel,
+        ).pack(fill="x")
+        tk.Frame(self, bg=theme.line, height=1).pack(fill="x")
 
-        # Count & action bar
-        bar = tk.Frame(self, bg=theme.panel_2, padx=12, pady=8)
-        bar.pack(fill="x")
-        tk.Label(bar, text="Count:", bg=theme.panel_2, fg=theme.text, font=("Segoe UI", 9, "bold")).pack(side="left")
+        # Sticky bottom confirmation bar with rounded [- | count | +] stepper & bold gold total power!
+        bar = tk.Frame(self, bg=theme.panel, padx=14, pady=10, highlightthickness=1, highlightbackground=theme.line)
+        bar.pack(side="bottom", fill="x")
+        tk.Label(bar, text="Count", bg=theme.panel, fg=theme.muted, font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 8))
         self.count_var = tk.StringVar(value=str(initial.count if initial else 20))
-        cnt_spin = tk.Spinbox(
-            bar, from_=1, to=9999, textvariable=self.count_var, width=7,
-            bg=theme.panel_3, fg=theme.accent_hi, buttonbackground=theme.panel_3,
-            insertbackground=theme.accent_hi, relief="flat", highlightthickness=1,
-            highlightbackground=theme.panel_border, font=("Segoe UI", 10, "bold"),
+        stepper = RoundedFrame(bar, bg=theme.panel_2, border=theme.panel_border, outer_bg=theme.panel, radius=7, padx=4, pady=2)
+        stepper.pack(side="left", padx=(0, 12))
+
+        def _step_count(delta: int):
+            try:
+                cur = int(self.count_var.get().strip())
+            except ValueError:
+                cur = 1
+            self.count_var.set(str(max(1, min(9999, cur + delta))))
+            self._update_total_pwr()
+
+        RoundedButton(stepper, "−", lambda: _step_count(-1), theme, ghost=True, compact=True, fg_color=theme.text, padx=6, pady=1, font_size=9, outer_bg=theme.panel_2).pack(side="left")
+        tk.Frame(stepper, bg=theme.line, width=1, height=18).pack(side="left", padx=2)
+        cnt_ent = tk.Entry(
+            stepper, textvariable=self.count_var, width=5, justify="center",
+            bg=theme.panel_2, fg=theme.text, insertbackground=theme.accent_hi,
+            relief="flat", bd=0, highlightthickness=0, font=("Segoe UI", 9, "bold"),
         )
-        cnt_spin.pack(side="left", padx=(6, 14))
+        cnt_ent.pack(side="left", padx=2)
+        tk.Frame(stepper, bg=theme.line, width=1, height=18).pack(side="left", padx=2)
+        RoundedButton(stepper, "+", lambda: _step_count(1), theme, ghost=True, compact=True, fg_color=theme.text, padx=6, pady=1, font_size=9, outer_bg=theme.panel_2).pack(side="left")
 
         self.sel_label = tk.Label(
-            bar, text=(initial.troop.name if initial else "Select a troop below"),
-            bg=theme.panel_2, fg=theme.accent_hi, font=("Segoe UI", 9, "bold"),
+            bar, text=(initial.troop.name if initial else "Select a troop"),
+            bg=theme.panel, fg=theme.text, font=("Segoe UI", 9, "bold"), anchor="w", padx=0, bd=0,
         )
-        self.sel_label.pack(side="left", fill="x", expand=True)
+        self.sel_label.pack(side="left")
+        self.total_pwr_lbl = tk.Label(
+            bar, text="", bg=theme.panel, fg=theme.gold, font=("Segoe UI", 9, "bold"), anchor="w", padx=0, bd=0,
+        )
+        self.total_pwr_lbl.pack(side="left")
+        self.count_var.trace_add("write", lambda *_: self._update_total_pwr())
+        self._update_total_pwr()
 
-        styled_button(bar, "Clear Slot", self._clear_slot, theme, padx=10, pady=4).pack(side="right", padx=(6, 0))
-        styled_button(bar, "Apply", self._apply, theme, primary=True, padx=14, pady=4).pack(side="right")
+        RoundedButton(bar, "Apply", self._apply, theme, primary=True, compact=True, padx=16, pady=5, outer_bg=theme.panel).pack(side="right")
+        RoundedButton(bar, "Clear slot", self._clear_slot, theme, compact=True, fg_color=theme.muted, padx=10, pady=5, outer_bg=theme.panel).pack(side="right", padx=(0, 8))
 
-        # Scrollable troop list
+        # Scrollable troop list with auto-hiding scrollbar
         list_wrap = tk.Frame(self, bg=theme.bg)
-        list_wrap.pack(fill="both", expand=True, padx=10, pady=8)
+        list_wrap.pack(fill="both", expand=True, padx=12, pady=8)
         self.canvas = tk.Canvas(list_wrap, bg=theme.bg, bd=0, highlightthickness=0)
-        sb = ttk.Scrollbar(list_wrap, orient="vertical", style="VaalBattles.Vertical.TScrollbar", command=self.canvas.yview)
+        self._sb = ttk.Scrollbar(list_wrap, orient="vertical", style="VaalBattles.Vertical.TScrollbar", command=self.canvas.yview)
+        self._scroller = TearFreeCanvasScroller(self.canvas, self._sb, wheel_units=2)
+        self._sb_packed = False
+        self._tp_content_h = 0
+        self._tp_last_w = 0
+        self._tp_last_h = 0
         self.inner = tk.Frame(self.canvas, bg=theme.bg)
-        self.inner.bind("<Configure>", lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
         self._win_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
-        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(self._win_id, width=e.width))
-        self.canvas.configure(yscrollcommand=sb.set)
+
+        def _toggle_tp_sb(view_h: int | None = None):
+            if not self.canvas.winfo_exists():
+                return
+            vh = self.canvas.winfo_height() if view_h is None else view_h
+            need = self._tp_content_h > max(10, vh + 2)
+            if need and not self._sb_packed:
+                self._sb.pack(side="right", fill="y")
+                self._sb_packed = True
+            elif not need and self._sb_packed:
+                self._sb.pack_forget()
+                self._sb_packed = False
+
+        def _sync_tp_sb(_e=None):
+            if not self.canvas.winfo_exists():
+                return
+            bbox = self.canvas.bbox("all")
+            if bbox:
+                self.canvas.configure(scrollregion=bbox)
+                self._tp_content_h = bbox[3] - bbox[1]
+                _toggle_tp_sb()
+
+        self._tp_resize_job = None
+
+        def _flush_tp_w():
+            self._tp_resize_job = None
+            if self.canvas.winfo_exists() and self._tp_last_w > 0:
+                self.canvas.itemconfigure(self._win_id, width=self._tp_last_w)
+
+        def _on_tp_cfg(e):
+            if e.width != self._tp_last_w:
+                first = self._tp_last_w == 0
+                self._tp_last_w = e.width
+                if first or not self.canvas.winfo_viewable():
+                    self.canvas.itemconfigure(self._win_id, width=e.width)
+                else:
+                    if self._tp_resize_job is not None:
+                        try:
+                            self.canvas.after_cancel(self._tp_resize_job)
+                        except tk.TclError:
+                            pass
+                    self._tp_resize_job = self.canvas.after(70, _flush_tp_w)
+            if e.height != self._tp_last_h:
+                self._tp_last_h = e.height
+                if self._tp_content_h > 0:
+                    _toggle_tp_sb(e.height)
+                else:
+                    _sync_tp_sb()
+
+        self.inner.bind("<Configure>", _sync_tp_sb)
+        self.canvas.bind("<Configure>", _on_tp_cfg)
+        self.canvas.configure(yscrollcommand=self._sb.set)
         self.canvas.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
 
-        self.canvas.bind("<Enter>", lambda _e: self.canvas.bind_all("<MouseWheel>", self._on_wheel))
-        self.canvas.bind("<Leave>", lambda _e: self.canvas.unbind_all("<MouseWheel>"))
+        self.bind("<MouseWheel>", self._on_wheel)
 
-        self.search_var.trace_add("write", lambda *_a: self._refresh_list())
+        self.search_var.trace_add("write", lambda *_a: self._refresh_list() if not getattr(self, "_showing_ph", False) else None)
         self.bind("<Return>", lambda _e: self._apply())
         self.bind("<Escape>", lambda _e: self.destroy())
         self._refresh_list()
+        self.update_idletasks()
+        pw, ph = 620, 610
+        px = parent.winfo_rootx() + max(0, (parent.winfo_width() - pw) // 2)
+        py = parent.winfo_rooty() + max(0, (parent.winfo_height() - ph) // 2)
+        self.geometry(f"{pw}x{ph}+{px}+{py}")
+        apply_dark_titlebar(self, theme)
+        self.deiconify()
+        self.lift()
+        self.grab_set()
+
+    def _update_total_pwr(self):
+        if not hasattr(self, "total_pwr_lbl") or not self.total_pwr_lbl.winfo_exists():
+            return
+        if self.selected_troop is None:
+            self.total_pwr_lbl.configure(text="")
+            return
+        try:
+            cnt = max(1, int(self.count_var.get().strip()))
+        except ValueError:
+            cnt = 1
+        self.total_pwr_lbl.configure(text=f" · {self.selected_troop.power * cnt:,} Pwr")
 
     def _on_wheel(self, event):
-        if self.canvas.winfo_exists():
-            self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        self._scroller.wheel(event, enabled=self._sb_packed)
 
     def _photo_for(self, troop: Troop) -> ImageTk.PhotoImage:
-        ph = self._photos.get(troop.portrait_small)
+        ph = self._photos.get(troop.portrait_medium)
         if ph is None:
-            im = load_portrait_pil(troop.portrait_small, medium=False, size=(40, 40))
-            ph = ImageTk.PhotoImage(im, master=self)
-            self._photos[troop.portrait_small] = ph
+            raw = load_portrait_pil(troop.portrait_medium, medium=True)
+            side = min(raw.size)
+            x0, y0 = (raw.width - side) // 2, (raw.height - side) // 2
+            im = raw.crop((x0, y0, x0 + side, y0 + side)).resize((40, 40), Image.Resampling.LANCZOS).convert("RGBA")
+            rad = ui_radius(7)
+            if rad > 0:
+                mask = Image.new("L", (40, 40), 0)
+                ImageDraw.Draw(mask).rounded_rectangle((0, 0, 39, 39), radius=rad, fill=255)
+                out = Image.new("RGBA", (40, 40), (0, 0, 0, 0))
+                out.paste(im, (0, 0), mask)
+            else:
+                out = im
+            ph = ImageTk.PhotoImage(out, master=self)
+            self._photos[troop.portrait_medium] = ph
         return ph
 
     def _refresh_list(self):
         for w in self.inner.winfo_children():
             w.destroy()
-        q = self.search_var.get().strip().lower()
+        q = "" if getattr(self, "_showing_ph", False) else self.search_var.get().strip().lower()
         fac = self.faction_var.get()
         t = self.theme
+        selected_card_ref = None
         for tr in self.catalog.troops:
             if fac != "All" and tr.faction != fac:
                 continue
@@ -727,40 +1092,92 @@ class TroopPickerDialog(tk.Toplevel):
             if q and q not in hay:
                 continue
             selected = self.selected_troop is not None and self.selected_troop.id == tr.id
-            row_bg = t.panel_3 if selected else t.panel
-            card = tk.Frame(
-                self.inner, bg=row_bg, highlightthickness=1,
-                highlightbackground=(t.accent if selected else t.line),
-                padx=8, pady=5, cursor="hand2",
+            row_bg = mix_hex(t.panel, t.primary, 0.22) if selected else t.panel
+            row_rim = mix_hex(t.line, t.primary_border, 0.55) if selected else t.line
+            card = RoundedFrame(
+                self.inner, bg=row_bg, border=row_rim, outer_bg=t.bg,
+                radius=9, border_w=1, padx=10, pady=7, cursor="hand2",
             )
-            card.pack(fill="x", pady=2)
+            card.pack(fill="x", pady=3)
+            if selected:
+                selected_card_ref = card
+                tk.Frame(card, bg=t.primary_hover, width=4).pack(side="left", fill="y", padx=(0, 8))
 
             img_lbl = tk.Label(card, image=self._photo_for(tr), bg=row_bg, cursor="hand2")
-            img_lbl.pack(side="left", padx=(0, 8))
+            img_lbl.pack(side="left", padx=(0, 10))
 
-            info = tk.Frame(card, bg=row_bg)
+            # Unified rounded 3-column stat pill (gold PWR, crisp white HP / DMG with commas)
+            stat_pill = RoundedFrame(
+                card, bg=t.panel_2, border=t.line, outer_bg=row_bg,
+                radius=7, padx=8, pady=3, cursor="hand2",
+            )
+            stat_pill.pack(side="right", padx=(10, 0))
+            stat_widgets = [stat_pill]
+            for s_idx, (st_lbl, st_val, st_fg) in enumerate((
+                ("PWR", f"{tr.power:,}", t.gold),
+                ("HP", f"{tr.life:,}", t.text),
+                ("DMG", f"{tr.damage:,}", t.text),
+            )):
+                if s_idx > 0:
+                    div = tk.Frame(stat_pill, bg=t.line, width=1, height=22)
+                    div.pack(side="left", padx=6)
+                    stat_widgets.append(div)
+                scol = tk.Frame(stat_pill, bg=t.panel_2, cursor="hand2")
+                scol.pack(side="left")
+                sl1 = tk.Label(scol, text=st_lbl, bg=t.panel_2, fg=t.muted, font=("Segoe UI", 6, "bold"), width=5, cursor="hand2")
+                sl1.pack()
+                sl2 = tk.Label(scol, text=st_val, bg=t.panel_2, fg=st_fg, font=("Segoe UI", 8, "bold"), width=6, cursor="hand2")
+                sl2.pack()
+                stat_widgets.extend((scol, sl1, sl2))
+
+            info = tk.Frame(card, bg=row_bg, cursor="hand2")
             info.pack(side="left", fill="x", expand=True)
-            top_line = f"{tr.name}   [{tr.role_label}]   P:{tr.power}  HP:{tr.life}  DMG:{tr.damage}"
-            l1 = tk.Label(info, text=top_line, bg=row_bg, fg=t.text, font=("Segoe UI", 9, "bold"), anchor="w")
-            l1.pack(fill="x")
-            sub = " \u2022 ".join(tr.short_traits()) or (f"Faction: {tr.faction}" if tr.faction != "None" else "Standard unit")
+            title_row = tk.Frame(info, bg=row_bg, cursor="hand2")
+            title_row.pack(fill="x")
+            l1 = tk.Label(title_row, text=tr.name, bg=row_bg, fg=t.text, font=("Segoe UI", 9, "bold"), anchor="w", cursor="hand2")
+            l1.pack(side="left")
+            role_pill = make_rounded_pill_label(
+                title_row, tr.role_label,
+                bg=t.panel_3, fg=t.text, border=t.panel_border, outer_bg=row_bg,
+                font_size=7, bold=True, padx=7, pady=1, radius=5,
+            )
+            role_pill.pack(side="left", padx=(6, 0))
+            sub = " · ".join(tr.short_traits()) or (f"Faction: {tr.faction}" if tr.faction != "None" else "Standard unit")
             if tr.resistances:
-                sub = f"{sub}  |  {', '.join(tr.resistances)}"
-            l2 = tk.Label(info, text=sub, bg=row_bg, fg=t.muted, font=("Segoe UI", 8), anchor="w")
-            l2.pack(fill="x")
+                sub = f"{sub} · {', '.join(tr.resistances)}"
+            l2 = tk.Label(info, text=sub, bg=row_bg, fg=t.muted, font=("Segoe UI", 8), anchor="w", cursor="hand2")
+            l2.pack(fill="x", pady=(2, 0))
 
             def _pick(_e=None, troop=tr):
                 self.selected_troop = troop
-                self.sel_label.configure(text=f"{troop.name} (P:{troop.power})")
+                self.sel_label.configure(text=troop.name)
+                self._update_total_pwr()
                 self._refresh_list()
 
             def _dbl(_e=None, troop=tr):
                 self.selected_troop = troop
                 self._apply()
 
-            for wdg in (card, img_lbl, info, l1, l2):
+            for wdg in (card, img_lbl, info, title_row, l1, role_pill, l2, *stat_widgets):
                 wdg.bind("<Button-1>", _pick)
                 wdg.bind("<Double-Button-1>", _dbl)
+
+        if selected_card_ref is not None:
+            def _scroll_selected_into_view(c_ref=selected_card_ref):
+                if not self.canvas.winfo_exists() or not c_ref.winfo_exists():
+                    return
+                self.canvas.update_idletasks()
+                bbox = self.canvas.bbox("all")
+                if not bbox:
+                    return
+                total_h = max(1, bbox[3] - bbox[1])
+                view_h = max(1, self.canvas.winfo_height())
+                if total_h <= view_h:
+                    return
+                y_pos = c_ref.winfo_y() - max(0, (view_h - c_ref.winfo_height()) // 3)
+                frac = max(0.0, min(1.0, y_pos / float(total_h)))
+                self.canvas.yview_moveto(frac)
+            self.after_idle(_scroll_selected_into_view)
 
     def _clear_slot(self):
         if self.on_confirm:
@@ -776,7 +1193,9 @@ class TroopPickerDialog(tk.Toplevel):
         except ValueError:
             cnt = 1
         if self.on_confirm:
-            self.on_confirm(Squad(troop=self.selected_troop, count=cnt))
+            init = getattr(self, "initial", None)
+            tier = init.tier if (init is not None and init.troop.id == self.selected_troop.id) else 0
+            self.on_confirm(Squad(troop=self.selected_troop, count=cnt, tier=tier))
         self.destroy()
 
 
@@ -788,6 +1207,7 @@ class VaalBattlesApp:
         self.catalog = load_catalog()
         self.scanner = BattlefieldScanner(self.catalog)
         self.settings = _load_settings()
+        set_ui_corners(self.settings.get("ui_corners", "rounded"))
         self.theme: AppTheme = get_theme(self.settings.get("theme"))
         self.overlay = BattlefieldOverlay(
             self.root,
@@ -869,8 +1289,10 @@ class VaalBattlesApp:
         self._ui_queue: queue.Queue = queue.Queue()
         self._canvas_photos: list[ImageTk.PhotoImage] = []
         self._roster_photos: list[ImageTk.PhotoImage] = []
-        self._circle_photo_cache: dict[tuple[str, int, str], ImageTk.PhotoImage] = {}
-        self._card_photo_cache: dict[tuple[str, int, int], ImageTk.PhotoImage] = {}
+        self._circle_photo_cache: dict[tuple, ImageTk.PhotoImage] = {}
+        self._card_photo_cache: dict[tuple, ImageTk.PhotoImage] = {}
+        self._hover_slot: tuple[str, int] | None = None
+        self._hover_ring_id: int | None = None
         self._header_photo: ImageTk.PhotoImage | None = None
         self._logo_photo: ImageTk.PhotoImage | None = None
         self._wordmark_photo: ImageTk.PhotoImage | None = None
@@ -884,7 +1306,10 @@ class VaalBattlesApp:
         self._keybind_buttons: dict[str, tk.Button] = {}
 
         # Tk variables
+        self.current_mission_name: str = ""
         self.theme_var = tk.StringVar(value=self.theme.name)
+        self.ui_corners_var = tk.StringVar(value=get_ui_corners())
+        self.view_mode_var = tk.StringVar(value="optimal")
         self.objective_var = tk.StringVar(value=self.settings.get("objective", OBJECTIVE_PRESERVE))
         self.allow_bench_var = tk.BooleanVar(value=bool(self.settings.get("allow_bench", True)))
         self.auto_siege_var = tk.BooleanVar(value=bool(self.settings.get("auto_siege", True)))
@@ -955,7 +1380,7 @@ class VaalBattlesApp:
 
         # Periodic loop for global hotkeys + foreground overlay auto-visibility
         self.root.protocol("WM_DELETE_WINDOW", self._request_close)
-        self.root.after(80, self._tick)
+        self._tick_job = self.root.after(80, self._tick)
 
     def _update_tray_tooltip(self):
         if self._tray is not None and self._tray.active:
@@ -1037,6 +1462,8 @@ class VaalBattlesApp:
                 self._win_icos = icons
             except Exception:
                 pass
+        if self._tray is not None and self._tray.active:
+            self._tray.set_icon(f"{ARTWORK_REL}/{self.theme.logo_file}")
         apply_window_taskbar_identity(
             self.root,
             app_id=APP_USER_MODEL_ID,
@@ -1053,11 +1480,28 @@ class VaalBattlesApp:
     def _build_ui(self):
         self._cancel_keybind_capture()
         self._settings_window = None
+        old_scroller = getattr(self, "_army_scroller", None)
+        if old_scroller is not None:
+            old_scroller.cancel()
         if self._eye_controller is not None:
             self._eye_controller.stop()
             self._eye_controller = None
+        for job_attr in ("_board_resize_job", "_army_resize_job"):
+            job = getattr(self, job_attr, None)
+            if job is not None:
+                setattr(self, job_attr, None)
+                try:
+                    self.root.after_cancel(job)
+                except tk.TclError:
+                    pass
+        keep_overlay = {
+            getattr(self.overlay, "win", None),
+            getattr(self.overlay, "_hud_win", None),
+            getattr(self.overlay, "_edit_bar", None),
+            *(getattr(c, "win", None) for c in getattr(self.overlay, "_edit_cards", {}).values()),
+        }
         for child in self.root.winfo_children():
-            if child is not self.overlay.win:
+            if child not in keep_overlay:
                 child.destroy()
 
         t = self.theme
@@ -1065,45 +1509,139 @@ class VaalBattlesApp:
         self._logo_master = load_artwork(t.logo_file)
         self._logo_item_id = None
 
-        # ── 1. Ornate VaalAuras-Style Header ─────────────────────────────────
-        header_h = 74
+        # 1. Clean Unboxed Header
+        header_h = 68
         self.header_canvas = tk.Canvas(self.root, height=header_h, bg=t.panel, bd=0, highlightthickness=0)
         self.header_canvas.pack(fill="x")
 
-        # Left brand & right action container layered cleanly inside header
         self.header_bar = tk.Frame(self.root, bg=t.panel)
-        self._header_state = {"w": 0}
+        self._header_state = {"w": 0, "art": None, "last_layout_w": 0, "recomp_job": None, "bg_item": None, "static_built": False}
+
+        # Direct backdrop-composited rounded/square header controls (zero opaque corner cutouts on every theme!)
+        self.scan_btn = RoundedButton(
+            self.header_canvas, "Scan live game", self.scan_live_game, t,
+            primary=True, icon="crosshair", kbd=self.hotkeys["scan"],
+            radius=8, padx=12, pady=5, font_size=9, outer_bg=t.bg,
+        )
+        self.overlay_btn = RoundedButton(
+            self.header_canvas, "Overlay", self.toggle_overlay, t,
+            dot_color=t.green if self.overlay.visible else t.muted,
+            kbd=self.hotkeys["toggle_overlay"],
+            radius=8, padx=11, pady=5, font_size=9, outer_bg=t.bg,
+        )
+        self._hdr_log_btn = RoundedButton(
+            self.header_canvas, "Battle log", self.show_battle_log, t,
+            icon="log", icon_color=t.muted, radius=8, padx=11, pady=5, font_size=9, outer_bg=t.bg,
+        )
+        self._hdr_guide_btn = RoundedButton(
+            self.header_canvas, "Guide", self.show_how_to_use, t,
+            icon="book", icon_color=t.muted, radius=8, padx=11, pady=5, font_size=9, outer_bg=t.bg,
+        )
+        self._hdr_settings_btn = RoundedButton(
+            self.header_canvas, "Settings", self.show_settings, t,
+            icon="settings", icon_color=t.muted, radius=8, padx=11, pady=5, font_size=9, outer_bg=t.bg,
+        )
+        hdr_btn_order = (
+            (self._hdr_settings_btn, 8),
+            (self._hdr_guide_btn, 8),
+            (self._hdr_log_btn, 18),
+            (self.overlay_btn, 8),
+            (self.scan_btn, 0),
+        )
+        hdr_win_items = [
+            (self.header_canvas.create_window(0, header_h // 2, window=btn, anchor="e"), btn, gap_after)
+            for btn, gap_after in hdr_btn_order
+        ]
+        hdr_div_line = self.header_canvas.create_line(0, 0, 0, 0, fill=t.panel_border, width=1)
+
+        def _recomposite_header_buttons():
+            self._header_state["recomp_job"] = None
+            bg_img = self._header_state.get("art")
+            if bg_img is None or not self.header_canvas.winfo_exists():
+                return
+            aw, ah = bg_img.size
+            if aw <= 1 or ah <= 1:
+                return
+            for win_id, btn, _ in hdr_win_items:
+                coords = self.header_canvas.coords(win_id)
+                if len(coords) < 2:
+                    continue
+                rx = coords[0]
+                bw = max(int(btn["width"]), btn.winfo_reqwidth())
+                bh = max(int(btn["height"]), btn.winfo_reqheight())
+                cx0 = max(0, min(aw - 1, int(rx - bw)))
+                cy0 = max(0, min(ah - 1, (header_h - bh) // 2))
+                cx1 = max(cx0 + 1, min(aw, cx0 + bw))
+                cy1 = max(cy0 + 1, min(ah, cy0 + bh))
+                btn.set_backdrop_crop(bg_img.crop((cx0, cy0, cx1, cy1)))
+
+        def _schedule_header_recomp():
+            prev = self._header_state.get("recomp_job")
+            if prev is not None:
+                try:
+                    self.header_canvas.after_cancel(prev)
+                except tk.TclError:
+                    pass
+            self._header_state["recomp_job"] = self.header_canvas.after(65, _recomposite_header_buttons)
+
+        def _layout_header_buttons(w: int, *, immediate_recomposite: bool = True):
+            cursor_x = max(18, w - 14)
+            for win_id, btn, gap_after in hdr_win_items:
+                bw = max(int(btn["width"]), btn.winfo_reqwidth())
+                self.header_canvas.coords(win_id, cursor_x, header_h // 2)
+                if btn is self._hdr_log_btn:
+                    div_x = cursor_x - bw - 9
+                    self.header_canvas.coords(hdr_div_line, div_x, header_h // 2 - 11, div_x, header_h // 2 + 11)
+                    self.header_canvas.tag_raise(hdr_div_line)
+                cursor_x -= bw + gap_after
+            if immediate_recomposite or not self.header_canvas.winfo_viewable():
+                _recomposite_header_buttons()
+            else:
+                _schedule_header_recomp()
+
+        self._recomposite_header_buttons = _recomposite_header_buttons
 
         def _redraw_header(event=None):
             w = max(1, event.width if event else self.header_canvas.winfo_width())
-            if w == self._header_state["w"]:
-                return
-            self._header_state["w"] = w
-            self.header_canvas.delete("all")
-            bg_img = render_header_backdrop(t, w, header_h)
-            self._header_photo = ImageTk.PhotoImage(bg_img, master=self.root)
-            self.header_canvas.create_image(0, 0, image=self._header_photo, anchor="nw")
-
-            x_text = 18
-            if self._logo_master is not None:
-                emblem = self._logo_master.resize((54, 54), Image.Resampling.LANCZOS)
-                self._logo_photo = ImageTk.PhotoImage(emblem, master=self.root)
-                self._logo_item_id = self.header_canvas.create_image(38, header_h // 2, image=self._logo_photo)
-                x_text = 74
-
-            wm = render_uniform_wordmark(t.wordmark_file, target_letter_h=28)
-            if wm is not None:
-                self._wordmark_photo = ImageTk.PhotoImage(wm, master=self.root)
-                self.header_canvas.create_image(x_text, 25, anchor="w", image=self._wordmark_photo)
-            else:
+            first_paint = self._header_state["w"] == 0
+            # Pre-render header art wide enough for 1440p/4K once so resizing never re-runs PIL.
+            if w > self._header_state["w"]:
+                target_w = max(w, 2560)
+                self._header_state["w"] = target_w
+                bg_img = render_header_backdrop(t, target_w, header_h)
+                self._header_state["art"] = bg_img
+                self._header_photo = ImageTk.PhotoImage(bg_img, master=self.root)
+                bg_id = self._header_state.get("bg_item")
+                if bg_id is None:
+                    bg_id = self.header_canvas.create_image(0, 0, image=self._header_photo, anchor="nw", tags=("hdr_art",))
+                    self._header_state["bg_item"] = bg_id
+                else:
+                    self.header_canvas.itemconfigure(bg_id, image=self._header_photo)
+                self.header_canvas.tag_lower(bg_id)
+            if not self._header_state["static_built"]:
+                self._header_state["static_built"] = True
+                x_text = 18
+                if self._logo_master is not None:
+                    emblem = self._logo_master.resize((48, 48), Image.Resampling.LANCZOS)
+                    self._logo_photo = ImageTk.PhotoImage(emblem, master=self.root)
+                    self._logo_item_id = self.header_canvas.create_image(36, header_h // 2, image=self._logo_photo, tags=("hdr_art",))
+                    x_text = 68
+                wm = render_uniform_wordmark(t.wordmark_file, target_letter_h=24)
+                if wm is not None:
+                    self._wordmark_photo = ImageTk.PhotoImage(wm, master=self.root)
+                    self.header_canvas.create_image(x_text, 24, anchor="w", image=self._wordmark_photo, tags=("hdr_art",))
+                else:
+                    self.header_canvas.create_text(
+                        x_text, 24, anchor="w", text="VAALBATTLES",
+                        fill=t.accent_hi, font=(t.title_font, 20, "bold"), tags=("hdr_art",),
+                    )
                 self.header_canvas.create_text(
-                    x_text, 25, anchor="w", text="VAALBATTLES",
-                    fill=t.accent_hi, font=(t.title_font, 22, "bold"),
+                    x_text + 1, 51, anchor="w", text="Conquerors of Wraeclast Battle Solver",
+                    fill=t.muted, font=("Segoe UI", 8), tags=("hdr_art",),
                 )
-            self.header_canvas.create_text(
-                x_text + 2, 57, anchor="w", text="Conquerors of Wraeclast Battle Solver",
-                fill=t.muted, font=("Segoe UI", 9),
-            )
+            if w != self._header_state["last_layout_w"] or first_paint:
+                self._header_state["last_layout_w"] = w
+                _layout_header_buttons(w, immediate_recomposite=first_paint)
 
         self.header_canvas.bind("<Configure>", _redraw_header)
         if self._logo_master is not None:
@@ -1114,44 +1652,14 @@ class VaalBattlesApp:
             )
             self._eye_controller.start()
 
-        # Action toolbar overlaid cleanly on right of header via place()
-        hdr_actions = tk.Frame(self.header_canvas, bg=t.panel, padx=8, pady=6, highlightthickness=1, highlightbackground=t.panel_border)
-        hdr_actions.place(relx=1.0, rely=0.5, anchor="e", x=-14)
+        build_ornament_rail(self.root, t, height=4).pack(fill="x")
 
-        self.scan_btn = styled_button(
-            hdr_actions, f"Scan Live Game [{self.hotkeys['scan']}]", self.scan_live_game, t,
-            primary=True, padx=10, pady=5, font_size=9,
+        # 2. Unified Rounded Command & Hero Verdict Deck (matching vaalbattles_after.png)
+        ctrl_strip = RoundedFrame(
+            self.root, bg=t.panel, border=t.panel_border, outer_bg=t.bg,
+            radius=10, padx=14, pady=10,
         )
-        self.scan_btn.pack(side="left", padx=(0, 5))
-        self.overlay_btn = styled_button(
-            hdr_actions, f"Overlay: OFF [{self.hotkeys['toggle_overlay']}]", self.toggle_overlay, t, padx=8, pady=5,
-        )
-        self.overlay_btn.pack(side="left", padx=(0, 5))
-        styled_button(
-            hdr_actions, "Battle Log", self.show_battle_log, t, padx=8, pady=5,
-        ).pack(side="left", padx=(0, 5))
-        styled_button(
-            hdr_actions, "How to Use", self.show_how_to_use, t, padx=8, pady=5,
-        ).pack(side="left", padx=(0, 5))
-        styled_button(
-            hdr_actions, "Settings", self.show_settings, t, padx=8, pady=5,
-        ).pack(side="left", padx=(0, 8))
-
-        tk.Label(hdr_actions, text="Theme:", bg=t.panel, fg=t.muted, font=("Segoe UI", 8)).pack(side="left")
-        tmenu = tk.OptionMenu(hdr_actions, self.theme_var, *APP_THEME_NAMES, command=self._on_theme_change)
-        tmenu.configure(
-            bg=t.panel_3, fg=t.text, activebackground=t.btn_hover, activeforeground=t.text,
-            relief="flat", highlightthickness=1, highlightbackground=t.btn_border, font=("Segoe UI", 8),
-        )
-        tmenu["menu"].configure(bg=t.panel_2, fg=t.text)
-        tmenu.pack(side="left", padx=(4, 0))
-
-        # Embossed Vaal ornament rail
-        build_ornament_rail(self.root, t, height=6).pack(fill="x")
-
-        # ── 2. Solver Controls & Outcome Summary Strip ───────────────────────
-        ctrl_strip = tk.Frame(self.root, bg=t.panel, padx=14, pady=7, highlightthickness=1, highlightbackground=t.line)
-        ctrl_strip.pack(fill="x", padx=10, pady=(8, 6))
+        ctrl_strip.pack(fill="x", padx=12, pady=(8, 8))
 
         ctrl_row1 = tk.Frame(ctrl_strip, bg=t.panel)
         ctrl_row1.pack(fill="x")
@@ -1159,196 +1667,379 @@ class VaalBattlesApp:
         left_ctrl = tk.Frame(ctrl_row1, bg=t.panel)
         left_ctrl.pack(side="left")
 
-        tk.Label(left_ctrl, text="Goal:", bg=t.panel, fg=t.muted, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
-        self.btn_preserve = styled_button(
-            left_ctrl, "Minimize Losses", lambda: self._set_objective(OBJECTIVE_PRESERVE), t,
-            primary=(self.objective_var.get() == OBJECTIVE_PRESERVE), padx=10, pady=3, font_size=8,
+        tk.Label(left_ctrl, text="Goal", bg=t.panel, fg=t.muted, font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 6))
+        self._goal_seg = SegmentedControl(
+            left_ctrl,
+            self.objective_var,
+            ((OBJECTIVE_PRESERVE, "Minimize losses"), (OBJECTIVE_MAX_WIN, "Max win margin")),
+            t,
+            command=lambda: self._set_objective(self.objective_var.get()),
+            compact=True,
+            equal_width=False,
+            primary_active=True,
+            bg=t.panel_2,
+            outer_bg=t.panel,
         )
-        self.btn_preserve.pack(side="left", padx=(0, 4))
-        self.btn_maxwin = styled_button(
-            left_ctrl, "Max Win Margin", lambda: self._set_objective(OBJECTIVE_MAX_WIN), t,
-            primary=(self.objective_var.get() == OBJECTIVE_MAX_WIN), padx=10, pady=3, font_size=8,
-        )
-        self.btn_maxwin.pack(side="left", padx=(0, 12))
+        self._goal_seg.pack(side="left", padx=(0, 14))
+        self.btn_preserve = self._goal_seg._buttons[OBJECTIVE_PRESERVE]
+        self.btn_maxwin = self._goal_seg._buttons[OBJECTIVE_MAX_WIN]
 
-        tk.Label(left_ctrl, text="Siege Gate:", bg=t.panel, fg=t.muted, font=("Segoe UI", 8, "bold")).pack(side="left")
-        gmenu = tk.OptionMenu(left_ctrl, self.siege_slot_var, "Auto", "B1", "B2", "B3", "B4", command=lambda _v: self._on_siege_slot_change())
-        gmenu.configure(
-            bg=t.panel_3, fg="#f5c249", activebackground=t.panel_2, activeforeground="#f5c249",
-            highlightthickness=1, highlightbackground=t.btn_border, bd=0, padx=6, pady=2, font=("Segoe UI", 8, "bold"),
-        )
-        gmenu["menu"].configure(bg=t.panel_2, fg=t.text)
-        gmenu.pack(side="left", padx=(4, 10))
+        tk.Label(left_ctrl, text="Siege gate", bg=t.panel, fg=t.muted, font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 6))
+        RoundedDropdown(
+            left_ctrl, self.siege_slot_var, ("Auto", "B1", "B2", "B3", "B4"), t,
+            command=lambda _v: self._on_siege_slot_change(), fg=t.gold, bg=t.panel_2, outer_bg=t.panel,
+        ).pack(side="left", padx=(0, 14))
 
-        self.btn_view_toggle = styled_button(
-            left_ctrl, "Viewing: Optimal", self._toggle_view_mode, t, padx=9, pady=3, font_size=8,
+        tk.Label(left_ctrl, text="View", bg=t.panel, fg=t.muted, font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 6))
+        self.view_mode_var.set(self.view_mode)
+        self._view_seg = SegmentedControl(
+            left_ctrl,
+            self.view_mode_var,
+            (("optimal", "Optimal"), ("current", "Current")),
+            t,
+            command=self._on_view_mode_seg,
+            compact=True,
+            equal_width=False,
+            bg=t.panel_2,
+            outer_bg=t.panel,
         )
-        self.btn_view_toggle.pack(side="left")
+        self._view_seg.pack(side="left")
+        self.btn_view_toggle = self._view_seg._buttons["optimal"]
 
-        # Right side of row 1: Simulations slider (10,000 -> 1,000,000)
+        # Right side of row 1: Custom smooth RoundedSlider + rounded tabular chip
         sim_box = tk.Frame(ctrl_row1, bg=t.panel)
         sim_box.pack(side="right")
-        self.sims_lbl = tk.Label(
-            sim_box,
-            text=f"Simulations: {self.mc_simulations_var.get():,}",
-            bg=t.panel, fg=t.accent_hi, font=("Segoe UI", 8, "bold"), width=20, anchor="e",
+        tk.Label(sim_box, text="Simulations", bg=t.panel, fg=t.muted, font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 8))
+        self.sims_scale = RoundedSlider(
+            sim_box, self.mc_slider_var, t,
+            from_=0.0, to=100.0, length=126,
+            command=self._on_sims_slide, on_release=self._on_sims_commit, bg=t.panel,
         )
-        self.sims_lbl.pack(side="left", padx=(0, 6))
-        self.sims_scale = tk.Scale(
-            sim_box,
-            from_=0.0, to=100.0, resolution=1.0, orient="horizontal", showvalue=False,
-            variable=self.mc_slider_var,
-            command=self._on_sims_slide,
-            length=150, sliderlength=14, width=10,
-            bg=t.panel, fg=t.accent_hi, troughcolor=t.panel_3,
-            activebackground=t.accent, highlightthickness=0, bd=0,
+        self.sims_scale.pack(side="left", padx=(0, 8))
+        self.sims_lbl = make_rounded_pill_label(
+            sim_box, f"{self.mc_simulations_var.get():,}",
+            bg=t.panel_2, fg=t.accent_hi, border=t.line, outer_bg=t.panel,
+            font_size=8, bold=True, padx=9, pady=3, radius=6,
         )
-        self.sims_scale.pack(side="left")
-        self.sims_scale.bind("<ButtonRelease-1>", self._on_sims_commit)
+        self.sims_lbl.pack(side="left")
 
-        # Row 2: Full-width outcome & Monte Carlo confidence strip
-        self.outcome_frame = tk.Frame(
-            ctrl_strip, bg=t.panel_2, padx=12, pady=4, highlightthickness=1, highlightbackground=t.panel_border
-        )
-        self.outcome_frame.pack(fill="x", pady=(6, 0))
-        self.outcome_verdict_lbl = tk.Label(
-            self.outcome_frame, text="READY", bg=t.panel_2, fg=t.accent_hi, font=("Segoe UI", 10, "bold"),
-        )
-        self.outcome_verdict_lbl.pack(side="left", padx=(0, 10))
-        self.outcome_stats_lbl = tk.Label(
-            self.outcome_frame, text="Click any slot or press F7 on Reserves, Atlas Map, or Battlefield",
-            bg=t.panel_2, fg=t.text, font=("Segoe UI", 9),
-        )
-        self.outcome_stats_lbl.pack(side="left")
+        # Center of row 1: compact hotkey hints (Catapult / Edit / Window) in the open gap
+        keys_slot = tk.Frame(ctrl_row1, bg=t.panel)
+        keys_slot.pack(side="left", fill="x", expand=True, padx=10)
+        self._ctrl_keys_frame = tk.Frame(keys_slot, bg=t.panel)
+        self._ctrl_keys_frame.pack(anchor="center")
 
-        # ── 3. Main Split: Visual Battlefield (Left) + Insights & Full Army/Reserves (Right) ─
+        # Row 2: Scannable Hero Verdict KPI Strip (matching vaalbattles_after.png!)
+        self.outcome_frame = RoundedFrame(
+            ctrl_strip, bg=t.panel_2, border=t.line, outer_bg=t.panel,
+            radius=8, padx=12, pady=8,
+        )
+        self.outcome_frame.pack(fill="x", pady=(8, 0))
+
+        self.outcome_verdict_lbl = make_rounded_pill_label(
+            self.outcome_frame, "READY",
+            bg=t.panel_3, fg=t.accent_hi, border=t.panel_border, outer_bg=t.panel_2,
+            font_size=9, bold=True, padx=10, pady=3, capsule=True, icon="check",
+        )
+        self.outcome_verdict_lbl.pack(side="left")
+        self._verdict_ci_lbl = tk.Label(self.outcome_frame, text="", bg=t.panel_2, fg=t.muted, font=("Segoe UI", 8), padx=0, bd=0)
+        self._verdict_ci_lbl.pack(side="left", padx=(6, 12))
+        tk.Frame(self.outcome_frame, bg=t.line, width=1, height=24).pack(side="left", padx=(0, 14))
+
+        # Power balance column: "2,062 Pwr" (left) and "vs 1,205" (right) aligned flush over 136px ratio bar
+        pwr_col = tk.Frame(self.outcome_frame, bg=t.panel_2)
+        pwr_col.pack(side="left", padx=(0, 18))
+        pwr_top = tk.Frame(pwr_col, bg=t.panel_2)
+        pwr_top.pack(fill="x")
+        self._pwr_ally_lbl = tk.Label(pwr_top, text="0 Pwr", bg=t.panel_2, fg=t.text, font=("Segoe UI", 8, "bold"), padx=0, bd=0)
+        self._pwr_ally_lbl.pack(side="left")
+        self._pwr_enemy_lbl = tk.Label(pwr_top, text="0", bg=t.panel_2, fg=t.red, font=("Segoe UI", 8, "bold"), padx=0, bd=0)
+        self._pwr_enemy_lbl.pack(side="right")
+        tk.Label(pwr_top, text="vs ", bg=t.panel_2, fg=t.muted, font=("Segoe UI", 8), padx=0, bd=0).pack(side="right")
+        self._power_bar_canvas = tk.Canvas(pwr_col, width=136, height=9, bg=t.panel_2, bd=0, highlightthickness=0)
+        self._power_bar_canvas.pack(fill="x", pady=(3, 0))
+
+        # Two-line micro-header KPI columns (EST. LOSSES | EXPECTED COST) with tight baseline-matched runs
+        loss_col = tk.Frame(self.outcome_frame, bg=t.panel_2)
+        loss_col.pack(side="left", padx=(0, 18))
+        tk.Label(loss_col, text="EST. LOSSES", bg=t.panel_2, fg=t.muted, font=("Segoe UI", 7, "bold"), padx=0, bd=0).pack(anchor="w")
+        loss_val_row = tk.Frame(loss_col, bg=t.panel_2)
+        loss_val_row.pack(anchor="w")
+        self._kpi_losses_lbl = tk.Label(loss_val_row, text="--", bg=t.panel_2, fg=t.text, font=("Segoe UI", 9, "bold"), padx=0, bd=0)
+        self._kpi_losses_lbl.pack(side="left", anchor="s")
+        self._kpi_losses_sub_lbl = tk.Label(loss_val_row, text="", bg=t.panel_2, fg=t.muted, font=("Segoe UI", 8), padx=0, bd=0)
+        self._kpi_losses_sub_lbl.pack(side="left", anchor="s")
+
+        cost_col = tk.Frame(self.outcome_frame, bg=t.panel_2)
+        cost_col.pack(side="left", padx=(0, 12))
+        tk.Label(cost_col, text="EXPECTED COST", bg=t.panel_2, fg=t.muted, font=("Segoe UI", 7, "bold"), padx=0, bd=0).pack(anchor="w")
+        cost_val_row = tk.Frame(cost_col, bg=t.panel_2)
+        cost_val_row.pack(anchor="w")
+        self._kpi_cost_lbl = tk.Label(cost_val_row, text="--", bg=t.panel_2, fg=t.text, font=("Segoe UI", 9, "bold"), padx=0, bd=0)
+        self._kpi_cost_lbl.pack(side="left", anchor="s")
+        self._kpi_cost_sub_lbl = tk.Label(cost_val_row, text="", bg=t.panel_2, fg=t.muted, font=("Segoe UI", 8), padx=0, bd=0)
+        self._kpi_cost_sub_lbl.pack(side="left", anchor="s")
+
+        self.outcome_stats_lbl = tk.Label(self.outcome_frame, text="", bg=t.panel_2, fg=t.muted, font=("Segoe UI", 8), anchor="w")
+
+        self.outcome_saved_lbl = make_rounded_pill_label(
+            self.outcome_frame, "",
+            bg=mix_hex(t.panel_2, t.green, 0.20), fg=t.green, border=mix_hex(t.panel_2, t.green, 0.55),
+            outer_bg=t.panel_2, font_size=8, bold=True, padx=10, pady=3, capsule=True, icon="trend_up",
+        )
+
+        # 3. Main Split: Visual Battlefield (Left) + Direct Priority Target & Army/Reserves (Right)
         main = tk.Frame(self.root, bg=t.bg)
-        main.pack(fill="both", expand=True, padx=10, pady=(0, 6))
+        main.pack(fill="both", expand=True, padx=12, pady=(0, 8))
         main.columnconfigure(0, weight=12)
         main.columnconfigure(1, weight=7)
         main.rowconfigure(0, weight=1)
 
-        # Left panel: Interactive Diagonal Battlefield Canvas
-        board_wrap = tk.Frame(main, bg=t.panel, highlightthickness=1, highlightbackground=t.panel_border)
-        board_wrap.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        # Left rounded panel: Interactive Diagonal Battlefield Canvas
+        board_wrap = RoundedFrame(
+            main, bg=t.panel, border=t.panel_border, outer_bg=t.bg,
+            radius=10, padx=10, pady=8,
+        )
+        board_wrap.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
 
-        board_hdr = tk.Frame(board_wrap, bg=t.panel_2, padx=10, pady=5)
-        board_hdr.pack(fill="x")
-        tk.Label(
-            board_hdr, text=f"{t.section_glyph}  BATTLEFIELD DEPLOYMENT MAP",
-            bg=t.panel_2, fg=t.accent_hi, font=(t.title_font, 10, "bold"),
-        ).pack(side="left")
-        tk.Label(
-            board_hdr, text="Click any Enemy or Player slot to edit  \u2022  Orange/Blue/Gold dashed lines = Active Allied Buffs",
-            bg=t.panel_2, fg=t.muted, font=("Segoe UI", 8),
-        ).pack(side="right")
+        board_hdr = tk.Frame(board_wrap, bg=t.panel)
+        board_hdr.pack(fill="x", pady=(0, 6))
+        tk.Label(board_hdr, text="●", bg=t.panel, fg=t.red, font=("Segoe UI", 8)).pack(side="left", padx=(0, 6))
+        self._board_title_lbl = tk.Label(
+            board_hdr, text="Battlefield deployment",
+            bg=t.panel, fg=t.text, font=("Segoe UI", 11, "bold"),
+        )
+        self._board_title_lbl.pack(side="left")
+        self._board_mission_lbl = tk.Label(
+            board_hdr, text="",
+            bg=t.panel, fg=t.muted, font=("Segoe UI", 10),
+        )
+        self._board_mission_lbl.pack(side="left")
 
-        self.board_canvas = tk.Canvas(board_wrap, bg="#141312", bd=0, highlightthickness=0, cursor="hand2")
-        self.board_canvas.pack(fill="both", expand=True)
-        self.board_canvas.bind("<Configure>", lambda _e: self._draw_battlefield())
+        leg = tk.Frame(board_hdr, bg=t.panel)
+        leg.pack(side="right")
+        for l_col, l_txt in (("#ff9c47", "Allied buff"), ("#56e391", "2× counter"), ("#ff4d6a", "Focus target")):
+            tk.Label(leg, text="●", bg=t.panel, fg=l_col, font=("Segoe UI", 7)).pack(side="left", padx=(10, 3))
+            tk.Label(leg, text=l_txt, bg=t.panel, fg=t.muted, font=("Segoe UI", 8)).pack(side="left")
+        tk.Frame(board_wrap, bg=t.line, height=1).pack(fill="x", pady=(0, 6))
+
+        # Clipping host keeps board_canvas pinned at (0,0) during live window resize so
+        # Tk's Canvas ConfigureNotify never triggers full battlefield redraws mid-drag.
+        self._board_host = tk.Frame(board_wrap, bg=t.ink, bd=0, highlightthickness=0)
+        self._board_host.pack(fill="both", expand=True)
+        self.board_canvas = tk.Canvas(self._board_host, bg=t.ink, bd=0, highlightthickness=0)
+        self.board_canvas.place(x=0, y=0, anchor="nw", width=200, height=200)
+        self._board_last_size = (0, 0)
+        self._board_applied_size = (0, 0)
+        self._board_resize_job = None
+
+        def _apply_board_viewport(bw: int, bh: int) -> None:
+            if not self.board_canvas.winfo_exists():
+                return
+            w_i, h_i = max(2, int(bw)), max(2, int(bh))
+            if self._board_applied_size != (w_i, h_i):
+                self._board_applied_size = (w_i, h_i)
+                self.board_canvas.place_configure(width=w_i, height=h_i)
+
+        self._apply_board_viewport = _apply_board_viewport
+
+        def _flush_board_resize():
+            self._board_resize_job = None
+            if not self._board_host.winfo_exists():
+                return
+            bw, bh = self._board_host.winfo_width(), self._board_host.winfo_height()
+            if bw >= 2 and bh >= 2:
+                _apply_board_viewport(bw, bh)
+                self._draw_battlefield()
+
+        def _on_board_host_cfg(event):
+            sz = (event.width, event.height)
+            if sz == self._board_last_size:
+                return
+            old_w, old_h = self._board_last_size
+            self._board_last_size = sz
+            if old_w <= 0 or old_h <= 0 or not self._board_host.winfo_viewable():
+                _apply_board_viewport(*sz)
+                self._draw_battlefield()
+                return
+            prev_job = self._board_resize_job
+            if prev_job is not None:
+                try:
+                    self._board_host.after_cancel(prev_job)
+                except tk.TclError:
+                    pass
+            self._board_resize_job = self._board_host.after(80, _flush_board_resize)
+
+        self._board_host.bind("<Configure>", _on_board_host_cfg)
         self.board_canvas.bind("<Button-1>", self._on_board_click)
+        self.board_canvas.bind("<Motion>", self._on_board_motion)
+        self.board_canvas.bind("<Leave>", self._on_board_leave)
 
-        # Right panel: Compact Battle Insights (top) + Full Scrollable Army & Reserves (bottom, expanding)
+        # Right panel: Direct non-nested Focus First card (top) + Army & Reserves (bottom)
         side = tk.Frame(main, bg=t.bg)
         side.grid(row=0, column=1, sticky="nsew")
         side.rowconfigure(0, weight=0)
         side.rowconfigure(1, weight=1)
         side.columnconfigure(0, weight=1)
 
-        # Top card: Battle Insights (Green Monte Carlo confirmation + Red Focus First + Reserve swap tip)
-        insights_card = tk.Frame(side, bg=t.panel, highlightthickness=1, highlightbackground=t.panel_border)
-        insights_card.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        self.guide_inner = tk.Frame(side, bg=t.bg)
+        self.guide_inner.grid(row=0, column=0, sticky="ew", pady=(0, 8))
 
-        ihdr = tk.Frame(insights_card, bg=t.panel_2, padx=10, pady=5)
-        ihdr.pack(fill="x")
-        tk.Label(
-            ihdr, text=f"{t.section_glyph}  BATTLE INSIGHTS",
-            bg=t.panel_2, fg=t.accent_hi, font=(t.title_font, 10, "bold"),
-        ).pack(side="left")
-
-        self.guide_inner = tk.Frame(insights_card, bg=t.panel, padx=8, pady=7)
-        self.guide_inner.pack(fill="x")
-
-        # Main expanding card: Your Full Detected Army & Reserves
-        roster_card = tk.Frame(side, bg=t.panel, highlightthickness=1, highlightbackground=t.panel_border)
+        roster_card = RoundedFrame(
+            side, bg=t.panel, border=t.panel_border, outer_bg=t.bg,
+            radius=10, padx=10, pady=8,
+        )
         roster_card.grid(row=1, column=0, sticky="nsew")
 
-        rhdr = tk.Frame(roster_card, bg=t.panel_2, padx=10, pady=5)
-        rhdr.pack(fill="x")
+        rhdr = tk.Frame(roster_card, bg=t.panel)
+        rhdr.pack(fill="x", pady=(0, 6))
+        tk.Label(rhdr, text="●", bg=t.panel, fg=t.red, font=("Segoe UI", 8)).pack(side="left", padx=(0, 6))
         tk.Label(
-            rhdr, text=f"{t.section_glyph}  YOUR ARMY & RESERVES",
-            bg=t.panel_2, fg=t.accent_hi, font=(t.title_font, 10, "bold"),
+            rhdr, text="Your army & reserves",
+            bg=t.panel, fg=t.text, font=("Segoe UI", 11, "bold"),
         ).pack(side="left")
-        self.roster_power_lbl = tk.Label(rhdr, text="Active: 0 Pwr", bg=t.panel_2, fg=t.gold, font=("Segoe UI", 8, "bold"))
-        self.roster_power_lbl.pack(side="right")
+        pwr_hdr = tk.Frame(rhdr, bg=t.panel)
+        pwr_hdr.pack(side="right")
+        self.roster_power_lbl = tk.Label(pwr_hdr, text="0 active", bg=t.panel, fg=t.gold, font=("Segoe UI", 8, "bold"), padx=0, bd=0)
+        self.roster_power_lbl.pack(side="left")
+        self.roster_total_lbl = tk.Label(pwr_hdr, text="", bg=t.panel, fg=t.muted, font=("Segoe UI", 8), padx=0, bd=0)
+        self.roster_total_lbl.pack(side="left")
+        tk.Frame(roster_card, bg=t.line, height=1).pack(fill="x", pady=(0, 6))
 
-        r_btns = tk.Frame(roster_card, bg=t.panel_3, padx=8, pady=5)
-        r_btns.pack(fill="x")
-        styled_button(r_btns, "Re-Solve Now", self.run_solver, t, primary=True, padx=10, pady=2, font_size=8).pack(side="left", padx=(0, 5))
-        self.btn_highlight_reserves = styled_button(
-            r_btns, "Highlight Reserves", self._preview_reserves_overlay, t, padx=8, pady=2, font_size=8,
+        r_btns = tk.Frame(roster_card, bg=t.panel)
+        r_btns.pack(fill="x", pady=(0, 6))
+        RoundedButton(r_btns, "Re-solve", self.run_solver, t, primary=True, compact=True, padx=11, pady=4, font_size=8, outer_bg=t.panel).pack(side="left", padx=(0, 6))
+        self.btn_highlight_reserves = RoundedButton(
+            r_btns, "Highlight reserves", self._preview_reserves_overlay, t,
+            compact=True, padx=9, pady=4, font_size=8, outer_bg=t.panel,
         )
-        self.btn_highlight_reserves.pack(side="left", padx=(0, 5))
-        styled_button(r_btns, "Sample Battle", lambda: self._load_sample_battle(solve_now=True), t, padx=8, pady=2, font_size=8).pack(side="left", padx=(0, 5))
-        styled_button(r_btns, "Clear All", self._clear_all, t, padx=8, pady=2, font_size=8).pack(side="right")
+        self.btn_highlight_reserves.pack(side="left", padx=(0, 6))
+        RoundedButton(
+            r_btns, "Sample", lambda: self._load_sample_battle(solve_now=True), t,
+            compact=True, padx=9, pady=4, font_size=8, outer_bg=t.panel,
+            bg_color=t.panel_2, border_color=t.line, fg_color=t.text,
+        ).pack(side="left", padx=(0, 4))
+        RoundedButton(
+            r_btns, "Clear", self._clear_all, t,
+            compact=True, padx=10, pady=4, font_size=8, outer_bg=t.panel,
+            bg_color=mix_hex(t.panel, t.red, 0.14), border_color=mix_hex(t.panel, t.red, 0.55), fg_color=t.red,
+        ).pack(side="right")
 
         army_body = tk.Frame(roster_card, bg=t.panel)
-        army_body.pack(fill="both", expand=True, padx=6, pady=(6, 6))
+        army_body.pack(fill="both", expand=True)
         self.army_canvas = tk.Canvas(army_body, bg=t.panel, bd=0, highlightthickness=0)
         asb = ttk.Scrollbar(army_body, orient="vertical", style="VaalBattles.Vertical.TScrollbar", command=self.army_canvas.yview)
+        self._army_sb = asb
+        self._army_scroller = TearFreeCanvasScroller(self.army_canvas, asb, wheel_units=2)
+        self._army_sb_packed = False
+        self._army_content_h = 0
+        self._army_last_w = 0
+        self._army_last_h = 0
         self.army_inner = tk.Frame(self.army_canvas, bg=t.panel)
-        self.army_inner.bind("<Configure>", lambda _e: self.army_canvas.configure(scrollregion=self.army_canvas.bbox("all")))
         self._army_win = self.army_canvas.create_window((0, 0), window=self.army_inner, anchor="nw")
-        self.army_canvas.bind("<Configure>", lambda e: self.army_canvas.itemconfigure(self._army_win, width=e.width))
-        self.army_canvas.configure(yscrollcommand=asb.set)
-        self.army_canvas.pack(side="left", fill="both", expand=True)
-        asb.pack(side="right", fill="y")
 
-        def _on_army_wheel(event):
+        def _toggle_army_sb(view_h: int | None = None):
+            if not self.army_canvas.winfo_exists():
+                return
+            vh = self.army_canvas.winfo_height() if view_h is None else view_h
+            need = self._army_content_h > max(10, vh + 2)
+            if need and not self._army_sb_packed:
+                asb.pack(side="right", fill="y")
+                self._army_sb_packed = True
+            elif not need and self._army_sb_packed:
+                asb.pack_forget()
+                self._army_sb_packed = False
+
+        def _sync_army_sb(_e=None):
             if not self.army_canvas.winfo_exists():
                 return
             bbox = self.army_canvas.bbox("all")
-            if not bbox or (bbox[3] - bbox[1]) <= self.army_canvas.winfo_height():
-                return
-            step = -1 if getattr(event, "delta", 0) > 0 else 1
-            self.army_canvas.yview_scroll(step * 2, "units")
+            if bbox:
+                self.army_canvas.configure(scrollregion=bbox)
+                self._army_content_h = bbox[3] - bbox[1]
+                _toggle_army_sb()
+
+        self._army_resize_job = None
+
+        def _flush_army_w():
+            self._army_resize_job = None
+            if self.army_canvas.winfo_exists() and self._army_last_w > 0:
+                self.army_canvas.itemconfigure(self._army_win, width=self._army_last_w)
+
+        def _on_army_cfg(e):
+            if e.width != self._army_last_w:
+                first = self._army_last_w == 0
+                self._army_last_w = e.width
+                if first or not self.army_canvas.winfo_viewable():
+                    self.army_canvas.itemconfigure(self._army_win, width=e.width)
+                else:
+                    if self._army_resize_job is not None:
+                        try:
+                            self.army_canvas.after_cancel(self._army_resize_job)
+                        except tk.TclError:
+                            pass
+                    self._army_resize_job = self.army_canvas.after(70, _flush_army_w)
+            if e.height != self._army_last_h:
+                self._army_last_h = e.height
+                if self._army_content_h > 0:
+                    _toggle_army_sb(e.height)
+                else:
+                    _sync_army_sb()
+
+        self.army_inner.bind("<Configure>", _sync_army_sb)
+        self.army_canvas.bind("<Configure>", _on_army_cfg)
+        self.army_canvas.configure(yscrollcommand=asb.set)
+        self.army_canvas.pack(side="left", fill="both", expand=True)
+
+        def _on_army_wheel(event):
+            self._army_scroller.wheel(event, enabled=self._army_sb_packed)
 
         self._on_army_wheel = _on_army_wheel
         self.army_canvas.bind("<Enter>", lambda _e: self.root.bind_all("<MouseWheel>", _on_army_wheel))
         self.army_canvas.bind("<Leave>", lambda _e: self.root.unbind_all("<MouseWheel>"))
 
-        # Active Army (top 4x2 grid) + Detected Reserves (full scrollable 4-col grid) inside army_inner
-        act_hdr = tk.Frame(self.army_inner, bg=t.panel, padx=2)
-        act_hdr.pack(fill="x", pady=(0, 3))
-        tk.Label(
-            act_hdr, text="ACTIVE BATTLE ARMY (8 SLOTS  \u2022  CLICK TO EDIT)",
+        act_hdr = tk.Frame(self.army_inner, bg=t.panel)
+        act_hdr.pack(fill="x", pady=(0, 5))
+        self._active_army_title_lbl = tk.Label(
+            act_hdr, text="ACTIVE ARMY (8)",
             bg=t.panel, fg=t.muted, font=("Segoe UI", 8, "bold"), anchor="w",
-        ).pack(side="left")
+        )
+        self._active_army_title_lbl.pack(side="left")
+        tk.Label(
+            act_hdr, text="Click slot to edit",
+            bg=t.panel, fg=mix_hex(t.muted, t.text, 0.32), font=("Segoe UI", 8, "bold"),
+            padx=0, bd=0,
+        ).pack(side="right")
 
         self.roster_grid_frame = tk.Frame(self.army_inner, bg=t.panel)
         self.roster_grid_frame.pack(fill="x", pady=(0, 8))
 
-        res_hdr = tk.Frame(self.army_inner, bg=t.panel_2, padx=8, pady=4, highlightthickness=1, highlightbackground=t.line)
-        res_hdr.pack(fill="x", padx=2, pady=(2, 4))
+        res_hdr = tk.Frame(self.army_inner, bg=t.panel)
+        res_hdr.pack(fill="x", pady=(2, 4))
         tk.Label(
             res_hdr, text="DETECTED RESERVES",
-            bg=t.panel_2, fg=t.accent_hi, font=("Segoe UI", 8, "bold"), anchor="w",
+            bg=t.panel, fg=t.muted, font=("Segoe UI", 7, "bold"), anchor="w",
         ).pack(side="left")
-        self.reserves_badge_lbl = tk.Label(
-            res_hdr, text="Not scanned (F7 on Reserves)",
-            bg=t.panel_2, fg=t.muted, font=("Segoe UI", 8, "bold"), anchor="e",
+        self.reserves_badge_lbl = make_rounded_pill_label(
+            res_hdr, f"Not scanned ({self.hotkeys['scan']})",
+            bg=t.panel_2, fg=t.muted, border=t.line, outer_bg=t.panel,
+            font_size=7, bold=True, padx=8, pady=1, capsule=True,
         )
         self.reserves_badge_lbl.pack(side="right")
 
         self.reserves_grid_frame = tk.Frame(self.army_inner, bg=t.panel)
         self.reserves_grid_frame.pack(fill="x", pady=(0, 4))
 
-        # ── 4. Bottom Status Bar ─────────────────────────────────────────────
-        status_bar = tk.Frame(self.root, bg=t.panel_2, padx=12, pady=4, highlightthickness=1, highlightbackground=t.line)
+        # 4. Clean Bottom Footer with status + GGG disclaimer
+        status_bar = tk.Frame(self.root, bg=t.panel, padx=12, pady=5, highlightthickness=1, highlightbackground=t.line)
         status_bar.pack(fill="x")
-        tk.Label(status_bar, textvariable=self.status_var, bg=t.panel_2, fg=t.muted, font=("Segoe UI", 8)).pack(side="left")
-        self.status_hotkeys_lbl = tk.Label(status_bar, text="", bg=t.panel_2, fg=t.accent, font=("Segoe UI", 8, "bold"))
-        self.status_hotkeys_lbl.pack(side="right")
+        tk.Label(status_bar, textvariable=self.status_var, bg=t.panel, fg=t.muted, font=("Segoe UI", 8)).pack(side="left")
+        tk.Label(
+            status_bar,
+            text="VaalBattles is not affiliated with or endorsed by Grinding Gear Games.",
+            bg=t.panel, fg=mix_hex(t.muted, t.text, 0.16), font=("Segoe UI", 8, "bold"),
+        ).pack(side="right")
+        self.status_hotkeys_lbl = tk.Label(status_bar, text="", bg=t.panel, fg=t.muted, font=("Segoe UI", 8))
         self._refresh_hotkey_labels()
 
         self._render_all()
@@ -1372,7 +2063,10 @@ class VaalBattlesApp:
 
         body = tk.Frame(win, bg=t.bg, padx=16, pady=12)
         body.pack(fill="both", expand=True)
-        card = tk.Frame(body, bg=t.panel_2, highlightthickness=1, highlightbackground=t.line, padx=12, pady=10)
+        card = RoundedFrame(
+            body, bg=t.panel_2, border=t.line, outer_bg=t.bg,
+            radius=8, padx=12, pady=10,
+        )
         card.pack(fill="x")
         tk.Label(
             card, text=message, bg=t.panel_2, fg=t.text,
@@ -1381,7 +2075,7 @@ class VaalBattlesApp:
 
         ftr = tk.Frame(win, bg=t.bg, padx=16)
         ftr.pack(fill="x", pady=(0, 12))
-        ok_btn = styled_button(ftr, "OK", win.destroy, t, primary=True, padx=18, pady=4, font_size=9)
+        ok_btn = RoundedButton(ftr, "OK", win.destroy, t, primary=True, compact=False, padx=18, pady=4, font_size=9, outer_bg=t.bg)
         ok_btn.pack(side="right")
 
         win.protocol("WM_DELETE_WINDOW", win.destroy)
@@ -1416,13 +2110,16 @@ class VaalBattlesApp:
         win.transient(self.root)
         win.minsize(820, 480)
 
-        hdr = tk.Frame(win, bg=t.panel, padx=16, pady=10)
+        hdr = tk.Frame(win, bg=t.panel, padx=18, pady=12)
         hdr.pack(fill="x")
+        dot_c = tk.Canvas(hdr, width=10, height=10, bg=t.panel, bd=0, highlightthickness=0)
+        dot_c.create_oval(1, 1, 9, 9, fill=t.accent, outline="")
+        dot_c.pack(side="left", padx=(0, 8))
         tk.Label(
-            hdr, text=f"{t.section_glyph}  SETTINGS",
-            bg=t.panel, fg=t.accent_hi, font=(t.title_font, 12, "bold"),
-        ).pack(anchor="w")
-        build_ornament_rail(win, t, height=4).pack(fill="x")
+            hdr, text="Settings",
+            bg=t.panel, fg=t.text, font=("Segoe UI", 14, "bold"),
+        ).pack(side="left")
+        tk.Frame(win, bg=mix_hex(t.line, t.primary, 0.72), height=2).pack(fill="x")
 
         self._build_settings_content(win)
 
@@ -1440,15 +2137,17 @@ class VaalBattlesApp:
                 return "break"
             return None
 
-        ftr = tk.Frame(win, bg=t.bg, padx=14)
-        ftr.pack(fill="x", pady=(0, 12))
-        styled_button(ftr, "Close", _close, t, primary=True, padx=16, pady=5, font_size=9).pack(side="right")
+        tk.Frame(win, bg=t.line, height=1).pack(fill="x")
+        ftr = tk.Frame(win, bg=t.panel, padx=18, pady=10)
+        ftr.pack(fill="x")
+        tk.Label(ftr, text="Changes save automatically", bg=t.panel, fg=t.muted, font=("Segoe UI", 8)).pack(side="left")
+        RoundedButton(ftr, "Done", _close, t, primary=True, compact=False, padx=18, pady=5, font_size=9, outer_bg=t.panel).pack(side="right")
 
         win.protocol("WM_DELETE_WINDOW", _close)
         win.bind("<KeyPress>", _on_key)
         win.update_idletasks()
-        w = max(880, win.winfo_reqwidth())
-        h = max(560, win.winfo_reqheight())
+        w = max(920, win.winfo_reqwidth())
+        h = max(590, win.winfo_reqheight())
         x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - w) // 2)
         y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - h) // 2)
         win.geometry(f"{w}x{h}+{x}+{y}")
@@ -1461,204 +2160,177 @@ class VaalBattlesApp:
         t = self.theme
         self._keybind_buttons = {}
 
-        wrap = tk.Frame(parent, bg=t.bg, padx=14, pady=12)
+        wrap = tk.Frame(parent, bg=t.bg, padx=16, pady=14)
         wrap.pack(fill="both", expand=True)
-        wrap.columnconfigure(0, weight=1, uniform="settings_col")
-        wrap.columnconfigure(1, weight=1, uniform="settings_col")
+        wrap.columnconfigure(0, weight=11, uniform="settings_col")
+        wrap.columnconfigure(1, weight=10, uniform="settings_col")
         wrap.rowconfigure(0, weight=1)
 
-        # Left column: Battle & Overlay, App Behavior & Session Logs
-        behavior_card = tk.Frame(wrap, bg=t.panel, highlightthickness=1, highlightbackground=t.panel_border)
-        behavior_card.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        # Flat non-nested left column: 3 calm rounded cards (matching vb_settings_after.png!)
+        left_col = tk.Frame(wrap, bg=t.bg)
+        left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
 
-        bhdr = tk.Frame(behavior_card, bg=t.panel_2, padx=12, pady=7)
-        bhdr.pack(fill="x")
-        tk.Label(
-            bhdr, text=f"{t.section_glyph}  APP BEHAVIOR & SOLVER",
-            bg=t.panel_2, fg=t.accent_hi, font=(t.title_font, 10, "bold"),
-        ).pack(side="left")
+        # Card 1: APPEARANCE & THEME (5 static eye-logo horizontal pills + global Rounded/Square corners)
+        c1 = RoundedFrame(left_col, bg=t.panel, border=t.panel_border, outer_bg=t.bg, radius=10, padx=14, pady=12)
+        c1.pack(fill="x", pady=(0, 10))
+        tk.Label(c1, text="APPEARANCE & THEME", bg=t.panel, fg=t.muted, font=("Segoe UI", 8, "bold"), anchor="w").pack(fill="x", pady=(0, 8))
+        ThemeSwatchStrip(c1, self.theme_var, t, command=self._on_theme_change, bg=t.panel, horizontal=True).pack(fill="x")
+        corners_row = tk.Frame(c1, bg=t.panel)
+        corners_row.pack(fill="x", pady=(10, 0))
+        tk.Label(corners_row, text="Corner style", bg=t.panel, fg=t.text, font=("Segoe UI", 9, "bold")).pack(side="left")
+        self.ui_corners_var.set(get_ui_corners())
+        SegmentedControl(
+            corners_row,
+            self.ui_corners_var,
+            (("rounded", "Rounded corners"), ("square", "Square corners")),
+            t,
+            command=self._on_corners_change,
+            compact=False,
+            equal_width=False,
+            bg=t.panel_2,
+            outer_bg=t.panel,
+        ).pack(side="right")
 
-        bbody = tk.Frame(behavior_card, bg=t.panel, padx=14, pady=10)
-        bbody.pack(fill="both", expand=True)
-
-        tk.Label(
-            bbody, text="BATTLE & OVERLAY",
-            bg=t.panel, fg=t.accent_hi, font=("Segoe UI", 8, "bold"), anchor="w",
-        ).pack(fill="x", pady=(0, 4))
-
-        battle_box = tk.Frame(bbody, bg=t.panel_2, highlightthickness=1, highlightbackground=t.line, padx=10, pady=8)
-        battle_box.pack(fill="x", pady=(0, 12))
-
-        tk.Checkbutton(
-            battle_box, text="Allow Benching (leave weak squads out to save losses)",
-            variable=self.allow_bench_var,
+        # Card 2: BATTLE & OVERLAY (all 4 toggles with calm explanatory subtitles)
+        c2 = RoundedFrame(left_col, bg=t.panel, border=t.panel_border, outer_bg=t.bg, radius=10, padx=14, pady=12)
+        c2.pack(fill="x", pady=(0, 10))
+        tk.Label(c2, text="BATTLE & OVERLAY", bg=t.panel, fg=t.muted, font=("Segoe UI", 8, "bold"), anchor="w").pack(fill="x", pady=(0, 6))
+        ToggleRow(
+            c2, "Allow benching", self.allow_bench_var, t,
             command=self._on_option_change,
-            bg=t.panel_2, fg=t.text, selectcolor=t.panel_3, activebackground=t.panel_2,
-            activeforeground=t.text, font=("Segoe UI", 9, "bold"), anchor="w", cursor="hand2",
-        ).pack(fill="x", pady=2)
-
-        tk.Checkbutton(
-            battle_box, text="Auto-detect Siege (7+1) when catapults are present",
-            variable=self.auto_siege_var,
+            subtitle="Leave weak squads out to save losses",
+            bg=t.panel,
+        ).pack(fill="x", pady=4)
+        ToggleRow(
+            c2, "Auto-detect Siege (7+1)", self.auto_siege_var, t,
             command=self._on_auto_siege_toggle,
-            bg=t.panel_2, fg="#f5c249", selectcolor=t.panel_3, activebackground=t.panel_2,
-            activeforeground="#f5c249", font=("Segoe UI", 9, "bold"), anchor="w", cursor="hand2",
-        ).pack(fill="x", pady=2)
-
-        tk.Checkbutton(
-            battle_box, text="Auto-Overlay on Scan",
-            variable=self.auto_overlay_var,
+            subtitle="Automatically reserve a backline slot for the catapult",
+            tag="Siege", tag_color=t.gold,
+            bg=t.panel,
+        ).pack(fill="x", pady=4)
+        ToggleRow(
+            c2, "Auto-overlay on scan", self.auto_overlay_var, t,
             command=self._save_prefs,
-            bg=t.panel_2, fg=t.text, selectcolor=t.panel_3, activebackground=t.panel_2,
-            activeforeground=t.text, font=("Segoe UI", 9, "bold"), anchor="w", cursor="hand2",
-        ).pack(fill="x", pady=2)
-
-        tk.Checkbutton(
-            battle_box, text="Live Battle Win % (real-time combat HUD)",
-            variable=self.live_battle_var,
+            subtitle="Show the in-game HUD immediately after pressing F7",
+            bg=t.panel,
+        ).pack(fill="x", pady=4)
+        ToggleRow(
+            c2, "Live battle win %", self.live_battle_var, t,
             command=self._on_live_tracker_toggle,
-            bg=t.panel_2, fg="#3df58b", selectcolor=t.panel_3, activebackground=t.panel_2,
-            activeforeground="#3df58b", font=("Segoe UI", 9, "bold"), anchor="w", cursor="hand2",
-        ).pack(fill="x", pady=2)
+            subtitle="Track live combat win rate while armies fight",
+            tag="HUD", tag_color=t.green,
+            bg=t.panel,
+        ).pack(fill="x", pady=4)
 
-        pos_row = tk.Frame(battle_box, bg=t.panel_2)
-        pos_row.pack(fill="x", pady=(6, 0))
-        self.edit_overlay_btn = styled_button(
-            pos_row, f"Edit Overlay [{self.hotkeys['edit_overlay']}]", self.toggle_edit_overlay, t,
-            padx=10, pady=3, font_size=8,
+        pos_row = tk.Frame(c2, bg=t.panel)
+        pos_row.pack(fill="x", pady=(12, 0))
+        self.edit_overlay_btn = RoundedButton(
+            pos_row, "Edit overlay", self.toggle_edit_overlay, t,
+            kbd=self.hotkeys["edit_overlay"], compact=True, padx=10, pady=4, font_size=8, outer_bg=t.panel,
         )
-        self.edit_overlay_btn.pack(side="left", padx=(0, 6))
-        styled_button(
-            pos_row, "Reset Positions", self._reset_overlay_positions, t, padx=8, pady=3, font_size=8,
+        self.edit_overlay_btn.pack(side="left", padx=(0, 8))
+        RoundedButton(
+            pos_row, "Reset overlay positions", self._reset_overlay_positions, t,
+            compact=True, padx=10, pady=4, font_size=8, outer_bg=t.panel,
         ).pack(side="left")
 
-        tk.Label(
-            bbody, text="WHEN MINIMIZING THE WINDOW",
-            bg=t.panel, fg=t.accent_hi, font=("Segoe UI", 8, "bold"), anchor="w",
-        ).pack(fill="x", pady=(0, 4))
+        # Card 3: WINDOW & SESSION LOGS (inline minimize mode + clean log path)
+        c3 = RoundedFrame(left_col, bg=t.panel, border=t.panel_border, outer_bg=t.bg, radius=10, padx=14, pady=12)
+        c3.pack(fill="x")
+        tk.Label(c3, text="WINDOW & SESSION LOGS", bg=t.panel, fg=t.muted, font=("Segoe UI", 8, "bold"), anchor="w").pack(fill="x", pady=(0, 8))
 
-        min_box = tk.Frame(bbody, bg=t.panel_2, highlightthickness=1, highlightbackground=t.line, padx=10, pady=8)
-        min_box.pack(fill="x", pady=(0, 12))
+        min_row = tk.Frame(c3, bg=t.panel)
+        min_row.pack(fill="x", pady=(0, 8))
+        tk.Label(min_row, text="When minimizing", bg=t.panel, fg=t.text, font=("Segoe UI", 9, "bold")).pack(side="left")
         self.minimize_mode_var.set("tray" if bool(self.minimize_to_tray_var.get()) else "taskbar")
-
-        tk.Radiobutton(
-            min_box, text="Minimize to taskbar", variable=self.minimize_mode_var, value="taskbar",
+        SegmentedControl(
+            min_row,
+            self.minimize_mode_var,
+            (("taskbar", "Taskbar"), ("tray", "System tray")),
+            t,
             command=self._on_minimize_mode_change,
-            bg=t.panel_2, fg=t.text, selectcolor=t.panel_3, activebackground=t.panel_2,
-            activeforeground=t.text, font=("Segoe UI", 9, "bold"), anchor="w", cursor="hand2",
-        ).pack(fill="x", pady=2)
+            disabled_values=frozenset() if tray_supported() else frozenset({"tray"}),
+            compact=False,
+            equal_width=True,
+            bg=t.panel_2,
+            outer_bg=t.panel,
+        ).pack(side="right")
 
-        tray_rb = tk.Radiobutton(
-            min_box,
-            text="Minimize to tray" if tray_supported() else "Minimize to tray (Windows only)",
-            variable=self.minimize_mode_var, value="tray",
-            command=self._on_minimize_mode_change,
-            state=("normal" if tray_supported() else "disabled"),
-            bg=t.panel_2, fg=t.text, selectcolor=t.panel_3, activebackground=t.panel_2,
-            activeforeground=t.text, disabledforeground=t.muted, font=("Segoe UI", 9, "bold"),
-            anchor="w", cursor="hand2",
-        )
-        tray_rb.pack(fill="x", pady=2)
-
-        tk.Label(
-            bbody, text="SESSION LOGS ON EXIT",
-            bg=t.panel, fg=t.accent_hi, font=("Segoe UI", 8, "bold"), anchor="w",
-        ).pack(fill="x", pady=(0, 4))
-
-        log_box = tk.Frame(bbody, bg=t.panel_2, highlightthickness=1, highlightbackground=t.line, padx=10, pady=10)
-        log_box.pack(fill="x")
-
-        tk.Checkbutton(
-            log_box, text="Auto-save session logs on exit (skip pop-up)",
-            variable=self.auto_save_logs_var,
+        ToggleRow(
+            c3, "Auto-save session logs on exit", self.auto_save_logs_var, t,
             command=self._on_auto_save_logs_change,
-            bg=t.panel_2, fg=t.text, selectcolor=t.panel_3, activebackground=t.panel_2,
-            activeforeground=t.text, font=("Segoe UI", 9, "bold"), anchor="w", cursor="hand2",
-        ).pack(fill="x", pady=(0, 6))
-
-        tk.Label(
-            log_box,
-            text="When enabled, closing VaalBattles automatically writes the session log to the folder below without showing a confirmation pop-up.",
-            bg=t.panel_2, fg=t.muted, font=("Segoe UI", 8), wraplength=370, justify="left", anchor="w",
+            subtitle="Writes the session log automatically without a pop-up",
+            bg=t.panel,
         ).pack(fill="x", pady=(0, 8))
 
-        folder_row = tk.Frame(log_box, bg=t.panel_2)
+        folder_row = tk.Frame(c3, bg=t.panel)
         folder_row.pack(fill="x")
-        tk.Label(
-            folder_row, text="Log folder:", bg=t.panel_2, fg=t.muted, font=("Segoe UI", 8, "bold"),
-        ).pack(side="left", padx=(0, 6))
+        dir_pill = RoundedFrame(folder_row, bg=t.panel_2, border=t.line, outer_bg=t.panel, radius=6, padx=9, pady=5)
+        dir_pill.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.log_folder_lbl = tk.Label(
-            folder_row, text=self._effective_log_dir_display(),
-            bg=t.panel_3, fg=t.text, font=("Segoe UI", 8),
-            anchor="w", padx=8, pady=4, highlightthickness=1, highlightbackground=t.line,
+            dir_pill, text=self._effective_log_dir_display(),
+            bg=t.panel_2, fg=t.muted, font=("Segoe UI", 8), anchor="w",
         )
-        self.log_folder_lbl.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        styled_button(
-            folder_row, "Choose Folder...", lambda: self._choose_log_folder(parent=parent), t, padx=10, pady=4, font_size=8,
+        self.log_folder_lbl.pack(fill="x")
+        RoundedButton(
+            folder_row, "Browse...", lambda: self._choose_log_folder(parent=parent), t,
+            compact=True, padx=11, pady=4, font_size=8, outer_bg=t.panel,
         ).pack(side="right")
 
-        # Right column: Keybinds
-        kb_card = tk.Frame(wrap, bg=t.panel, highlightthickness=1, highlightbackground=t.panel_border)
-        kb_card.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+        # Right column: single clean rounded card for Global Hotkeys & Catapult Slots
+        kb_card = RoundedFrame(wrap, bg=t.panel, border=t.panel_border, outer_bg=t.bg, radius=10, padx=14, pady=12)
+        kb_card.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
 
-        khdr = tk.Frame(kb_card, bg=t.panel_2, padx=12, pady=7)
-        khdr.pack(fill="x")
-        tk.Label(
-            khdr, text=f"{t.section_glyph}  KEYBINDS",
-            bg=t.panel_2, fg=t.accent_hi, font=(t.title_font, 10, "bold"),
-        ).pack(side="left")
-        styled_button(
-            khdr, "Reset Defaults", self._reset_keybinds_default, t, padx=9, pady=2, font_size=8,
-        ).pack(side="right")
+        kh1 = tk.Frame(kb_card, bg=t.panel)
+        kh1.pack(fill="x", pady=(0, 8))
+        tk.Label(kh1, text="GLOBAL HOTKEYS", bg=t.panel, fg=t.muted, font=("Segoe UI", 8, "bold")).pack(side="left")
+        RoundedButton(kh1, "Reset defaults", self._reset_keybinds_default, t, ghost=True, compact=True, padx=6, pady=1, font_size=8, outer_bg=t.panel).pack(side="right")
 
-        kbody = tk.Frame(kb_card, bg=t.panel, padx=14, pady=10)
-        kbody.pack(fill="both", expand=True)
-
-        tk.Label(
-            kbody,
-            text="Click any key badge and press a new key or combo (e.g. F6, Numpad1, Alt+Q). Keys PoE2 normally uses are blocked.",
-            bg=t.panel, fg=t.muted, font=("Segoe UI", 8), wraplength=390, justify="left", anchor="w",
-        ).pack(fill="x", pady=(0, 8))
-
-        sections = (
-            ("GLOBAL HOTKEYS (ACTIVE ANYWHERE IN POE2)", GLOBAL_HOTKEY_ACTIONS, t.accent_hi),
-            ("BATTLEFIELD CATAPULT SLOTS (PREP ONLY, FLASKS HIDDEN)", CATAPULT_HOTKEY_ACTIONS, "#f5c249"),
-        )
-        for sec_title, actions, sec_col in sections:
-            tk.Label(
-                kbody, text=sec_title, bg=t.panel, fg=sec_col, font=("Segoe UI", 8, "bold"), anchor="w",
-            ).pack(fill="x", pady=(4, 3))
-            card = tk.Frame(
-                kbody, bg=t.panel_2, highlightthickness=1, highlightbackground=t.line, padx=10, pady=6,
+        _FRIENDLY_HOTKEY_DESC = {
+            "scan": "Smart scan (Reserves / Map / Battle)",
+            "toggle_overlay": "Toggle in-game overlay",
+            "edit_overlay": "Edit overlay card layout",
+            "show_window": "Show / focus VaalBattles window",
+            "catapult_b1": "Move catapult to B1",
+            "catapult_b2": "Move catapult to B2",
+            "catapult_b3": "Move catapult to B3",
+            "catapult_b4": "Move catapult to B4",
+        }
+        for act in GLOBAL_HOTKEY_ACTIONS:
+            row = RoundedFrame(kb_card, bg=t.panel_2, border=t.line, outer_bg=t.panel, radius=7, padx=10, pady=6)
+            row.pack(fill="x", pady=(0, 5))
+            tk.Label(row, text=_FRIENDLY_HOTKEY_DESC.get(act, HOTKEY_LABELS[act]), bg=t.panel_2, fg=t.text, font=("Segoe UI", 9), anchor="w").pack(side="left")
+            btn = RoundedButton(
+                row, self.hotkeys[act], lambda a=act: self._start_keybind_capture(a), t,
+                compact=True, padx=10, pady=2, font_size=8, min_width=48,
+                bg_color=t.panel_3, border_color=t.panel_border, outer_bg=t.panel_2,
             )
-            card.pack(fill="x", pady=(0, 8))
-            for act in actions:
-                row = tk.Frame(card, bg=t.panel_2)
-                row.pack(fill="x", pady=3)
-                tk.Label(
-                    row, text=HOTKEY_LABELS[act], bg=t.panel_2, fg=t.text,
-                    font=("Segoe UI", 9, "bold"), anchor="w",
-                ).pack(side="left")
-                btn = tk.Button(
-                    row,
-                    text=self.hotkeys[act],
-                    command=lambda a=act: self._start_keybind_capture(a),
-                    bg=t.panel_3, fg=t.accent_hi,
-                    activebackground=t.btn_hover, activeforeground=t.accent_hi,
-                    relief="flat", bd=0, highlightthickness=1, highlightbackground=t.btn_border,
-                    width=16, pady=3, font=("Segoe UI", 9, "bold"), cursor="hand2",
-                )
-                btn.pack(side="right")
-                self._keybind_buttons[act] = btn
+            btn.pack(side="right")
+            self._keybind_buttons[act] = btn
+
+        tk.Label(
+            kb_card, text="CATAPULT BACKLINE SLOTS (PREP ONLY)",
+            bg=t.panel, fg=t.gold, font=("Segoe UI", 8, "bold"), anchor="w",
+        ).pack(fill="x", pady=(10, 6))
+        for act in CATAPULT_HOTKEY_ACTIONS:
+            row = RoundedFrame(kb_card, bg=t.panel_2, border=t.line, outer_bg=t.panel, radius=7, padx=10, pady=6)
+            row.pack(fill="x", pady=(0, 5))
+            tk.Label(row, text=_FRIENDLY_HOTKEY_DESC.get(act, HOTKEY_LABELS[act]), bg=t.panel_2, fg=t.text, font=("Segoe UI", 9), anchor="w").pack(side="left")
+            btn = RoundedButton(
+                row, self.hotkeys[act], lambda a=act: self._start_keybind_capture(a), t,
+                compact=True, padx=10, pady=2, font_size=8, min_width=42,
+                bg_color=t.panel_3, outer_bg=t.panel_2, border_color=mix_hex(t.panel_2, t.gold, 0.62),
+            )
+            btn.pack(side="right")
+            self._keybind_buttons[act] = btn
 
         self.keybind_feedback_lbl = tk.Label(
-            kbody,
-            text="Protected PoE2 keys (WASD, Q/E/R/T/F, 1\u20132 flasks on globals, I/P/U/G/C/Z/X, Tab, Space, F1, Ctrl+Q\u2013T, Ctrl+U) cannot be overwritten.",
-            bg=t.panel_2, fg=t.muted, font=("Segoe UI", 8),
-            padx=10, pady=7, wraplength=380, justify="left", anchor="w",
-            highlightthickness=1, highlightbackground=t.line,
+            kb_card,
+            text="Click any keycap to rebind. Default PoE2 keys (WASD, Q/E/R/T/F, flasks, Tab, Space, F1) are protected.",
+            bg=t.panel, fg=t.muted, font=("Segoe UI", 8),
+            wraplength=390, justify="left", anchor="w",
         )
-        self.keybind_feedback_lbl.pack(fill="x", pady=(4, 0))
+        self.keybind_feedback_lbl.pack(fill="x", pady=(8, 0))
 
     def _effective_log_dir(self) -> Path:
         raw = self.auto_save_log_dir_var.get().strip() if hasattr(self, "auto_save_log_dir_var") else str(self.settings.get("auto_save_log_dir", "") or "").strip()
@@ -1666,7 +2338,14 @@ class VaalBattlesApp:
 
     def _effective_log_dir_display(self) -> str:
         raw = self.auto_save_log_dir_var.get().strip() if hasattr(self, "auto_save_log_dir_var") else ""
-        return raw if raw else f"{_default_log_dir()} (default)"
+        if raw:
+            return raw
+        d = _default_log_dir()
+        try:
+            rel = d.relative_to(Path.home())
+            return f"{rel} (default)"
+        except ValueError:
+            return f"{d} (default)"
 
     def _on_minimize_mode_change(self):
         use_tray = self.minimize_mode_var.get() == "tray" and tray_supported()
@@ -1707,6 +2386,16 @@ class VaalBattlesApp:
             if hasattr(self, "keybind_feedback_lbl") and self.keybind_feedback_lbl.winfo_exists():
                 self.keybind_feedback_lbl.configure(text=msg_or_norm, fg=self.theme.red)
             return "break"
+        if msg_or_norm == self.hotkeys.get(act):
+            self._capturing_keybind = None
+            self.hotkey_mgr.update_bindings(self.hotkeys)
+            self._refresh_keybind_buttons()
+            if hasattr(self, "keybind_feedback_lbl") and self.keybind_feedback_lbl.winfo_exists():
+                self.keybind_feedback_lbl.configure(
+                    text=f"Kept {HOTKEY_LABELS[act]} on {msg_or_norm}.",
+                    fg=self.theme.muted,
+                )
+            return "break"
         updated = dict(self.hotkeys)
         updated[act] = msg_or_norm
         self._capturing_keybind = None
@@ -1719,20 +2408,13 @@ class VaalBattlesApp:
         return "break"
 
     def _refresh_keybind_buttons(self):
-        t = self.theme
         for act, btn in self._keybind_buttons.items():
             if not btn.winfo_exists():
                 continue
             if self._capturing_keybind == act:
-                btn.configure(
-                    text="Press a key... [Esc]",
-                    bg=t.primary, fg=t.primary_fg, highlightbackground=t.primary_border,
-                )
+                btn.configure(text="Press key...")
             else:
-                btn.configure(
-                    text=self.hotkeys[act],
-                    bg=t.panel_3, fg=t.accent_hi, highlightbackground=t.btn_border,
-                )
+                btn.configure(text=self.hotkeys[act])
 
     def _start_keybind_capture(self, action: str):
         if self._capturing_keybind is None:
@@ -1766,6 +2448,7 @@ class VaalBattlesApp:
     def _save_prefs(self):
         self.settings["settings_version"] = 2
         self.settings["theme"] = self.theme.name
+        self.settings["ui_corners"] = self.ui_corners_var.get() if hasattr(self, "ui_corners_var") else get_ui_corners()
         self.settings["objective"] = self.objective_var.get()
         self.settings["allow_bench"] = bool(self.allow_bench_var.get())
         self.settings["auto_siege"] = bool(self.auto_siege_var.get())
@@ -1792,16 +2475,26 @@ class VaalBattlesApp:
 
     def _refresh_hotkey_labels(self):
         if hasattr(self, "scan_btn") and self.scan_btn.winfo_exists():
-            self.scan_btn.configure(text=f"Scan Live Game [{self.hotkeys['scan']}]")
+            self.scan_btn.configure(text="Scan live game", kbd=self.hotkeys["scan"])
         self._update_overlay_button()
         if hasattr(self, "edit_overlay_btn") and self.edit_overlay_btn.winfo_exists():
-            self.edit_overlay_btn.configure(text=f"Edit Overlay [{self.hotkeys['edit_overlay']}]")
+            self.edit_overlay_btn.configure(text="Edit overlay", kbd=self.hotkeys["edit_overlay"])
+        cat_h = format_catapult_keys_hint(self.hotkeys)
+        if hasattr(self, "_ctrl_keys_frame") and self._ctrl_keys_frame.winfo_exists():
+            for w in self._ctrl_keys_frame.winfo_children():
+                w.destroy()
+            t = self.theme
+            for idx, (key_txt, lbl_txt) in enumerate((
+                (cat_h, "Catapult"),
+                (self.hotkeys["edit_overlay"], "Edit"),
+                (self.hotkeys["show_window"], "Window"),
+            )):
+                make_keycap(self._ctrl_keys_frame, key_txt, t, bg=t.panel_3, border=t.panel_border).pack(
+                    side="left", padx=(0 if idx == 0 else 10, 4),
+                )
+                tk.Label(self._ctrl_keys_frame, text=lbl_txt, bg=t.panel, fg=t.muted, font=("Segoe UI", 8)).pack(side="left")
         if hasattr(self, "status_hotkeys_lbl") and self.status_hotkeys_lbl.winfo_exists():
-            cat_h = format_catapult_keys_hint(self.hotkeys)
-            hk_txt = (
-                f"Hotkeys:  [{self.hotkeys['scan']}] Scan   |   [{cat_h}] Catapult B1\u2013B4   |   "
-                f"[{self.hotkeys['toggle_overlay']}] Overlay   |   [{self.hotkeys['edit_overlay']}] Edit   |   [{self.hotkeys['show_window']}] Window"
-            )
+            hk_txt = f"{cat_h} Catapult · {self.hotkeys['edit_overlay']} Edit · {self.hotkeys['show_window']} Window"
             self.status_hotkeys_lbl.configure(text=hk_txt)
         self._refresh_keybind_buttons()
 
@@ -1857,44 +2550,72 @@ class VaalBattlesApp:
             return
         self.mc_simulations_var.set(sims)
         if hasattr(self, "sims_lbl") and self.sims_lbl.winfo_exists():
-            self.sims_lbl.configure(text=f"Simulations: {sims:,}")
+            self.sims_lbl.configure(text=f"{sims:,}")
 
     def _on_sims_commit(self, _event=None):
         sims = _slider_pos_to_sims(self.mc_slider_var.get())
         self.mc_simulations_var.set(sims)
         if hasattr(self, "sims_lbl") and self.sims_lbl.winfo_exists():
-            self.sims_lbl.configure(text=f"Simulations: {sims:,}")
+            self.sims_lbl.configure(text=f"{sims:,}")
         self._save_prefs()
         if any(self.enemy_grid) and (any(self.roster) or self.saved_pool):
             self.run_solver()
 
+    def _on_corners_change(self):
+        mode = "square" if self.ui_corners_var.get() == "square" else "rounded"
+        set_ui_corners(mode)
+        self.ui_corners_var.set(mode)
+        self._circle_photo_cache.clear()
+        self._card_photo_cache.clear()
+        self._save_prefs()
+        # Instant in-place repaint across main window + any open dialogs (keeps Settings pill glide intact).
+        refresh_ui_corners(self.root)
+        recomp = getattr(self, "_recomposite_header_buttons", None)
+        if callable(recomp):
+            recomp()
+        self._render_all()
+        if self.overlay.edit_mode:
+            self.overlay.refresh_edit_mode()
+        elif self.overlay.visible:
+            self.overlay.show_existing()
+
     def _on_theme_change(self, name: str):
+        settings_open = False
+        existing = getattr(self, "_settings_window", None)
+        if existing is not None:
+            try:
+                settings_open = bool(existing.winfo_exists())
+            except tk.TclError:
+                settings_open = False
         self.theme = get_theme(name)
+        self.theme_var.set(self.theme.name)
+        self._circle_photo_cache.clear()
+        self._card_photo_cache.clear()
         self._save_prefs()
         apply_ttk_theme(self.root, self.theme)
         apply_dark_titlebar(self.root, self.theme)
-        self._set_window_icon()
-        if self._tray is not None and self._tray.active:
-            self._tray.set_icon(f"{ARTWORK_REL}/{self.theme.logo_file}")
         self.overlay.set_theme(self.theme)
-        self._build_ui()
+        with freeze_redraw(self.root):
+            self._build_ui()
+            try:
+                self.root.update_idletasks()
+            except tk.TclError:
+                pass
+        # Update taskbar & tray icon after unfreezing redraw so Explorer refreshes cleanly.
+        self._set_window_icon()
+        if settings_open:
+            self.show_settings()
 
     def _set_objective(self, obj: str):
-        self.objective_var.set(obj)
+        if self.objective_var.get() != obj:
+            self.objective_var.set(obj)
         self._save_prefs()
-        self._refresh_goal_buttons()
         self.run_solver()
 
     def _refresh_goal_buttons(self):
-        t = self.theme
-        for btn, active in (
-            (self.btn_preserve, self.objective_var.get() == OBJECTIVE_PRESERVE),
-            (self.btn_maxwin, self.objective_var.get() == OBJECTIVE_MAX_WIN),
-        ):
-            bg = t.primary if active else t.panel_3
-            fg = t.primary_fg if active else t.text
-            border = t.primary_border if active else t.btn_border
-            btn.configure(bg=bg, fg=fg, highlightbackground=border, font=("Segoe UI", 8, "bold" if active else "normal"))
+        seg = getattr(self, "_goal_seg", None)
+        if seg is not None and seg.winfo_exists():
+            seg._sync()
 
     def _locked_siege_slot(self) -> int | None:
         val = self.siege_slot_var.get()
@@ -1903,13 +2624,15 @@ class VaalBattlesApp:
 
     def _on_auto_siege_toggle(self):
         self._save_prefs()
+        prev_siege = bool(self.siege_weapon_var.get())
         if not bool(self.auto_siege_var.get()):
             if self._locked_siege_slot() is None:
                 self.siege_weapon_var.set(False)
         elif self.last_scan is not None:
             detected = bool(self.last_scan.has_siege_weapon or self.last_scan.requires_siege)
             self.siege_weapon_var.set(detected)
-        self.run_solver()
+        if bool(self.siege_weapon_var.get()) != prev_siege:
+            self.run_solver()
 
     def _on_siege_slot_change(self):
         locked = self._locked_siege_slot()
@@ -1978,14 +2701,22 @@ class VaalBattlesApp:
         self._save_prefs()
         self.run_solver()
 
+    def _on_view_mode_seg(self):
+        want = self.view_mode_var.get()
+        if want == "current" and not any(self.current_player_grid):
+            self.view_mode_var.set("optimal")
+            self.view_mode = "optimal"
+        else:
+            self.view_mode = want
+        self._render_all()
+
     def _toggle_view_mode(self):
         if self.view_mode == "optimal" and any(self.current_player_grid):
             self.view_mode = "current"
-            self.btn_view_toggle.configure(text="Viewing: Current")
         else:
             self.view_mode = "optimal"
-            self.btn_view_toggle.configure(text="Viewing: Optimal")
-        self._draw_battlefield()
+        self.view_mode_var.set(self.view_mode)
+        self._render_all()
 
     def show_how_to_use(self):
         HowToUseDialog(self.root, self.theme, self.hotkeys)
@@ -2058,6 +2789,7 @@ class VaalBattlesApp:
         self.last_report = None
         self.last_loadout = None
         self.last_required_power = 0
+        self.current_mission_name = ""
         self.siege_weapon_var.set(False)
         self.siege_slot_var.set("Auto")
         self._last_screen_was_atlas = False
@@ -2107,12 +2839,14 @@ class VaalBattlesApp:
         self.last_scan = None
         self.last_loadout = None
         self.last_required_power = 0
+        self.current_mission_name = "Vulnerable Colony"
         self.siege_weapon_var.set(False)
         self.siege_slot_var.set("Auto")
         self._last_screen_was_atlas = False
         self._watch_reserves_overlay = False
         self._active_battle_is_live_scan = False
         self.view_mode = "optimal"
+        self.view_mode_var.set("optimal")
         if solve_now:
             self.run_solver()
         else:
@@ -2173,6 +2907,7 @@ class VaalBattlesApp:
 
     def _on_worker_error(self, msg: str):
         self._busy = False
+        self._pending_resolve = None
         self.session_log.record("error", msg)
         self.status_var.set(msg)
 
@@ -2279,6 +3014,7 @@ class VaalBattlesApp:
             self._disarm_live_battle(clear_update=True)
             self._last_atlas_enemy_slots = dict(scan.enemy_slots)
             self._last_atlas_enemy_power = scan.enemy_total_power
+            self.current_mission_name = getattr(scan, "mission_name", "") or ""
             self.enemy_grid = scan.enemy_grid()
             self.current_player_grid = [None] * NUM_SLOTS
             self.last_required_power = scan.required_power or 0
@@ -2288,7 +3024,7 @@ class VaalBattlesApp:
             self._last_screen_was_atlas = True
             self._reserves_screen_open = False
             self.view_mode = "optimal"
-            self.btn_view_toggle.configure(text="Viewing: Optimal")
+            self.view_mode_var.set("optimal")
             self._run_pool_solver(
                 show_overlay=show_overlay,
                 scan_time_s=scan_s,
@@ -2333,7 +3069,7 @@ class VaalBattlesApp:
                 )
 
         self.view_mode = "optimal"
-        self.btn_view_toggle.configure(text="Viewing: Optimal")
+        self.view_mode_var.set("optimal")
         self._active_battle_is_live_scan = True
         self.run_solver(show_overlay=show_overlay, scan_time_s=scan_s, record_battle=True, replace_active_battle=False)
 
@@ -2481,6 +3217,10 @@ class VaalBattlesApp:
                     rec, pool, mon, scan=self.last_scan, has_reserves=has_reserves, hotkeys=self.hotkeys
                 )
             self._update_overlay_button()
+        pending = getattr(self, "_pending_resolve", None)
+        if pending is not None:
+            self._pending_resolve = None
+            self.run_solver(**pending)
 
     def _preview_reserves_overlay(self):
         if self.last_loadout is None:
@@ -2501,6 +3241,7 @@ class VaalBattlesApp:
             reserves_x_offset_ref=self._last_reserves_x_offset_ref,
             reserves_y_offset_ref=self._last_reserves_y_offset_ref,
             reserves_max_rows=self._last_reserves_max_rows,
+            reserves_scroll_dy_ref=self._last_reserves_scroll_dy_ref,
         )
         self._update_overlay_button()
 
@@ -2513,7 +3254,14 @@ class VaalBattlesApp:
         replace_active_battle: bool = False,
     ):
         if self._busy:
+            self._pending_resolve = {
+                "show_overlay": show_overlay,
+                "scan_time_s": scan_time_s,
+                "record_battle": record_battle,
+                "replace_active_battle": replace_active_battle,
+            }
             return
+        self._pending_resolve = None
         if self._last_screen_was_atlas and self.saved_pool and any(self.enemy_grid):
             self._run_pool_solver(
                 show_overlay=(show_overlay or self.overlay.visible),
@@ -2578,14 +3326,13 @@ class VaalBattlesApp:
         self._busy = False
         self.last_report = report
         self.last_solve_ms = solve_ms
-        scan_note = f"Scanned in {_format_seconds(scan_time_s)}  \u2022  " if scan_time_s is not None else ""
-        mode_note = "Exact exhaustive" if report.exhaustive else f"{report.evaluated_total:,} layouts screened + {report.full_sims} full sims"
+        scan_note = f"Scanned in {_format_seconds(scan_time_s)} · " if scan_time_s is not None else ""
         mc_note = (
-            f"  \u2022  {report.monte_carlo.simulations:,} MC sims ({_format_seconds(report.monte_carlo.elapsed_ms / 1000.0)})"
+            f" · {report.monte_carlo.simulations:,} Monte Carlo sims ({_format_seconds(report.monte_carlo.elapsed_ms / 1000.0)})"
             if report.monte_carlo is not None
             else ""
         )
-        self.status_var.set(f"{scan_note}Solved ({mode_note}) in {_format_seconds(solve_ms / 1000.0)}{mc_note}.")
+        self.status_var.set(f"{scan_note}Solved {report.evaluated_total:,} layouts in {_format_seconds(solve_ms / 1000.0)}{mc_note}")
         deployed_ids = {id(sq) for sq in report.best.player_grid if sq is not None}
         benched_sqs = [sq for sq in self.roster if sq is not None and sq.count > 0 and id(sq) not in deployed_ids]
         entry = build_battle_entry(
@@ -2597,6 +3344,7 @@ class VaalBattlesApp:
             gate_override=self.siege_slot_var.get(),
             required_power=int(self.last_required_power),
             benched=benched_sqs,
+            mission_name=self.current_mission_name,
         )
         self.session_log.record(
             "solve",
@@ -2613,6 +3361,11 @@ class VaalBattlesApp:
             self.session_log.add_battle(entry, replace_active=replace_active_battle)
             self._save_prefs()
         self._render_all()
+        pending = getattr(self, "_pending_resolve", None)
+        if pending is not None:
+            self._pending_resolve = None
+            self.run_solver(**pending)
+            return
 
         if show_overlay or self.overlay.visible:
             mon = self.last_monitor or get_poe2_monitor_rect()
@@ -2620,30 +3373,30 @@ class VaalBattlesApp:
             self._overlay_manual_pin = show_overlay and not is_poe2_in_foreground()
             self.overlay.render(report, self.last_scan, mon, hotkeys=self.hotkeys)
             self._update_overlay_button()
-            # Arm Battlefield combat watcher on every live Battlefield scan so battle-planning clutter
-            # (F1-F4, B1-B4, arrows, gate) always clears the moment START BATTLE disappears!
-            if (
-                self.last_scan is not None
-                and self.last_scan.screen_type == "battlefield"
-                and any(report.best.player_grid)
-                and any(report.best.enemy_grid)
-            ):
-                self._watch_live_battle = True
-                self._live_battle_active = False
-                self._live_miss_polls = 0
-                self._live_start_streak = 0
-                self._live_saw_prep = False
-                self._live_metric = "power"
-                self._live_e_init = int(self.last_scan.enemy_total_power or report.best.enemy_initial_power or 0)
-                self._live_p_init = int(self.last_scan.player_deployed_power or 0)
-                self._live_p_cap = max(
-                    int(self.last_scan.roster_total_power or 0),
-                    int(report.best.player_initial_power or 0),
-                    self._live_p_init,
-                )
-                self._live_p_last = self._live_p_init
-                self._live_e_last = self._live_e_init
-                self.last_live_update = None
+        # Arm Battlefield combat watcher on every live Battlefield scan (even when Auto-overlay is off)
+        # so Live Battle Win %, Battle Log Actual outcomes, and overlay cleanup all stay accurate.
+        if (
+            self.last_scan is not None
+            and self.last_scan.screen_type == "battlefield"
+            and any(report.best.player_grid)
+            and any(report.best.enemy_grid)
+        ):
+            self._watch_live_battle = True
+            self._live_battle_active = False
+            self._live_miss_polls = 0
+            self._live_start_streak = 0
+            self._live_saw_prep = False
+            self._live_metric = "power"
+            self._live_e_init = int(self.last_scan.enemy_total_power or report.best.enemy_initial_power or 0)
+            self._live_p_init = int(self.last_scan.player_deployed_power or 0)
+            self._live_p_cap = max(
+                int(self.last_scan.roster_total_power or 0),
+                int(report.best.player_initial_power or 0),
+                self._live_p_init,
+            )
+            self._live_p_last = self._live_p_init
+            self._live_e_last = self._live_e_init
+            self.last_live_update = None
 
     def toggle_overlay(self):
         if self.overlay.visible:
@@ -2659,17 +3412,18 @@ class VaalBattlesApp:
                 has_res = any(s.source == "reserve" for s in self.saved_pool)
                 if self._reserves_screen_open:
                     self.overlay.render_reserves_highlight(
-            self.last_loadout, self.saved_pool, mon, hotkeys=self.hotkeys,
-            reserves_x_offset_ref=self._last_reserves_x_offset_ref,
-            reserves_y_offset_ref=self._last_reserves_y_offset_ref,
-            reserves_max_rows=self._last_reserves_max_rows,
-        )
+                        self.last_loadout, self.saved_pool, mon, hotkeys=self.hotkeys,
+                        reserves_x_offset_ref=self._last_reserves_x_offset_ref,
+                        reserves_y_offset_ref=self._last_reserves_y_offset_ref,
+                        reserves_max_rows=self._last_reserves_max_rows,
+                        reserves_scroll_dy_ref=self._last_reserves_scroll_dy_ref,
+                    )
                 else:
                     self.overlay.render_atlas_summary(
                         self.last_loadout, self.saved_pool, mon,
                         scan=self.last_scan, has_reserves=has_res, hotkeys=self.hotkeys,
                     )
-                self._watch_reserves_overlay = bool(has_res and self.last_loadout.take_reserves)
+                self._watch_reserves_overlay = bool(has_res)
             elif self.last_report is None:
                 self.run_solver(show_overlay=True)
                 return
@@ -2695,17 +3449,21 @@ class VaalBattlesApp:
             on_done=lambda: (self.status_var.set("Saved overlay layout and exited Edit Mode."), self._update_overlay_button()),
         )
         self.status_var.set(
-            f"Overlay Edit Mode active — drag cards to move, drag edges/corners to resize, press [{self.hotkeys['edit_overlay']}] when done."
+            f"Overlay Edit Mode active: drag cards to move, drag edges or corners to resize, press {self.hotkeys['edit_overlay']} when done."
         )
         self._update_overlay_button()
 
     def _update_overlay_button(self):
         if hasattr(self, "overlay_btn") and self.overlay_btn.winfo_exists():
-            state = "ON" if self.overlay.visible else "OFF"
-            self.overlay_btn.configure(text=f"Overlay: {state} [{self.hotkeys['toggle_overlay']}]")
+            t = self.theme
+            self.overlay_btn.configure(
+                text="Overlay",
+                dot_color=t.green if self.overlay.visible else t.muted,
+                kbd=self.hotkeys["toggle_overlay"],
+            )
         self._update_tray_tooltip()
 
-    # ── Interactive Rendering ────────────────────────────────────────────────
+    # Interactive rendering
 
     def _render_all(self):
         self._render_outcome_banner()
@@ -2720,39 +3478,80 @@ class VaalBattlesApp:
             return self.last_report.baseline
         return self.last_report.best
 
+    def _draw_power_balance_bar(self, player_val: int, enemy_val: int):
+        c = getattr(self, "_power_bar_canvas", None)
+        if c is None or not c.winfo_exists():
+            return
+        c.delete("all")
+        t = self.theme
+        w, h = 136, 9
+        total = max(1, int(player_val) + int(enemy_val))
+        frac = max(0.0, min(1.0, float(player_val) / total))
+        if hasattr(self, "_pwr_ally_lbl") and self._pwr_ally_lbl.winfo_exists():
+            self._pwr_ally_lbl.configure(text=f"{int(player_val):,} Pwr")
+            self._pwr_enemy_lbl.configure(text=f"{int(enemy_val):,}")
+        draw_canvas_rounded_rect(c, 0, 1, w - 1, h - 1, radius=4, fill=t.panel, outline=t.line, width=1)
+        pw = int(round((w - 2) * frac))
+        if pw > 4:
+            draw_canvas_rounded_rect(c, 1, 2, 1 + pw, h - 2, radius=3, fill=t.green, outline="")
+        if pw < (w - 6):
+            draw_canvas_rounded_rect(c, 1 + pw, 2, w - 1, h - 2, radius=3, fill=t.red, outline="")
+
     def _render_outcome_banner(self):
         t = self.theme
+        m_name = getattr(self, "current_mission_name", "").strip()
+        if hasattr(self, "_board_mission_lbl") and self._board_mission_lbl.winfo_exists():
+            self._board_mission_lbl.configure(text=f"  ·  {m_name}" if m_name else "")
+        elif hasattr(self, "_board_title_lbl") and self._board_title_lbl.winfo_exists():
+            self._board_title_lbl.configure(
+                text=f"Battlefield deployment · {m_name}" if m_name else "Battlefield deployment"
+            )
+        if hasattr(self, "outcome_saved_lbl") and self.outcome_saved_lbl.winfo_exists():
+            self.outcome_saved_lbl.pack_forget()
+
+        def _set_verdict(text: str, col: str, ci_txt: str = "", show_check: bool = True):
+            self.outcome_verdict_lbl.configure(
+                text=text, fg=col,
+                bg=mix_hex(t.panel_2, col, 0.22),
+                border=mix_hex(t.panel_2, col, 0.60),
+                icon="check" if show_check else None,
+            )
+            if hasattr(self, "_verdict_ci_lbl") and self._verdict_ci_lbl.winfo_exists():
+                self._verdict_ci_lbl.configure(text=ci_txt)
+
+        def _set_kpis(loss_main: str, loss_sub: str, cost_main: str, cost_sub: str):
+            if hasattr(self, "_kpi_losses_lbl") and self._kpi_losses_lbl.winfo_exists():
+                self._kpi_losses_lbl.configure(text=loss_main)
+            if hasattr(self, "_kpi_losses_sub_lbl") and self._kpi_losses_sub_lbl.winfo_exists():
+                self._kpi_losses_sub_lbl.configure(text=loss_sub)
+            if hasattr(self, "_kpi_cost_lbl") and self._kpi_cost_lbl.winfo_exists():
+                self._kpi_cost_lbl.configure(text=cost_main)
+            if hasattr(self, "_kpi_cost_sub_lbl") and self._kpi_cost_sub_lbl.winfo_exists():
+                self._kpi_cost_sub_lbl.configure(text=cost_sub)
+
         if self._live_battle_active and self.last_live_update is not None:
             upd = self.last_live_update
             pct = upd.win_rate * 100.0
             if upd.status == "victory":
-                self.outcome_verdict_lbl.configure(text="LIVE VICTORY", fg=t.green)
+                _set_verdict("LIVE VICTORY", t.green)
             elif upd.status == "defeat":
-                self.outcome_verdict_lbl.configure(text="LIVE DEFEAT", fg=t.red)
+                _set_verdict("LIVE DEFEAT", t.red, show_check=False)
             else:
                 v_col = t.green if pct >= 85.0 else (t.gold if pct >= 55.0 else t.red)
-                self.outcome_verdict_lbl.configure(text=f"LIVE {pct:.1f}% WIN", fg=v_col)
-            focus_part = (
-                f"   \u2022   \u2316 Focus: E{SHORT_SLOT_LABELS[upd.focus_slot]} {upd.focus_troop_name}"
-                if (upd.status == "fighting" and 0 <= upd.focus_slot < NUM_SLOTS and upd.focus_troop_name)
-                else ""
-            )
-            unit_lbl = "Troops" if self._live_metric == "troops" else "Power"
-            self.outcome_stats_lbl.configure(
-                text=(
-                    f"Live {unit_lbl}: YOU {upd.player_power_now:,}/{upd.player_power_init:,} ({upd.player_pct * 100.0:.0f}%)  "
-                    f"vs  ENEMY {upd.enemy_power_now:,}/{upd.enemy_power_init:,} ({upd.enemy_pct * 100.0:.0f}%){focus_part}"
-                ),
-                fg=t.text,
-            )
+                _set_verdict(f"LIVE {fmt_win_pct(upd.win_rate)} WIN", v_col)
+            self._draw_power_balance_bar(upd.player_power_now, upd.enemy_power_now)
+            focus_txt = f"Focus: E{SHORT_SLOT_LABELS[upd.focus_slot]} {upd.focus_troop_name}" if (0 <= upd.focus_slot < NUM_SLOTS and upd.focus_troop_name) else "Tracking live"
+            _set_kpis(f"YOU {upd.player_pct * 100:.0f}% vs EN {upd.enemy_pct * 100:.0f}%", "", focus_txt, "")
             return
 
         res = self._displayed_battle()
         if res is None:
-            self.outcome_verdict_lbl.configure(text="NO BATTLE", fg=t.muted)
-            self.outcome_stats_lbl.configure(text="Add troops or scan a Reserves / Atlas Map / Battlefield screen")
+            _set_verdict("NO BATTLE", t.muted, show_check=False)
+            self._draw_power_balance_bar(0, 0)
+            _set_kpis("Press F7 to scan", "", "--", "")
             return
 
+        self._draw_power_balance_bar(res.player_initial_power, res.enemy_initial_power)
         mc = (
             self.last_report.monte_carlo
             if (self.view_mode == "optimal" and self.last_report is not None)
@@ -2761,68 +3560,76 @@ class VaalBattlesApp:
         if mc is not None:
             pct = mc.win_rate * 100.0
             v_col = t.green if pct >= 95.0 else (t.gold if pct >= 70.0 else t.red)
-            self.outcome_verdict_lbl.configure(text=f"{pct:.1f}% WIN", fg=v_col)
+            _set_verdict(f"{fmt_win_pct(mc.win_rate)} WIN", v_col, f"±{mc.ci99_half_width * 100.0:.2f}%", show_check=(pct >= 70.0))
         elif res.victory:
-            self.outcome_verdict_lbl.configure(text="VICTORY", fg=t.green)
+            _set_verdict("VICTORY", t.green)
         else:
-            self.outcome_verdict_lbl.configure(text="DEFEAT", fg=t.red)
+            _set_verdict("DEFEAT", t.red, show_check=False)
 
-        delta = ""
         if (
             self.view_mode == "optimal"
             and self.last_report is not None
             and self.last_report.baseline is not None
             and self.last_report.baseline.player_initial_power > 0
+            and hasattr(self, "outcome_saved_lbl")
         ):
             saved_p = self.last_report.baseline.player_lost_power - res.player_lost_power
             saved_g = self.last_report.baseline.player_lost_gold - res.player_lost_gold
             if saved_p > 0:
-                delta = f"   \u2022   Saved +{saved_p:,} Pwr (+{saved_g:,}g) vs Current!"
+                self.outcome_saved_lbl.configure(text=f"Saved +{saved_p:,} Pwr (+{saved_g:,}g)")
+                self.outcome_saved_lbl.pack(side="right", padx=(8, 0))
             elif saved_p == 0 and res.victory:
-                delta = "   \u2022   Already optimal!"
+                self.outcome_saved_lbl.configure(text="Already optimal")
+                self.outcome_saved_lbl.pack(side="right", padx=(8, 0))
 
         if mc is not None:
-            focus_txt = ""
-            if 0 <= mc.focus_slot < NUM_SLOTS and mc.focus_troop_name:
-                focus_txt = f"   \u2022   \u2316 Focus: E{SHORT_SLOT_LABELS[mc.focus_slot]} {mc.focus_troop_name}"
-            txt = (
-                f"Power {res.player_initial_power:,} vs {res.enemy_initial_power:,}   \u2022   "
-                f"Losses: {mc.losses_p10:,}\u2013{mc.losses_p90:,} (med {mc.losses_p50:,})   \u2022   "
-                f"{_format_sims_short(mc.simulations)} sims (\u00b1{mc.ci99_half_width * 100.0:.2f}%){focus_txt}{delta}"
-            )
+            l_main = f"{abs(int(mc.losses_p10)):,}\u2013{abs(int(mc.losses_p90)):,}"
+            l_sub = f" (med {abs(int(mc.losses_p50)):,})"
+            abs_g = abs(int(mc.lost_gold_p50))
+            g_str = f"-{abs_g / 1000.0:.1f}k g" if abs_g >= 1000 else f"-{abs_g:,}g"
+            abs_p50 = abs(int(mc.lost_power_p50))
+            abs_p90 = abs(int(getattr(mc, "lost_power_p90", abs_p50)))
+            p_range = f"-{abs_p50:,} to -{abs_p90:,} pwr" if abs_p90 > abs_p50 else f"-{abs_p50:,} pwr"
+            _set_kpis(l_main, l_sub, p_range, f" · {g_str}")
         else:
-            txt = (
-                f"Power {res.player_initial_power:,} vs {res.enemy_initial_power:,}   \u2022   "
-                f"Losses: {res.player_permanent_losses} troops (-{res.player_lost_power:,} Pwr / -{res.player_lost_gold:,}g){delta}"
-            )
-        self.outcome_stats_lbl.configure(text=txt, fg=t.text)
+            abs_p = abs(int(res.player_lost_power))
+            abs_g = abs(int(res.player_lost_gold))
+            _set_kpis(f"{abs(int(res.player_permanent_losses)):,} troops", "", f"-{abs_p:,} pwr", f" · -{abs_g:,}g")
 
     def _make_circle_icon(self, filename: str, size: int, ring_hex: str) -> ImageTk.PhotoImage:
         cache = getattr(self, "_circle_photo_cache", None)
-        key = (filename, int(size), ring_hex)
+        rounded = is_rounded_ui()
+        key = (filename, int(size), ring_hex, rounded)
         if cache is not None and key in cache:
             return cache[key]
         pad = 3
         tot = size + pad * 2
         img = Image.new("RGBA", (tot, tot), (0, 0, 0, 0))
         src = load_portrait_pil(filename, medium=False, size=(size, size))
-        mask = Image.new("L", (size, size), 0)
-        ImageDraw.Draw(mask).ellipse((1, 1, size - 2, size - 2), fill=255)
-        img.paste(src, (pad, pad), mask)
         dr = ImageDraw.Draw(img)
         r, g, b, _ = hex_to_rgba(ring_hex)
-        dr.ellipse((1, 1, tot - 2, tot - 2), outline=(18, 16, 18, 255), width=3)
-        dr.ellipse((2, 2, tot - 3, tot - 3), outline=(r, g, b, 255), width=2)
+        if rounded:
+            mask = Image.new("L", (size, size), 0)
+            ImageDraw.Draw(mask).ellipse((1, 1, size - 2, size - 2), fill=255)
+            img.paste(src, (pad, pad), mask)
+            dr.ellipse((1, 1, tot - 2, tot - 2), outline=(14, 12, 14, 255), width=3)
+            dr.ellipse((2, 2, tot - 3, tot - 3), outline=(r, g, b, 255), width=2)
+        else:
+            img.paste(src, (pad, pad))
+            dr.rectangle((1, 1, tot - 2, tot - 2), outline=(14, 12, 14, 255), width=3)
+            dr.rectangle((2, 2, tot - 3, tot - 3), outline=(r, g, b, 255), width=2)
         ph = ImageTk.PhotoImage(img, master=self.root)
         if cache is not None:
-            if len(cache) >= 160:
+            if len(cache) >= 180:
                 cache.clear()
             cache[key] = ph
         return ph
 
-    def _get_card_photo(self, filename: str, size: int = 56) -> ImageTk.PhotoImage:
+    def _get_card_photo(self, filename: str, size: int = 46, bg_hex: str | None = None) -> ImageTk.PhotoImage:
         cache = getattr(self, "_card_photo_cache", None)
-        key = (filename, int(size), int(size))
+        corners = get_ui_corners()
+        bg_key = bg_hex or self.theme.panel_2
+        key = (filename, int(size), bg_key, corners)
         if cache is not None and key in cache:
             return cache[key]
         raw = load_portrait_pil(filename, medium=True)
@@ -2830,10 +3637,20 @@ class VaalBattlesApp:
         side = min(iw, ih)
         x0 = (iw - side) // 2
         y0 = (ih - side) // 2
-        im = raw.crop((x0, y0, x0 + side, y0 + side)).resize((size, size), Image.Resampling.LANCZOS)
+        im = raw.crop((x0, y0, x0 + side, y0 + side)).resize((size, size), Image.Resampling.LANCZOS).convert("RGBA")
+        rad = ui_radius(8)
+        if rad > 0:
+            aa = 4
+            sw = size * aa
+            mask = Image.new("L", (sw, sw), 0)
+            ImageDraw.Draw(mask).rounded_rectangle((0, 0, sw - 1, sw - 1), radius=rad * aa, fill=255)
+            mask_sm = mask.resize((size, size), Image.Resampling.LANCZOS)
+            out = Image.new("RGBA", (size, size), hex_to_rgba(bg_key, 255))
+            out.paste(im, (0, 0), mask_sm)
+            im = out
         ph = ImageTk.PhotoImage(im, master=self.root)
         if cache is not None:
-            if len(cache) >= 160:
+            if len(cache) >= 180:
                 cache.clear()
             cache[key] = ph
         return ph
@@ -2842,38 +3659,59 @@ class VaalBattlesApp:
         c = self.board_canvas
         if not c.winfo_exists():
             return
-        w = max(200, c.winfo_width())
-        h = max(200, c.winfo_height())
+        host = getattr(self, "_board_host", None)
+        if host is not None and host.winfo_exists():
+            hw, hh = host.winfo_width(), host.winfo_height()
+            if hw >= 2 and hh >= 2 and getattr(self, "_board_resize_job", None) is None:
+                apply_vp = getattr(self, "_apply_board_viewport", None)
+                if callable(apply_vp):
+                    apply_vp(hw, hh)
+                w, h = max(200, hw), max(200, hh)
+            else:
+                aw, ah = getattr(self, "_board_applied_size", (0, 0))
+                w = max(200, aw if aw >= 2 else c.winfo_width())
+                h = max(200, ah if ah >= 2 else c.winfo_height())
+        else:
+            w = max(200, c.winfo_width())
+            h = max(200, c.winfo_height())
         c.delete("all")
         self._canvas_photos.clear()
         self._slot_hitboxes: list[tuple[str, int, float, float, float]] = []
+        self._hover_slot = None
+        self._hover_ring_id = None
 
         t = self.theme
-        # Battlefield atmospheric ground + central diagonal canal separating Your Army (bottom-left) & Enemy (top-right)
-        c.create_rectangle(0, 0, w, h, fill="#161813", outline="")
+        rounded = is_rounded_ui()
+        # Battlefield atmospheric ground + subtle tactical grid + wider blue diagonal river separating Allies & Enemies
+        ally_floor = mix_hex(t.ink, "#161c17", 0.45)
+        enemy_floor = mix_hex(t.ink, "#211518", 0.55)
+        c.create_rectangle(0, 0, w, h, fill=ally_floor, outline="")
+        c.create_polygon(w * 0.335, 0, w, 0, w, h, w * 0.615, h, fill=enemy_floor, outline="")
 
-        # Subtle turf/terrain polygons
-        c.create_polygon(0, 0, w, 0, w, h * 0.88, w * 0.24, 0, fill="#1a1815", outline="")
-        # Diagonal canal (aligned cleanly with zoomed-out player/enemy frontlines!)
+        grid_col = mix_hex(t.ink, t.line, 0.22)
+        for gx in range(36, w, 40):
+            c.create_line(gx, 0, gx, h, fill=grid_col, width=1)
+        for gy in range(36, h, 40):
+            c.create_line(0, gy, w, gy, fill=grid_col, width=1)
+
+        # Translucent blue diagonal river (centerline x = 0.335 + 0.28 * y)
         c.create_polygon(
-            w * 0.18, 0,
-            w * 0.29, 0,
-            w * 0.91, h,
-            w * 0.77, h,
-            fill="#142329", outline="#3c4640", width=2,
+            w * 0.312, 0,
+            w * 0.358, 0,
+            w * 0.638, h,
+            w * 0.592, h,
+            fill="#112734", outline="#285870", width=1.4,
         )
-        # Water shimmer centerline
-        c.create_line(w * 0.235, 0, w * 0.84, h, fill="#203942", width=3, dash=(14, 10))
+        c.create_line(w * 0.335, 0, w * 0.615, h, fill="#266482", width=2, dash=(14, 10))
 
-        # Corner side headers
-        c.create_text(
-            16, h - 18, anchor="sw", text="YOUR DEPLOYMENT (FRONT & BACK)",
-            fill=t.accent_hi, font=(t.title_font, 10, "bold"),
+        # Calm rounded/square territory pills (matching vaalbattles_after.png!)
+        draw_canvas_rounded_rect(c, 14, h - 34, 142, h - 12, radius=9, fill=t.panel, outline=t.line, width=1)
+        c.create_text(78, h - 23, text="YOUR DEPLOYMENT", fill=t.muted, font=("Segoe UI", 7, "bold"))
+        draw_canvas_rounded_rect(
+            c, w - 142, 12, w - 14, 34, radius=9,
+            fill=mix_hex(t.panel, t.red, 0.14), outline=mix_hex(t.line, t.red, 0.45), width=1,
         )
-        c.create_text(
-            w - 16, 16, anchor="ne", text="ENEMY FORMATION (CLICK TO EDIT)",
-            fill=t.red, font=(t.title_font, 10, "bold"),
-        )
+        c.create_text(w - 78, 23, text="ENEMY FORMATION", fill=mix_hex(t.muted, t.red, 0.68), font=("Segoe UI", 7, "bold"))
 
         res = self._displayed_battle()
         p_grid = res.player_grid if res is not None else tuple(self.current_player_grid)
@@ -2882,13 +3720,17 @@ class VaalBattlesApp:
         p_pts = [(nx * w, ny * h) for nx, ny in _CANVAS_PLAYER_POS]
         e_pts = [(nx * w, ny * h) for nx, ny in _CANVAS_ENEMY_POS]
 
-        # 1. Draw subtle lane connector tracks across the canal (Col 1..4)
+        # Generous zoomed-in portraits with clean vertical breathing room
+        icon_sz = max(42, min(52, int(min(w, h) * 0.084)))
+        rad = icon_sz * 0.5 + 3
+
+        # 1. Subtle lane connector tracks across the river (Col 1..4)
         for col in range(NUM_COLS):
             px, py = p_pts[col]
             ex, ey = e_pts[col]
-            c.create_line(px, py, ex, ey, fill="#2a2d27", width=1, dash=(3, 5))
+            c.create_line(px, py, ex, ey, fill=mix_hex(t.ink, t.line, 0.48), width=1, dash=(3, 6))
 
-        # 2. Draw glowing synergy links on player side (Fire/Lightning Empower, Endurance, Invigorated, Intangible, Inspired)
+        # 2. Glowing bowed allied buff / synergy dashed links on player side (route cleanly around pills & labels!)
         for slot, sq in enumerate(p_grid):
             if sq is None:
                 continue
@@ -2898,7 +3740,7 @@ class VaalBattlesApp:
             if tr.empower_fire:
                 for nb in ADJACENT_SLOTS[slot]:
                     if p_grid[nb] is not None and p_grid[nb].troop.is_melee:
-                        links.append((nb, "#ff8b3d"))
+                        links.append((nb, "#ff9c47"))
             if tr.empower_lightning:
                 for nb in ADJACENT_SLOTS[slot]:
                     if p_grid[nb] is not None and p_grid[nb].troop.is_melee:
@@ -2916,10 +3758,20 @@ class VaalBattlesApp:
                         links.append((al, "#d49bff"))
             for dst, col in links:
                 x1, y1 = p_pts[dst]
-                c.create_line(x0, y0, x1, y1, fill=col, width=3, dash=(6, 4))
+                same_line = (slot < NUM_COLS) == (dst < NUM_COLS)
+                if same_line:
+                    # Bow well clear of the slot pill & nameplate into the open corridor left of the line
+                    mx = min(x0, x1) - 52.0
+                    my = (y0 + y1) * 0.5
+                    c.create_line(x0 - rad * 0.65, y0, mx, my, x1 - rad * 0.65, y1, fill=col, width=2.4, dash=(6, 4), smooth=True)
+                else:
+                    mx = (x0 + x1) * 0.5
+                    my = (y0 + y1) * 0.5 - 24.0
+                    c.create_line(x0, y0, mx, my, x1, y1, fill=col, width=2.4, dash=(6, 4), smooth=True)
 
-        # 3. Draw active counter / daze / block-break attack arrows across the canal!
+        # 3. Clean arrowless curved dashed counter lines across the river (matching vaalbattles_after.png)
         if res is not None:
+            curve_idx = 0
             for col in range(NUM_COLS):
                 for p_s in (col, NUM_COLS + col):
                     oc = res.player_outcomes.get(p_s)
@@ -2932,11 +3784,26 @@ class VaalBattlesApp:
                         if e_grid[target_e] is not None:
                             x0, y0 = p_pts[p_s]
                             x1, y1 = e_pts[target_e]
-                            c.create_line(x0, y0, x1, y1, fill="#e8b85c", width=2, arrow=tk.LAST, dash=(5, 4))
+                            dx, dy = x1 - x0, y1 - y0
+                            dist = max(1.0, math.hypot(dx, dy))
+                            ux, uy = dx / dist, dy / dist
+                            sx, sy = x0 + ux * (rad + 4), y0 + uy * (rad + 4)
+                            ex_t, ey_t = x1 - ux * (rad + 4), y1 - uy * (rad + 4)
+                            px_n, py_n = -uy, ux
+                            bow = (20.0 if (curve_idx % 2 == 0) else -20.0)
+                            if p_s >= NUM_COLS:
+                                # Bow backline cross-river lines gracefully downward beneath the frontline nameplate
+                                bow = 82.0
+                            mx = (sx + ex_t) * 0.5 + px_n * bow
+                            my = (sy + ey_t) * 0.5 + py_n * bow
+                            arr_col = "#56e391" if ("2.0x" in note or "4.0x" in note) else "#e8b85c"
+                            c.create_line(
+                                sx, sy, mx, my, ex_t, ey_t,
+                                fill=arr_col, width=2.2, dash=(6, 4), smooth=True,
+                            )
+                            curve_idx += 1
 
-        # 4. Draw all 8 Enemy slots + 8 Player slots (slightly zoomed out so EB1 never clips at the top)
-        icon_sz = max(32, min(48, int(min(w, h) * 0.076)))
-        rad = icon_sz * 0.5 + 4
+        # 4. Draw all 8 Enemy slots + 8 Player slots (bold portraits, tucked capsules, 4px rounded HP bars)
         focus_enemy_slot = (
             self.last_report.monte_carlo.focus_slot
             if (
@@ -2946,6 +3813,9 @@ class VaalBattlesApp:
             )
             else -1
         )
+        name_font = tkfont.Font(family="Segoe UI", size=8, weight="bold")
+        tag_font = tkfont.Font(family="Segoe UI", size=7, weight="bold")
+        cap_font = tkfont.Font(family="Segoe UI", size=7, weight="bold")
 
         for side_name, grid, pts, outcomes in (
             ("enemy", e_grid, e_pts, res.enemy_outcomes if res else {}),
@@ -2957,86 +3827,115 @@ class VaalBattlesApp:
                 self._slot_hitboxes.append((side_name, slot, cx, cy, rad + 10))
                 slot_code = (f"E{SHORT_SLOT_LABELS[slot]}" if side_name == "enemy" else SHORT_SLOT_LABELS[slot])
                 is_focus = (side_name == "enemy" and sq is not None and slot == focus_enemy_slot)
-                ring = "#ff3b5c" if is_focus else ("#c95a5a" if side_name == "enemy" else SLOT_COLORS[slot])
+                ring = "#ff3b5c" if is_focus else ("#d05e64" if side_name == "enemy" else SLOT_COLORS[slot])
 
                 if sq is None:
-                    # If this Backline slot is reserved for the Siege Weapon, render a golden Siege badge!
                     if side_name == "player" and res is not None and slot == res.siege_slot:
                         sph = _siege_badge_photo(icon_sz, "#f5c249", self.root)
                         self._canvas_photos.append(sph)
                         c.create_image(cx, cy, image=sph)
-                        top_tag = f"{slot_code}  (SIEGE)"
-                        tw = max(34, len(top_tag) * 3.6 + 8)
-                        ty = cy - rad - 8
-                        c.create_rectangle(cx - tw, ty - 8, cx + tw, ty + 8, fill="#1c1408", outline="#f5c249", width=2)
-                        c.create_text(cx, ty, text=top_tag, fill="#f5c249", font=("Segoe UI", 8, "bold"))
-                        ny = cy + rad + 9
-                        c.create_rectangle(cx - 58, ny - 9, cx + 58, ny + 9, fill="#18120a", outline="#f5c249", width=1)
+                        top_tag = f"{slot_code} · SIEGE"
+                        tw = max(32, cap_font.measure(top_tag) * 0.5 + 8)
+                        ty = cy - rad - 3
+                        draw_canvas_rounded_rect(c, cx - tw, ty - 7, cx + tw, ty + 7, radius=6, fill="#1c1408", outline="#f5c249", width=1.2)
+                        c.create_text(cx, ty, text=top_tag, fill="#f5c249", font=("Segoe UI", 7, "bold"))
+                        ny = cy + rad + 10
+                        draw_canvas_rounded_rect(c, cx - 50, ny - 9, cx + 50, ny + 9, radius=6, fill="#18120a", outline="#f5c249", width=1.2)
                         c.create_text(cx, ny, text="Siege Weapon", fill="#fff0c4", font=("Segoe UI", 8, "bold"))
-                        by = ny + 17
-                        c.create_rectangle(cx - 52, by - 7, cx + 52, by + 7, fill="#1c1510", outline="#f5c249", width=1)
-                        c.create_text(cx, by, text="Shielded Backline", fill="#f5c249", font=("Segoe UI", 7, "bold"))
                         continue
-                    # Empty dashed deployment slot rectangle/circle
-                    c.create_oval(cx - rad, cy - rad, cx + rad, cy + rad, fill="#1c1c1a", outline="#4a4842", width=1, dash=(4, 3))
-                    c.create_text(cx, cy, text=f"{slot_code}\n+", fill="#706d64", font=("Segoe UI", 8, "bold"), justify="center")
+                    empty_fill = mix_hex(t.panel, t.ink, 0.35)
+                    if rounded:
+                        c.create_oval(cx - rad, cy - rad, cx + rad, cy + rad, fill=empty_fill, outline=t.panel_border, width=1.4, dash=(4, 3))
+                    else:
+                        c.create_rectangle(cx - rad, cy - rad, cx + rad, cy + rad, fill=empty_fill, outline=t.panel_border, width=1.4, dash=(4, 3))
+                    c.create_text(cx, cy, text=f"{slot_code}\n+", fill=mix_hex(t.muted, t.text, 0.35), font=("Segoe UI", 8, "bold"), justify="center")
                     continue
 
-                # Portrait circle
+                if is_focus:
+                    # Glowing concentric crimson aura behind focus portrait
+                    fr_out = rad + 7
+                    fr_mid = rad + 3
+                    aura_col = mix_hex(t.ink, "#ff3b5c", 0.38)
+                    if rounded:
+                        c.create_oval(cx - fr_out, cy - fr_out, cx + fr_out, cy + fr_out, outline=aura_col, width=2.4)
+                        c.create_oval(cx - fr_mid, cy - fr_mid, cx + fr_mid, cy + fr_mid, outline="#ff3b5c", width=2.2)
+                    else:
+                        c.create_rectangle(cx - fr_out, cy - fr_out, cx + fr_out, cy + fr_out, outline=aura_col, width=2.4)
+                        c.create_rectangle(cx - fr_mid, cy - fr_mid, cx + fr_mid, cy + fr_mid, outline="#ff3b5c", width=2.2)
+
                 ph = self._make_circle_icon(sq.troop.portrait_small, icon_sz, ring)
                 self._canvas_photos.append(ph)
                 c.create_image(cx, cy, image=ph)
 
-                # Priority Focus Target crimson crosshair reticle around deadliest enemy squad
-                if is_focus:
-                    fr = rad + 4
-                    c.create_oval(cx - fr, cy - fr, cx + fr, cy + fr, outline="#ff3b5c", width=3)
-                    tick = 8
-                    c.create_line(cx - fr - tick, cy, cx - fr + 3, cy, fill="#ff3b5c", width=2)
-                    c.create_line(cx + fr - 3, cy, cx + fr + tick, cy, fill="#ff3b5c", width=2)
-                    c.create_line(cx, cy - fr - tick, cx, cy - fr + 3, fill="#ff3b5c", width=2)
-                    c.create_line(cx, cy + fr - 3, cx, cy + fr + tick, fill="#ff3b5c", width=2)
-
-                # Top badge: Slot code + Roster/Reserve source code or inferred "?" marker
+                # Compact top slot capsule tucked snugly onto upper rim
                 top_tag = slot_code
                 if is_focus:
-                    top_tag = f"\u2316 FOCUS {slot_code}"
+                    top_tag = f"FOCUS {slot_code}"
                 elif side_name == "player":
                     if sq.source == "reserve" and sq.reserve_index >= 0:
                         rr, cc = divmod(sq.reserve_index, 4)
-                        top_tag = f"{slot_code}  (R{rr + 1}-C{cc + 1})"
+                        top_tag = f"{slot_code} · R{rr + 1}-C{cc + 1}"
                     elif 0 <= sq.roster_index < len(_ROSTER_CODES):
-                        top_tag = f"{slot_code}  ({_ROSTER_CODES[sq.roster_index]})"
+                        top_tag = f"{slot_code} · {_ROSTER_CODES[sq.roster_index]}"
                 elif side_name == "enemy" and self.last_scan and slot in self.last_scan.enemy_slots and self.last_scan.enemy_slots[slot].inferred:
                     top_tag = f"{slot_code} ?"
 
-                tw = max(24, len(top_tag) * 3.6 + 8)
-                ty = cy - rad - (11 if is_focus else 8)
-                c.create_rectangle(
-                    cx - tw, ty - 8, cx + tw, ty + 8,
-                    fill=("#2a0912" if is_focus else "#121011"),
-                    outline=ring, width=(2 if is_focus else 1),
+                tw = max(20, cap_font.measure(top_tag) * 0.5 + (14 if is_focus else 8))
+                ty = cy - rad - (11 if is_focus else 7)
+                draw_canvas_rounded_rect(
+                    c, cx - tw, ty - 6.5, cx + tw, ty + 6.5, radius=6,
+                    fill=("#320b15" if is_focus else t.panel),
+                    outline=ring, width=(1.6 if is_focus else 1.2),
                 )
-                c.create_text(cx, ty, text=top_tag, fill=("#ff94a6" if is_focus else ring), font=("Segoe UI", 8, "bold"))
-
-                # Bottom nameplate: Troop name + count + surviving count
-                oc = outcomes.get(slot)
-                disp_name = sq.display_name
-                short_name = disp_name if len(disp_name) <= 17 else disp_name[:15] + ".."
-                if oc is not None:
-                    surv_str = f"{oc.surviving_count:,}/{oc.initial_count:,}"
-                    name_line = f"{short_name} ({surv_str})"
-                    name_col = t.green if (side_name == "player" and oc.permanent_losses == 0) else (t.red if oc.surviving_count == 0 else t.text)
+                if is_focus:
+                    draw_canvas_crosshair(c, cx - tw + 8, ty, 3.0, "#ff859a", width=1.2)
+                    c.create_text(cx + 5, ty, text=top_tag, fill="#ff9eb0", font=("Segoe UI", 7, "bold"))
                 else:
-                    name_line = f"{short_name} ({sq.count:,})"
-                    name_col = t.text
+                    c.create_text(cx, ty, text=top_tag, fill=ring, font=("Segoe UI", 7, "bold"))
 
-                nw = max(46, len(name_line) * 3.3 + 10)
-                ny = cy + rad + 9
-                c.create_rectangle(cx - nw, ny - 9, cx + nw, ny + 9, fill="#131012", outline=t.line, width=1)
-                c.create_text(cx, ny, text=name_line, fill=name_col, font=("Segoe UI", 8, "bold"))
+                # Crisp readable nameplate (white unit name + status-colored count) + 4px rounded HP bar cleanly below descenders
+                oc = outcomes.get(slot)
+                short_name = _short_troop_label(sq.display_name, 14)
+                if oc is not None:
+                    cnt_str = f" {oc.surviving_count:,}/{oc.initial_count:,}"
+                    surv_frac = max(0.0, min(1.0, oc.surviving_count / max(1, oc.initial_count)))
+                    cnt_col = t.green if (side_name == "player" and oc.permanent_losses == 0) else (t.red if oc.surviving_count == 0 else (t.gold if surv_frac < 0.75 else t.green))
+                    bar_col = t.green if surv_frac >= 0.75 else (t.gold if surv_frac >= 0.35 else t.red)
+                else:
+                    cnt_str = f" ({sq.count:,})"
+                    surv_frac = 1.0
+                    cnt_col = t.accent_hi
+                    bar_col = t.accent
 
-                # Third compact badge: top buff / matchup / debuff callout
+                name_w = name_font.measure(short_name)
+                cnt_w = name_font.measure(cnt_str)
+                tot_txt_w = name_w + cnt_w
+                nw = max(46, min(78, tot_txt_w * 0.5 + 8))
+                ny = cy + rad + 11
+                # Measure river at the narrowest edge of the nameplate so ZERO corner ever grazes the river bank
+                river_y_check = (ny - 9) if side_name == "player" else (ny + 14)
+                river_x = (0.335 + 0.28 * (river_y_check / max(1.0, float(h)))) * w
+                river_half = w * 0.025 + 12.0
+                nx_c = cx
+                if side_name == "player":
+                    max_rx = river_x - river_half
+                    if nx_c + nw > max_rx:
+                        nx_c = max(nw + 6, max_rx - nw)
+                else:
+                    min_lx = river_x + river_half
+                    if nx_c - nw < min_lx:
+                        nx_c = min(w - nw - 6, min_lx + nw)
+                draw_canvas_rounded_rect(c, nx_c - nw, ny - 9, nx_c + nw, ny + 14, radius=6, fill=t.panel, outline=t.line, width=1)
+                tx_start = nx_c - tot_txt_w * 0.5
+                c.create_text(tx_start, ny - 3, text=short_name, fill=t.text, font=("Segoe UI", 8, "bold"), anchor="w")
+                c.create_text(tx_start + name_w, ny - 3, text=cnt_str, fill=cnt_col, font=("Segoe UI", 8, "bold"), anchor="w")
+                bx0, bx1 = nx_c - nw + 5, nx_c + nw - 5
+                draw_canvas_rounded_rect(c, bx0, ny + 7, bx1, ny + 11, radius=2, fill=t.panel_3, outline="")
+                if surv_frac > 0.0:
+                    fill_x1 = max(bx0 + 4, bx0 + (bx1 - bx0) * surv_frac)
+                    draw_canvas_rounded_rect(c, bx0, ny + 7, fill_x1, ny + 11, radius=2, fill=bar_col, outline="")
+
+                # Crisp buff / matchup chip dynamically sized with zero river crossing and clean gap above next slot
                 tag_txt = ""
                 tag_fg = t.accent_hi
                 if oc is not None:
@@ -3044,16 +3943,71 @@ class VaalBattlesApp:
                         tag_txt = oc.buff_notes[0]
                         tag_fg = "#ffbe6b"
                     elif oc.matchup_notes:
-                        tag_txt = oc.matchup_notes[0]
+                        tag_txt = _short_matchup_tag(oc.matchup_notes[0])
                         tag_fg = t.green if side_name == "player" else t.red
                     elif oc.debuff_notes:
-                        tag_txt = oc.debuff_notes[0]
+                        tag_txt = _short_matchup_tag(oc.debuff_notes[0])
                         tag_fg = t.red
                 if tag_txt:
-                    bw = max(40, len(tag_txt) * 3.1 + 8)
-                    by = ny + 17
-                    c.create_rectangle(cx - bw, by - 7, cx + bw, by + 7, fill="#1c1518", outline=tag_fg, width=1)
-                    c.create_text(cx, by, text=tag_txt, fill=tag_fg, font=("Segoe UI", 7, "bold"))
+                    bw = max(38, tag_font.measure(tag_txt) * 0.5 + 8)
+                    bx_c = cx
+                    by = ny + 21
+                    river_x_b = (0.335 + 0.28 * ((by - 6 if side_name == "player" else by + 6) / max(1.0, float(h)))) * w
+                    if side_name == "player":
+                        max_rx_b = river_x_b - river_half
+                        if bx_c + bw > max_rx_b:
+                            bx_c = max(bw + 6, max_rx_b - bw)
+                    else:
+                        min_lx_b = river_x_b + river_half
+                        if bx_c - bw < min_lx_b:
+                            bx_c = min(w - bw - 6, min_lx_b + bw)
+                    draw_canvas_rounded_rect(
+                        c, bx_c - bw, by - 5.5, bx_c + bw, by + 5.5, radius=5,
+                        fill=mix_hex(t.panel_2, tag_fg, 0.16), outline=mix_hex(t.panel_2, tag_fg, 0.62), width=1,
+                    )
+                    c.create_text(bx_c, by, text=tag_txt, fill=tag_fg, font=("Segoe UI", 7, "bold"))
+
+    def _on_board_motion(self, event):
+        hit = None
+        for side_name, slot, cx, cy, r in getattr(self, "_slot_hitboxes", ()):
+            if (event.x - cx) ** 2 + (event.y - cy) ** 2 <= r * r:
+                hit = (side_name, slot, cx, cy, r - 6)
+                break
+        key = (hit[0], hit[1]) if hit is not None else None
+        if key == self._hover_slot:
+            return
+        self._hover_slot = key
+        c = self.board_canvas
+        if self._hover_ring_id is not None:
+            try:
+                c.delete(self._hover_ring_id)
+            except tk.TclError:
+                pass
+            self._hover_ring_id = None
+        if hit is not None:
+            c.configure(cursor="hand2")
+            _, _, cx, cy, hr = hit
+            col = self.theme.accent_hi
+            if is_rounded_ui():
+                self._hover_ring_id = c.create_oval(cx - hr, cy - hr, cx + hr, cy + hr, outline=col, width=2, dash=(4, 3))
+            else:
+                self._hover_ring_id = c.create_rectangle(cx - hr, cy - hr, cx + hr, cy + hr, outline=col, width=2, dash=(4, 3))
+        else:
+            c.configure(cursor="")
+
+    def _on_board_leave(self, _event=None):
+        self._hover_slot = None
+        c = self.board_canvas
+        if self._hover_ring_id is not None:
+            try:
+                c.delete(self._hover_ring_id)
+            except tk.TclError:
+                pass
+            self._hover_ring_id = None
+        try:
+            c.configure(cursor="")
+        except tk.TclError:
+            pass
 
     def _on_board_click(self, event):
         for side_name, slot, cx, cy, r in self._slot_hitboxes:
@@ -3087,7 +4041,7 @@ class VaalBattlesApp:
 
         def _apply(new_sq: Squad | None):
             self.roster[r_idx] = (
-                Squad(troop=new_sq.troop, count=new_sq.count, roster_index=r_idx) if new_sq is not None else None
+                Squad(troop=new_sq.troop, count=new_sq.count, tier=new_sq.tier, roster_index=r_idx) if new_sq is not None else None
             )
             self.run_solver()
 
@@ -3099,6 +4053,10 @@ class VaalBattlesApp:
         )
 
     def _render_roster_tray(self):
+        with freeze_redraw(getattr(self, "army_canvas", None)):
+            self._render_roster_tray_body()
+
+    def _render_roster_tray_body(self):
         for child in self.roster_grid_frame.winfo_children():
             child.destroy()
         if hasattr(self, "reserves_grid_frame") and self.reserves_grid_frame.winfo_exists():
@@ -3107,10 +4065,11 @@ class VaalBattlesApp:
         self._roster_photos.clear()
         t = self.theme
 
-        # Map each roster_index -> optimal target slot so every roster card displays "-> F1" in its matching color!
+        # Map each roster_index -> displayed slot (optimal target or current slot) so badges match the active View.
         r_to_target: dict[int, int] = {}
-        if self.last_report is not None:
-            for slot, sq in enumerate(self.last_report.best.player_grid):
+        displayed = self._displayed_battle()
+        if displayed is not None:
+            for slot, sq in enumerate(displayed.player_grid):
                 if sq is not None and sq.roster_index >= 0:
                     r_to_target[sq.roster_index] = slot
 
@@ -3123,23 +4082,27 @@ class VaalBattlesApp:
         res_pwr = sum(s.total_power for s in res_squads)
         total_army_pwr = active_power + res_pwr
 
-        if res_squads:
-            self.roster_power_lbl.configure(
-                text=f"Active: {active_power:,}  \u2022  All: {total_army_pwr:,} Pwr"
-            )
-        else:
-            self.roster_power_lbl.configure(text=f"Active Power: {active_power:,}")
+        if hasattr(self, "_active_army_title_lbl") and self._active_army_title_lbl.winfo_exists():
+            self._active_army_title_lbl.configure(text=f"ACTIVE ARMY ({active_count})")
+
+        self.roster_power_lbl.configure(text=f"{active_power:,} active")
+        if hasattr(self, "roster_total_lbl") and self.roster_total_lbl.winfo_exists():
+            self.roster_total_lbl.configure(text=f" · {total_army_pwr:,} total" if res_squads else "")
 
         if hasattr(self, "reserves_badge_lbl") and self.reserves_badge_lbl.winfo_exists():
             if res_squads:
                 self.reserves_badge_lbl.configure(
-                    text=f"{len(res_squads)} squads  \u2022  {res_pwr:,} Pwr",
+                    text=f"{len(res_squads)} squads · {res_pwr:,} Pwr",
                     fg="#5ce08a",
+                    bg=mix_hex(t.panel, t.green, 0.18),
+                    border=mix_hex(t.panel, t.green, 0.50),
                 )
             else:
                 self.reserves_badge_lbl.configure(
                     text=f"Not scanned ({self.hotkeys['scan']} on Reserves)",
                     fg=t.muted,
+                    bg=t.panel_2,
+                    border=t.line,
                 )
 
         def _tier_tag(tier: int) -> tuple[str, str]:
@@ -3157,13 +4120,13 @@ class VaalBattlesApp:
             sq = self.roster[idx]
             target_slot = r_to_target.get(idx)
             is_swap_out = self.last_loadout is not None and idx in self.last_loadout.swap_out_army
-            border_col = "#ff824d" if is_swap_out else (SLOT_COLORS[target_slot] if target_slot is not None else t.line)
+            border_col = "#ff824d" if is_swap_out else t.line
 
-            cell = tk.Frame(
-                self.roster_grid_frame, bg=t.panel_2, highlightthickness=1,
-                highlightbackground=border_col, padx=4, pady=4, cursor="hand2",
+            cell = RoundedFrame(
+                self.roster_grid_frame, bg=t.panel_2, border=border_col, outer_bg=t.panel,
+                radius=8, padx=5, pady=5, cursor="hand2",
             )
-            cell.grid(row=row, column=col, sticky="nsew", padx=2, pady=2)
+            cell.grid(row=row, column=col, sticky="nsew", padx=3, pady=3)
 
             if sq is None:
                 lbl = tk.Label(
@@ -3179,40 +4142,58 @@ class VaalBattlesApp:
             top.pack(fill="x")
             tk.Label(top, text=_ROSTER_CODES[idx], bg=t.panel_2, fg=t.muted, font=("Segoe UI", 7, "bold")).pack(side="left")
             if is_swap_out:
-                tk.Label(top, text="SWAP OUT", bg="#2c140e", fg="#ff824d", font=("Segoe UI", 7, "bold"), padx=3).pack(side="right")
+                make_rounded_pill_label(
+                    top, "SWAP",
+                    bg=mix_hex(t.panel_2, "#ff824d", 0.24), fg="#ff824d",
+                    border=mix_hex(t.panel_2, "#ff824d", 0.55), outer_bg=t.panel_2,
+                    font_size=7, bold=True, padx=5, pady=0, radius=4,
+                ).pack(side="right")
             elif target_slot is not None:
-                tk.Label(
-                    top, text=f"\u2192 {SHORT_SLOT_LABELS[target_slot]}",
-                    bg=t.panel_3, fg=SLOT_COLORS[target_slot], font=("Segoe UI", 7, "bold"), padx=4,
+                scol = SLOT_COLORS[target_slot]
+                make_rounded_pill_label(
+                    top, f"\u2192 {SHORT_SLOT_LABELS[target_slot]}",
+                    bg=mix_hex(t.panel_2, scol, 0.22), fg=scol,
+                    border=mix_hex(t.panel_2, scol, 0.55), outer_bg=t.panel_2,
+                    font_size=7, bold=True, padx=5, pady=0, radius=4,
                 ).pack(side="right")
             elif self.last_report is not None:
-                b_txt = "BENCH" if self.last_report.best.siege_slot >= 0 else "BENCH (SAVE)"
-                tk.Label(top, text=b_txt, bg=t.panel_3, fg=t.muted, font=("Segoe UI", 7, "bold"), padx=3).pack(side="right")
+                make_rounded_pill_label(
+                    top, "BENCH", bg=t.panel_3, fg=t.muted, border=t.line, outer_bg=t.panel_2,
+                    font_size=7, bold=True, padx=5, pady=0, radius=4,
+                ).pack(side="right")
 
-            ph = self._get_card_photo(sq.troop.portrait_medium, 56)
+            ph = self._get_card_photo(sq.troop.portrait_medium, 46, bg_hex=t.panel_2)
             self._roster_photos.append(ph)
             pic = tk.Label(cell, image=ph, bg=t.panel_2, cursor="hand2")
-            pic.pack(pady=(2, 1))
+            pic.pack(pady=(3, 2))
 
-            disp_n = sq.troop.name
-            short_n = disp_n if len(disp_n) <= 13 else disp_n[:11] + ".."
-            nlbl = tk.Label(cell, text=short_n, bg=t.panel_2, fg=t.text, font=("Segoe UI", 7, "bold"))
+            short_n = _short_troop_label(sq.troop.name, 16)
+            nlbl = tk.Label(cell, text=short_n, bg=t.panel_2, fg=t.text, font=("Segoe UI", 8, "bold"))
             nlbl.pack()
             t_txt, t_col = _tier_tag(sq.tier)
-            stat_txt = f"x{sq.count:,} ({sq.total_power:,})" if not t_txt else f"x{sq.count:,} \u2022 {t_txt}"
-            clbl = tk.Label(cell, text=stat_txt, bg=t.panel_2, fg=(t_col if t_txt else t.accent_hi), font=("Segoe UI", 7))
-            clbl.pack()
+            stat_row = tk.Frame(cell, bg=t.panel_2, cursor="hand2")
+            stat_row.pack()
+            s1 = tk.Label(stat_row, text=f"×{sq.count:,}", bg=t.panel_2, fg=t.muted, font=("Segoe UI", 7), padx=0, bd=0, cursor="hand2")
+            s1.pack(side="left")
+            sdot = tk.Label(stat_row, text=" · ", bg=t.panel_2, fg=t.muted, font=("Segoe UI", 7), padx=0, bd=0, cursor="hand2")
+            sdot.pack(side="left")
+            s2 = tk.Label(
+                stat_row,
+                text=(t_txt if t_txt else f"{sq.total_power:,}"),
+                bg=t.panel_2, fg=(t_col if t_txt else t.text), font=("Segoe UI", 7, "bold"), padx=0, bd=0, cursor="hand2",
+            )
+            s2.pack(side="left")
 
-            for wdg in (cell, top, pic, nlbl, clbl):
+            for wdg in (cell, top, pic, nlbl, stat_row, s1, sdot, s2):
                 wdg.bind("<Button-1>", lambda _e, i=idx: self._edit_roster_slot(i))
 
         # Render ALL detected Reserves squads in a 4-column grid below Active Army
         if not hasattr(self, "reserves_grid_frame") or not self.reserves_grid_frame.winfo_exists():
             return
         if not res_squads:
-            empty = tk.Frame(
-                self.reserves_grid_frame, bg=t.panel_2, highlightthickness=1, highlightbackground=t.line,
-                padx=12, pady=14,
+            empty = RoundedFrame(
+                self.reserves_grid_frame, bg=t.panel_2, border=t.line, outer_bg=t.panel,
+                radius=8, padx=12, pady=14,
             )
             empty.pack(fill="x", padx=2, pady=2)
             tk.Label(
@@ -3235,13 +4216,13 @@ class VaalBattlesApp:
             row, col = divmod(i, 4)
             is_take = sq.reserve_index in take_map
             bg_col = "#102119" if is_take else t.panel_2
-            border_col = "#3df58b" if is_take else t.line
+            border_col = "#3df58b" if is_take else mix_hex(t.line, t.panel_border, 0.55)
 
-            cell = tk.Frame(
-                self.reserves_grid_frame, bg=bg_col, highlightthickness=(2 if is_take else 1),
-                highlightbackground=border_col, padx=4, pady=4,
+            cell = RoundedFrame(
+                self.reserves_grid_frame, bg=bg_col, border=border_col, outer_bg=t.panel,
+                radius=8, border_w=2 if is_take else 1, padx=5, pady=4,
             )
-            cell.grid(row=row, column=col, sticky="nsew", padx=2, pady=2)
+            cell.grid(row=row, column=col, sticky="nsew", padx=3, pady=3)
 
             top = tk.Frame(cell, bg=bg_col)
             top.pack(fill="x")
@@ -3259,28 +4240,31 @@ class VaalBattlesApp:
                     if (dst_a is not None and 0 <= dst_a < len(_ROSTER_CODES))
                     else f"TAKE \u2192 {SHORT_SLOT_LABELS[t_slot]}"
                 )
-                tk.Label(top, text=badge_txt, bg="#19442e", fg="#3df58b", font=("Segoe UI", 7, "bold"), padx=3).pack(side="right")
+                make_rounded_pill_label(top, badge_txt, bg="#19442e", fg="#3df58b", border="#3df58b", outer_bg=bg_col, font_size=6, bold=True, padx=4, pady=0, radius=4).pack(side="right")
             else:
                 t_txt, t_col = _tier_tag(sq.tier)
                 if t_txt:
-                    tk.Label(top, text=t_txt, bg=t.panel_3, fg=t_col, font=("Segoe UI", 7, "bold"), padx=3).pack(side="right")
+                    make_rounded_pill_label(top, t_txt, bg=t.panel_3, fg=t_col, border=t.line, outer_bg=bg_col, font_size=6, bold=True, padx=4, pady=0, radius=4).pack(side="right")
 
-            ph = self._get_card_photo(sq.troop.portrait_medium, 56)
+            ph = self._get_card_photo(sq.troop.portrait_medium, 46, bg_hex=bg_col)
             self._roster_photos.append(ph)
-            tk.Label(cell, image=ph, bg=bg_col).pack(pady=(2, 1))
+            tk.Label(cell, image=ph, bg=bg_col).pack(pady=(3, 2))
 
-            disp_n = sq.troop.name
-            short_n = disp_n if len(disp_n) <= 13 else disp_n[:11] + ".."
-            tk.Label(cell, text=short_n, bg=bg_col, fg=("#e6fff0" if is_take else t.text), font=("Segoe UI", 7, "bold")).pack()
+            short_n = _short_troop_label(sq.troop.name, 16)
+            tk.Label(cell, text=short_n, bg=bg_col, fg=("#e6fff0" if is_take else t.text), font=("Segoe UI", 8, "bold")).pack()
+            r_stat = tk.Frame(cell, bg=bg_col)
+            r_stat.pack()
+            tk.Label(r_stat, text=f"×{sq.count:,}", bg=bg_col, fg=("#8cd9ae" if is_take else t.muted), font=("Segoe UI", 7), padx=0, bd=0).pack(side="left")
+            tk.Label(r_stat, text=" · ", bg=bg_col, fg=("#8cd9ae" if is_take else t.muted), font=("Segoe UI", 7), padx=0, bd=0).pack(side="left")
             tk.Label(
-                cell, text=f"x{sq.count:,}  (P:{sq.total_power:,})",
-                bg=bg_col, fg=("#5ce08a" if is_take else t.accent_hi), font=("Segoe UI", 7),
-            ).pack()
+                r_stat, text=f"{sq.total_power:,}",
+                bg=bg_col, fg=("#5ce08a" if is_take else t.text), font=("Segoe UI", 7, "bold"), padx=0, bd=0,
+            ).pack(side="left")
 
     def _edit_roster_slot(self, r_idx: int):
         def _apply(new_sq: Squad | None):
             self.roster[r_idx] = (
-                Squad(troop=new_sq.troop, count=new_sq.count, roster_index=r_idx) if new_sq is not None else None
+                Squad(troop=new_sq.troop, count=new_sq.count, tier=new_sq.tier, roster_index=r_idx) if new_sq is not None else None
             )
             self.run_solver()
 
@@ -3294,87 +4278,114 @@ class VaalBattlesApp:
     def _render_guide(self):
         for child in self.guide_inner.winfo_children():
             child.destroy()
+        self._guide_photos = []
         t = self.theme
         has_any = False
 
-        # Compact green Monte Carlo simulation confirmation card
+        # Single direct non-nested Priority Target card (matching vaalbattles_after.png, saves ~45px vertically!)
         if self.view_mode == "optimal" and self.last_report is not None and self.last_report.monte_carlo is not None:
             mc = self.last_report.monte_carlo
-            pct = mc.win_rate * 100.0
-            mc_col = t.green if pct >= 95.0 else (t.gold if pct >= 70.0 else t.red)
-            mcard = tk.Frame(self.guide_inner, bg=t.panel_2, highlightthickness=1, highlightbackground=mc_col, padx=9, pady=6)
-            mcard.pack(fill="x", pady=(0, 5))
-            tk.Label(
-                mcard,
-                text=f"MONTE CARLO ({mc.simulations:,} sims \u2022 {_format_seconds(mc.elapsed_ms / 1000.0)}):  {pct:.1f}% WIN (\u00b1{mc.ci99_half_width * 100.0:.2f}%)",
-                bg=t.panel_2, fg=mc_col, font=("Segoe UI", 8, "bold"), anchor="w",
-            ).pack(fill="x")
-            tk.Label(
-                mcard,
-                text=f"Blue/Yellow enemy rolls: {mc.losses_p10:,}\u2013{mc.losses_p90:,} losses (med {mc.losses_p50:,})  \u2022  "
-                     f"Power: -{mc.lost_power_p50:,} to -{mc.lost_power_p90:,}  \u2022  Gold: -{mc.lost_gold_p50:,}g to -{mc.lost_gold_p90:,}g",
-                bg=t.panel_2, fg=t.muted, font=("Segoe UI", 8), wraplength=380, justify="left", anchor="w",
-            ).pack(fill="x", pady=(2, 0))
-            if self.last_report.best.siege_slot >= 0:
-                tk.Label(
-                    mcard,
-                    text=f"\u2694 Siege Weapon Survival: {mc.siege_safe_rate * 100.0:.1f}% ({SLOT_LABELS[self.last_report.best.siege_slot]} shielded)",
-                    bg=t.panel_2, fg="#f5c249", font=("Segoe UI", 8, "bold"), anchor="w",
-                ).pack(fill="x", pady=(2, 0))
-            has_any = True
-
-            # Red Priority Focus Target card: deadliest enemy squad to kill first!
             if 0 <= mc.focus_slot < NUM_SLOTS and mc.focus_troop_name:
-                fcard = tk.Frame(self.guide_inner, bg="#260c14", highlightthickness=1, highlightbackground="#ff3b5c", padx=9, pady=6)
-                fcard.pack(fill="x", pady=(0, 5))
-                tk.Label(
-                    fcard,
-                    text=f"\u2316 FOCUS FIRST:  E{SHORT_SLOT_LABELS[mc.focus_slot]} {mc.focus_troop_name}",
-                    bg="#260c14", fg="#ff7890", font=("Segoe UI", 8, "bold"), anchor="w",
-                ).pack(fill="x")
-                tk.Label(
-                    fcard,
-                    text=mc.focus_reason or "Highest threat to your army across simulated modifier rolls.",
-                    bg="#260c14", fg="#ffdbe2", font=("Segoe UI", 8), wraplength=380, justify="left", anchor="w",
-                ).pack(fill="x", pady=(2, 0))
+                fbg = mix_hex(t.panel, "#ff3b5c", 0.14)
+                fborder = mix_hex(t.panel, "#ff3b5c", 0.56)
+                fcard = RoundedFrame(
+                    self.guide_inner, bg=fbg, border=fborder, outer_bg=t.bg,
+                    radius=10, padx=12, pady=9,
+                )
+                fcard.pack(fill="x")
 
-        # Concise Reserve swap summary tip (actual TAKE / SWAP OUT cards are highlighted directly in Your Army & Reserves below)
+                e_sq = self.last_report.best.enemy_grid[mc.focus_slot]
+                if e_sq is not None:
+                    eph = self._make_circle_icon(e_sq.troop.portrait_small, 38, "#ff4d6a")
+                    self._guide_photos.append(eph)
+                    tk.Label(fcard, image=eph, bg=fbg).pack(side="left", padx=(0, 10))
+
+                if mc.focus_kill_share > 0.01:
+                    sbg = mix_hex(fbg, "#ff3b5c", 0.24)
+                    share_box = RoundedFrame(
+                        fcard, bg=sbg, border=fborder, outer_bg=fbg,
+                        radius=7, padx=9, pady=4,
+                    )
+                    share_box.pack(side="right", padx=(8, 0))
+                    tk.Label(share_box, text=f"{mc.focus_kill_share * 100:.0f}%", bg=sbg, fg="#ff94a6",
+                             font=("Segoe UI", 10, "bold")).pack()
+                    tk.Label(share_box, text="of losses", bg=sbg, fg="#ffd0d9",
+                             font=("Segoe UI", 7)).pack()
+
+                mid_col = tk.Frame(fcard, bg=fbg)
+                mid_col.pack(side="left", fill="x", expand=True)
+                top_row = tk.Frame(mid_col, bg=fbg)
+                top_row.pack(fill="x")
+                ch_ph = ImageTk.PhotoImage(render_crosshair_icon(12, "#ff7890"), master=self.root)
+                self._guide_photos.append(ch_ph)
+                tk.Label(top_row, image=ch_ph, bg=fbg).pack(side="left", padx=(0, 5))
+                tk.Label(
+                    top_row,
+                    text=f"FOCUS FIRST · E{SHORT_SLOT_LABELS[mc.focus_slot]}",
+                    bg=fbg, fg="#ff859a", font=("Segoe UI", 7, "bold"), anchor="w",
+                ).pack(side="left")
+                tk.Label(
+                    mid_col, text=mc.focus_troop_name,
+                    bg=fbg, fg=t.text, font=("Segoe UI", 10, "bold"), anchor="w",
+                ).pack(fill="x")
+                top_prob = getattr(mc, "focus_top_killer_prob", 0.0) or 0.0
+                focus_sub = (
+                    f"#1 threat in {top_prob * 100:.0f}% of simulated modifier rolls"
+                    if top_prob > 0.01
+                    else (mc.focus_reason or "Highest threat across simulated modifier rolls")
+                )
+                tk.Label(
+                    mid_col,
+                    text=focus_sub,
+                    bg=fbg, fg=t.muted, font=("Segoe UI", 8), wraplength=260, justify="left", anchor="w",
+                ).pack(fill="x")
+                has_any = True
+
+        # Concise Reserve swap summary tip
         if self.last_loadout is not None:
             rec = self.last_loadout
-            box = tk.Frame(self.guide_inner, bg="#102119", highlightthickness=1, highlightbackground="#3df58b", padx=9, pady=5)
-            box.pack(fill="x", pady=(0, 5))
+            rbg = mix_hex(t.panel_2, "#3df58b", 0.12)
+            rborder = mix_hex(t.panel_2, "#3df58b", 0.50)
+            box = RoundedFrame(
+                self.guide_inner, bg=rbg, border=rborder, outer_bg=t.bg,
+                radius=8, padx=9, pady=6,
+            )
+            box.pack(fill="x", pady=(6 if has_any else 0, 0))
             req_part = ""
             if rec.required_power > 0:
-                req_part = f"  (Req {rec.required_power:,} {'\u2713' if rec.meets_required_power else '\u2717'})"
+                req_part = f" (Req {rec.required_power:,} {'\u2713' if rec.meets_required_power else '\u2717'})"
             if not rec.take_reserves:
-                swap_txt = f"RESERVE LOADOUT{req_part}:  Current Active Army is optimal (0 swaps needed)."
+                swap_txt = f"Reserve loadout{req_part}: Active army is optimal (0 swaps)."
             else:
                 save_part = ""
                 if rec.current_army_report is not None:
                     sp = rec.current_army_report.best.player_lost_power - rec.report.best.player_lost_power
                     sg = rec.current_army_report.best.player_lost_gold - rec.report.best.player_lost_gold
                     if sp > 0:
-                        save_part = f"  \u2022  Saves +{sp:,} Pwr (+{sg:,}g)"
-                swap_txt = f"RESERVE LOADOUT{req_part}:  Swap in {len(rec.take_reserves)} green TAKE card{'s' if len(rec.take_reserves) != 1 else ''} below{save_part}."
+                        save_part = f" · Saves +{sp:,} Pwr (+{sg:,}g)"
+                swap_txt = f"Reserve loadout{req_part}: Swap in {len(rec.take_reserves)} green TAKE card{'s' if len(rec.take_reserves) != 1 else ''} below{save_part}."
             tk.Label(
-                box, text=swap_txt, bg="#102119", fg="#3df58b",
-                font=("Segoe UI", 8, "bold"), wraplength=380, justify="left", anchor="w",
+                box, text=swap_txt, bg=rbg, fg="#5ce08a",
+                font=("Segoe UI", 8, "bold"), wraplength=360, justify="left", anchor="w",
             ).pack(fill="x")
             has_any = True
 
-        # Scan warnings (only when something needs user attention)
         if self.last_scan and self.last_scan.warnings:
             for warn in self.last_scan.warnings:
-                wf = tk.Frame(self.guide_inner, bg="#2c1f16", highlightthickness=1, highlightbackground=t.gold, padx=9, pady=5)
-                wf.pack(fill="x", pady=(0, 4))
-                tk.Label(wf, text=f"\u26a0 {warn}", bg="#2c1f16", fg=t.gold, font=("Segoe UI", 8), wraplength=380, justify="left").pack(anchor="w")
+                wbg = mix_hex(t.panel_2, t.gold, 0.14)
+                wf = RoundedFrame(
+                    self.guide_inner, bg=wbg, border=t.gold, outer_bg=t.bg,
+                    radius=8, padx=9, pady=5,
+                )
+                wf.pack(fill="x", pady=(6 if has_any else 0, 0))
+                tk.Label(wf, text=f"\u26a0 {warn}", bg=wbg, fg=t.gold, font=("Segoe UI", 8), wraplength=360, justify="left").pack(anchor="w")
                 has_any = True
 
         if not has_any:
             tk.Label(
                 self.guide_inner,
-                text="Press Re-Solve or scan a battle to confirm Monte Carlo win rate and priority focus target.",
-                bg=t.panel, fg=t.muted, font=("Segoe UI", 8), wraplength=380, justify="left", anchor="w",
+                text="Press Re-solve or press F7 in Path of Exile 2 to identify the deadliest enemy to focus first.",
+                bg=t.panel, fg=t.muted, font=("Segoe UI", 8), wraplength=360, justify="left", anchor="w",
             ).pack(fill="x", pady=2)
 
     # ── Periodic Event Pump (Hotkeys + Foreground Overlay Hygiene) ───────────
@@ -3568,7 +4579,7 @@ class VaalBattlesApp:
                         or getattr(self, "_watch_reserves_scan", False)
                         or getattr(self, "_watch_live_battle", False)
                     )
-                    self.root.after(100 if active_poll else 150, self._tick)
+                    self._tick_job = self.root.after(100 if active_poll else 150, self._tick)
             except tk.TclError:
                 pass
 
@@ -3743,6 +4754,10 @@ class VaalBattlesApp:
         self._live_miss_polls = 0
         self._live_p_drop_streak = 0
         self._live_e_drop_streak = 0
+        self._live_p_rise_streak = 0
+        self._live_p_rise_prev = 0
+        self._live_e_rise_streak = 0
+        self._live_e_rise_prev = 0
         self._last_live_sim_ts = 0.0
         self._last_live_sim_ratios = None
         if hasattr(self, "scanner") and hasattr(self.scanner, "reset_live_ocr_cache"):
@@ -3760,8 +4775,9 @@ class VaalBattlesApp:
         live_var = getattr(self, "live_battle_var", None)
         show_live_hud = True if live_var is None else bool(live_var.get())
         if not show_live_hud:
-            # User disabled Live Battle Win %, so simply clear all F1-F4 / B1-B4 planning graphics!
+            # User disabled Live Battle Win %, so clear planning graphics without leaving battle state stuck.
             self._watch_live_battle = False
+            self._live_battle_active = False
             ov = getattr(self, "overlay", None)
             if ov is not None and getattr(ov, "visible", False) and getattr(ov, "mode", None) == "battlefield":
                 ov.hide()
@@ -3840,7 +4856,7 @@ class VaalBattlesApp:
 
             self._live_start_streak = 0
             self._live_miss_polls += 1
-            miss_limit = 5 if self._live_battle_active else 3
+            miss_limit = 2 if self._live_battle_active else 3
             if self._live_miss_polls >= miss_limit:
                 was_active = self._live_battle_active
                 slog = getattr(self, "session_log", None)
@@ -3921,13 +4937,20 @@ class VaalBattlesApp:
                 if prep_ended or p_dropped or e_dropped:
                     self._live_start_streak += 1
                     if self._live_start_streak >= 2:
+                        # Guard against 1-frame fade/overlay occlusion misreads (e.g. 1,788 -> 656 at t=0.1s)
+                        init_p_now = min(self._live_p_init, p_val)
+                        if init_p_now < int(self._live_p_init * 0.55):
+                            init_p_now = self._live_p_init
+                        raw_e_now = min(self._live_e_init, e_val if e_val is not None else self._live_e_init)
+                        if raw_e_now < int(self._live_e_init * 0.55):
+                            raw_e_now = self._live_e_init
                         self._enter_live_battle(
                             mon,
                             metric=self._live_metric,
                             p_init=self._live_p_init,
                             e_init=self._live_e_init,
-                            p_now=min(self._live_p_init, p_val),
-                            e_now=min(self._live_e_init, e_val if e_val is not None else self._live_e_init),
+                            p_now=init_p_now,
+                            e_now=raw_e_now,
                         )
                     return
             self._live_start_streak = 0
@@ -3962,12 +4985,17 @@ class VaalBattlesApp:
                 self._render_outcome_banner()
             return
 
-        # Active combat: clamp monotonically and require 2 consecutive polls for sudden huge drops (prevents 1-frame 0 glitches -> false DEFEAT)
+        # Active combat: track drops monotonically (2-poll guard on huge drops) AND allow 2-poll corroborated
+        # upward recovery when in-combat buffs raise player power or an earlier low OCR outlier latched too low.
         new_p = self._live_p_last
         new_e = self._live_e_last
         p_init_safe = max(1, int(self._live_p_init))
         e_init_safe = max(1, int(self._live_e_init))
+        p_upper = int(max(p_init_safe, getattr(self, "_live_p_cap", 0)) * 1.18)
+        e_upper = int(e_init_safe * 1.15)
         if p_val is not None and 0 <= p_val <= self._live_p_last:
+            self._live_p_rise_streak = 0
+            self._live_p_rise_prev = 0
             huge_p_drop = (p_val == 0 and self._live_p_last > 0) or ((self._live_p_last - p_val) > p_init_safe * 0.45)
             if huge_p_drop:
                 self._live_p_drop_streak = getattr(self, "_live_p_drop_streak", 0) + 1
@@ -3977,9 +5005,27 @@ class VaalBattlesApp:
             else:
                 self._live_p_drop_streak = 0
                 new_p = p_val
+        elif p_val is not None and self._live_p_last < p_val <= p_upper:
+            self._live_p_drop_streak = 0
+            prev_r = getattr(self, "_live_p_rise_prev", 0)
+            if prev_r > 0 and abs(p_val - prev_r) <= max(50, int(p_init_safe * 0.10)):
+                self._live_p_rise_streak = getattr(self, "_live_p_rise_streak", 0) + 1
+            else:
+                self._live_p_rise_streak = 1
+            self._live_p_rise_prev = p_val
+            if self._live_p_rise_streak >= 2:
+                if p_val > self._live_p_init:
+                    self._live_p_init = p_val
+                new_p = p_val
+                self._live_p_rise_streak = 0
+                self._live_p_rise_prev = 0
         else:
             self._live_p_drop_streak = 0
+            self._live_p_rise_streak = 0
+            self._live_p_rise_prev = 0
         if e_val is not None and 0 <= e_val <= self._live_e_last:
+            self._live_e_rise_streak = 0
+            self._live_e_rise_prev = 0
             huge_e_drop = (e_val == 0 and self._live_e_last > e_init_safe * 0.45) or ((self._live_e_last - e_val) > e_init_safe * 0.45)
             if huge_e_drop:
                 self._live_e_drop_streak = getattr(self, "_live_e_drop_streak", 0) + 1
@@ -3989,8 +5035,24 @@ class VaalBattlesApp:
             else:
                 self._live_e_drop_streak = 0
                 new_e = e_val
+        elif e_val is not None and self._live_e_last < e_val <= e_upper:
+            self._live_e_drop_streak = 0
+            prev_r = getattr(self, "_live_e_rise_prev", 0)
+            if prev_r > 0 and abs(e_val - prev_r) <= max(50, int(e_init_safe * 0.10)):
+                self._live_e_rise_streak = getattr(self, "_live_e_rise_streak", 0) + 1
+            else:
+                self._live_e_rise_streak = 1
+            self._live_e_rise_prev = e_val
+            if self._live_e_rise_streak >= 2:
+                if e_val > self._live_e_init:
+                    self._live_e_init = e_val
+                new_e = e_val
+                self._live_e_rise_streak = 0
+                self._live_e_rise_prev = 0
         else:
             self._live_e_drop_streak = 0
+            self._live_e_rise_streak = 0
+            self._live_e_rise_prev = 0
         if new_p != self._live_p_last or new_e != self._live_e_last or self.last_live_update is None:
             self._live_p_last = new_p
             self._live_e_last = new_e
@@ -4151,7 +5213,10 @@ class VaalBattlesApp:
             ("Quit without saving", quit_app, False),
             ("Save log and quit", save_and_quit, True),
         ):
-            btn = styled_button(actions, label, command, t, primary=primary, padx=10, pady=4, font_size=9)
+            btn = RoundedButton(
+                actions, label, command, t, primary=primary, compact=True,
+                radius=7, font_size=9, padx=10, pady=4, outer_bg=actions.cget("bg"),
+            )
             btn.configure(takefocus=True)
             btn.bind("<Return>", lambda _e, target=btn: target.invoke())
             btn.pack(side="left", padx=(0, 6))
@@ -4168,6 +5233,13 @@ class VaalBattlesApp:
 
     def _on_close(self):
         self._save_prefs()
+        tick_job = getattr(self, "_tick_job", None)
+        if tick_job is not None:
+            self._tick_job = None
+            try:
+                self.root.after_cancel(tick_job)
+            except tk.TclError:
+                pass
         if self._eye_controller is not None:
             self._eye_controller.stop()
             self._eye_controller = None

@@ -76,12 +76,15 @@ CENTER_POWER_BAR_REF = (812.0, 956.0, 1108.0, 976.0)    # Tug-of-war gold/red ba
 START_BATTLE_BTN_REF = (842.0, 1006.0, 1078.0, 1072.0)  # Pre-battle START BATTLE button below power bar
 
 # Reserves modal layouts as (x_offset_ref, y_offset_ref, max_pool_rows) at 1920x1080:
-# - Endgame WORLD modal: centered (0, 0) or left-shifted (-333, 0) when Inventory is open on the right (8x4 reserves)
+# - Endgame WORLD fullscreen modal: centered (0, 0) or left-shifted (-333, 0) when Inventory is open (8x4 reserves)
+# - Endgame WORLD River Keep compact modal: centered (0, +244) or left-shifted (-333, +244) with Inventory open (4x4 reserves)
 # - Campaign MISSIONS modal: compact centered (-95, +245) or left-shifted (-428, +245) with Inventory open (4x4 reserves)
 RESERVES_X_OFFSETS_REF: tuple[float, ...] = (0.0, -333.0)
 RESERVES_LAYOUTS_REF: tuple[tuple[float, float, int], ...] = (
     (0.0, 0.0, 8),
     (-333.0, 0.0, 8),
+    (0.0, 244.0, 4),
+    (-333.0, 244.0, 4),
     (-95.0, 245.0, 4),
     (-428.0, 245.0, 4),
 )
@@ -331,6 +334,7 @@ class ScanResult:
     siege_box: tuple[int, int, int, int] | None = None
     gate_slot: int | None = None  # Backline slot 4..7 (B1..B4) facing the CHECKPOINT gate
     checkpoint_box: tuple[int, int, int, int] | None = None
+    mission_name: str = ""
     warnings: list[str] = field(default_factory=list)
 
     def enemy_grid(self) -> list[Squad | None]:
@@ -749,6 +753,7 @@ class BattlefieldScanner:
                 return None
         self._reserves_roi_thumbs[key] = thumb
         if full_frame is not None:
+            self._reserves_frame_buf = full_frame
             return full_frame
         if self._reserves_frame_buf is None or self._reserves_frame_buf.shape != (h, w, 3):
             self._reserves_frame_buf = np.zeros((h, w, 3), dtype=np.uint8)
@@ -1520,6 +1525,29 @@ class BattlefieldScanner:
         # Empty YOUR ARMY slots are dark crossed-sword boxes (std <= 19, p95 <= 46); tooltips have std >= 23, p95 >= 74.
         return float(roi.std()) >= 21.0 and float(np.percentile(roi, 95)) >= 58.0
 
+    def _has_reserves_panel_header(self, frame_bgr: np.ndarray, x_off: float, y_off: float) -> bool:
+        """Verify YOUR ARMY / RESERVE TROOPS headers when only one Reserves panel matched cards."""
+        h, w = frame_bgr.shape[:2]
+        scale = h / 1080.0
+        cx = w * 0.5
+        hy0 = max(0, int(round((92.0 + y_off) * scale)))
+        hy1 = min(h, int(round((128.0 + y_off) * scale)))
+        if hy1 <= hy0 + 4:
+            return False
+        hx0 = max(0, int(round(cx + (605.0 + x_off - 960.0) * scale)))
+        hx1 = min(w, int(round(cx + (830.0 + x_off - 960.0) * scale)))
+        if hx1 > hx0 + 8:
+            hdr_a = self._ocr.read_text(frame_bgr[hy0:hy1, hx0:hx1]).lower()
+            if "your" in hdr_a and "army" in hdr_a:
+                return True
+        rx0 = max(0, int(round(cx + (1065.0 + x_off - 960.0) * scale)))
+        rx1 = min(w, int(round(cx + (1350.0 + x_off - 960.0) * scale)))
+        if rx1 > rx0 + 8:
+            hdr_r = self._ocr.read_text(frame_bgr[hy0:hy1, rx0:rx1]).lower()
+            if "reserve" in hdr_r:
+                return True
+        return False
+
     def _find_reserves_layout(
         self, frame_bgr: np.ndarray
     ) -> tuple[
@@ -1562,8 +1590,11 @@ class BattlefieldScanner:
             total_hits = len(all_scores)
             # Real Reserves screens match >= 0.78-0.98 across many cards; require >=3 strong matches (or 2 very strong
             # cross-panel matches for brand-new 2-squad players) so Atlas map terrain never false-triggers Reserves.
-            if total_hits >= 3 or (
-                len(army_scores) >= 1 and len(res_scores) >= 1 and (max(army_scores) + max(res_scores)) >= 1.56
+            # When only one side has cards (e.g. a 0-reserves player vs a floating 4x2 Campaign/Atlas mission popup
+            # landing inside one panel), verify the YOUR ARMY / RESERVE TROOPS header before accepting.
+            both_panels = len(army_scores) >= 1 and len(res_scores) >= 1
+            if (both_panels and (total_hits >= 3 or (max(army_scores) + max(res_scores)) >= 1.56)) or (
+                not both_panels and total_hits >= 3 and self._has_reserves_panel_header(frame_bgr, x_off, y_off)
             ):
                 key = (total_hits, sum(all_scores))
                 if best is None or key > best[0]:
@@ -2393,6 +2424,84 @@ class BattlefieldScanner:
                     return True
         return False
 
+    def _read_atlas_mission_name(
+        self, frame_bgr: np.ndarray, ox: float, oy: float, scale: float, *, is_campaign: bool = False,
+    ) -> str:
+        """Read the ornate title banner (e.g. 'Besieged Village', 'Vulnerable Colony') on Atlas/Mission popups."""
+        h, w = frame_bgr.shape[:2]
+        # Endgame Atlas banner shifts ~25px upward when a Waystone inserts 'MONSTER LEVEL: XX' above the quest line.
+        y_top_off = 262.0 if not is_campaign else 225.0
+        y_bot_off = 165.0 if not is_campaign else 86.0
+        x_lo_off = 16.0 if not is_campaign else 4.0
+        x_hi_off = 306.0 if not is_campaign else 396.0
+        x0 = max(0, min(w - 1, int(round(ox + x_lo_off * scale))))
+        x1 = max(x0 + 1, min(w, int(round(ox + x_hi_off * scale))))
+        y0 = max(0, min(h - 1, int(round(oy - y_top_off * scale))))
+        y1 = max(y0 + 1, min(h, int(round(oy - y_bot_off * scale))))
+        roi = frame_bgr[y0:y1, x0:x1]
+        if roi.shape[0] < 14 or roi.shape[1] < 40:
+            return ""
+        b = roi[:, :, 0].astype(np.int16)
+        g = roi[:, :, 1].astype(np.int16)
+        r = roi[:, :, 2].astype(np.int16)
+        title_mask = (r >= 135) & (g >= 120) & (b >= 85) & ~((r - b > 88) & (g < 155))
+        row_counts = title_mask.sum(axis=1)
+        min_px = max(6, int(round(14 * scale)))
+        active_rows = np.where(row_counts >= min_px)[0]
+        if active_rows.size < max(4, int(round(6 * scale))):
+            return ""
+
+        # Split active rows into ALL separate horizontal text bands so thin ornate borders above the title are skipped.
+        bands: list[tuple[int, int]] = []
+        max_gap = max(2, int(round(4 * scale)))
+        b_start = int(active_rows[0])
+        b_end = b_start
+        for r_idx in active_rows[1:]:
+            ri = int(r_idx)
+            if ri - b_end <= max_gap:
+                b_end = ri
+            else:
+                bands.append((b_start, b_end))
+                b_start = b_end = ri
+        bands.append((b_start, b_end))
+
+        _BAD_PREFIXES = (
+            "BIOME", "BOME", "ENEMY", "MAP FAILED", "MAP COMPLETED", "REQUIRED",
+            "SUPPLIES", "MONSTER", "RESERVE", "YOUR ARMY", "RIVER KEEP", "THE SOVEREIGN",
+        )
+        pad_y = max(3, int(round(5 * scale)))
+        pad_x = max(6, int(round(10 * scale)))
+        min_bh = max(7, int(round(10 * scale)))
+        max_bh = int(round(48 * scale))
+
+        for band_start, band_end in bands:
+            band_h = band_end - band_start + 1
+            if band_h < min_bh or band_h > max_bh:
+                continue
+            by0 = max(0, band_start - pad_y)
+            by1 = min(roi.shape[0], band_end + pad_y + 1)
+            cols = np.where(title_mask[band_start:band_end + 1].sum(axis=0) > 0)[0]
+            if cols.size < max(12, int(round(20 * scale))):
+                continue
+            bx0 = max(0, int(cols[0]) - pad_x)
+            bx1 = min(roi.shape[1], int(cols[-1]) + pad_x + 1)
+            raw = self._ocr.read_text(roi[by0:by1, bx0:bx1])
+            cleaned = re.sub(r"[^A-Za-z0-9' -]+", " ", raw or "").strip()
+            cleaned = re.sub(r"\s+", " ", cleaned)
+            # Trim stray 1-2 char scroll-endcap glyphs (digits/mixed) at the far left or right of the banner
+            words = cleaned.split(" ")
+            while len(words) >= 2 and (any(ch.isdigit() for ch in words[0]) or len(words[0]) <= 1):
+                words.pop(0)
+            while len(words) >= 2 and (any(ch.isdigit() for ch in words[-1]) or len(words[-1]) <= 1):
+                words.pop()
+            cleaned = " ".join(words).strip()
+            upper = cleaned.upper()
+            alpha_n = sum(1 for ch in cleaned if ch.isalpha())
+            if alpha_n < 4 or any(upper.startswith(bad) for bad in _BAD_PREFIXES):
+                continue
+            return " ".join(w[0].upper() + w[1:].lower() if w else "" for w in cleaned.split(" "))
+        return ""
+
     def _scan_atlas_map_screen(self, frame_bgr: np.ndarray, scale: float) -> ScanResult | None:
         """Detect and scan an Endgame Atlas OR Campaign MISSIONS enemy preview popup anywhere on screen."""
         found = self._find_atlas_grid_anywhere(frame_bgr, scale)
@@ -2477,10 +2586,32 @@ class BattlefieldScanner:
             req_dy1 = (ATLAS_REQUIRED_POWER_REF[3] - ATLAS_ROW_BACK_REF_Y[0]) * scale
             offsets = (0.0, -38.0, 32.0) if requires_siege else (-38.0, 0.0, 32.0)
             for req_dy in offsets:
-                rx0 = max(0, min(w - 1, int(round(ox + req_dx0))))
-                rx1 = max(rx0 + 1, min(w, int(round(ox + req_dx1))))
                 ry0 = max(0, min(h - 1, int(round(oy + req_dy0 + req_dy * scale))))
                 ry1 = max(ry0 + 1, min(h, int(round(oy + req_dy1 + req_dy * scale))))
+                # When a Waystone is socketed, PoE2 splits 'Required:' into two pills: [Supplies] (left) + [Power] (right),
+                # leaving a clear dark vertical gap between x=ox+172 and x=ox+196. Detect dual-pill vs single centered pill!
+                gx0 = max(0, min(w - 1, int(round(ox + 172.0 * scale))))
+                gx1 = max(gx0 + 1, min(w, int(round(ox + 196.0 * scale))))
+                gap_patch = frame_bgr[ry0:ry1, gx0:gx1]
+                gap_ink = int((gap_patch.min(axis=2) >= 132).sum()) if gap_patch.size else 0
+                if gap_ink <= max(2, int(round(3 * scale))):
+                    # Dual-pill layout (Waystone socketed): read the right pill as Required Power!
+                    rx0 = max(0, min(w - 1, int(round(ox + 188.0 * scale))))
+                    rx1 = max(rx0 + 1, min(w, int(round(ox + 336.0 * scale))))
+                    val = self._ocr.read_int(frame_bgr[ry0:ry1, rx0:rx1], has_plaque_box=False, scale=scale)
+                    if val is not None and val >= 50:
+                        req_power = val
+                        break
+                # Single centered pill layout (no Waystone) or fallback
+                rx0 = max(0, min(w - 1, int(round(ox + req_dx0))))
+                rx1 = max(rx0 + 1, min(w, int(round(ox + req_dx1))))
+                val = self._ocr.read_int(frame_bgr[ry0:ry1, rx0:rx1], has_plaque_box=False, scale=scale)
+                if val is not None and val >= 50:
+                    req_power = val
+                    break
+                # Right-pill fallback in case bright border dots sat inside the center gap
+                rx0 = max(0, min(w - 1, int(round(ox + 188.0 * scale))))
+                rx1 = max(rx0 + 1, min(w, int(round(ox + 336.0 * scale))))
                 val = self._ocr.read_int(frame_bgr[ry0:ry1, rx0:rx1], has_plaque_box=False, scale=scale)
                 if val is not None and val >= 50:
                     req_power = val
@@ -2495,11 +2626,15 @@ class BattlefieldScanner:
 
         if enemy_slots and enemy_total:
             base_e, tier_e = self._slot_power_totals(enemy_slots)
+            # Reject obvious non-Atlas false positives (e.g. a stray Reserve card count like 31 read as Enemy Power vs 2,185 summed)
+            if base_e >= 200 and enemy_total < int(base_e * 0.25):
+                return None
             if enemy_total not in (base_e, tier_e):
                 warnings.append(
                     f"Map enemy power check: summed {base_e:,} vs displayed {enemy_total:,}. Verify counts if needed."
                 )
 
+        mission_name = self._read_atlas_mission_name(frame_bgr, ox, oy, scale, is_campaign=is_campaign)
         dy_ref = (oy / scale) - ATLAS_ROW_BACK_REF_Y[0]
         return ScanResult(
             frame_size=(w, h),
@@ -2513,6 +2648,7 @@ class BattlefieldScanner:
             required_power=req_power,
             has_siege_weapon=requires_siege,
             requires_siege=requires_siege,
+            mission_name=mission_name,
             warnings=warnings,
         )
 

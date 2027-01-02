@@ -1885,20 +1885,34 @@ def solve_battle(
                 opt_g = opt.player_grid
                 if lock_s is not None:
                     res_s, _ss, sc_s = _score_with_siege(opt_g, e_grid, objective, locked_siege_slot=lock_s)
-                    best_cand = (sc_s, res_s)
-                    # If the frontline shield right ahead of the locked Gate slot is empty or dies, try swapping a tank there
+                    candidates.append((sc_s, res_s))
+                    # Always generate tank-shielded variants when the frontline shield ahead of the locked Gate slot
+                    # is empty or has thin deterministic survival (<65%) so Monte Carlo finds 100% Siege-safe layouts!
                     shield_f = lock_s - NUM_COLS
                     f_oc = res_s.player_outcomes.get(shield_f)
-                    if f_oc is None or f_oc.surviving_count <= 0:
+                    f_surv_frac = (
+                        (f_oc.surviving_count / max(1, f_oc.initial_count))
+                        if (f_oc is not None and f_oc.initial_count > 0)
+                        else 0.0
+                    )
+                    if f_oc is None or f_surv_frac < 0.65:
+                        tank_cands: list[tuple[float, BattleResult]] = []
                         for alt_s in range(NUM_SLOTS):
                             if alt_s in (lock_s, shield_f) or opt_g[alt_s] is None:
                                 continue
                             gl = list(opt_g)
                             gl[shield_f], gl[alt_s] = gl[alt_s], gl[shield_f]
                             r_sw, _ss2, sc_sw = _score_with_siege(tuple(gl), e_grid, objective, locked_siege_slot=lock_s)
-                            if sc_sw > best_cand[0]:
-                                best_cand = (sc_sw, r_sw)
-                    candidates.append(best_cand)
+                            sw_oc = r_sw.player_outcomes.get(shield_f)
+                            sw_frac = (
+                                (sw_oc.surviving_count / max(1, sw_oc.initial_count))
+                                if (sw_oc is not None and sw_oc.initial_count > 0)
+                                else 0.0
+                            )
+                            tank_cands.append((sw_frac * 500_000.0 + sc_sw, r_sw))
+                        tank_cands.sort(key=lambda x: x[0], reverse=True)
+                        for _tsc, r_sw in tank_cands[:2]:
+                            candidates.append((r_sw.score + _best_siege_slot_for_result(r_sw, locked_siege_slot=lock_s)[1], r_sw))
                     continue
                 if not any(opt_g[bs] is None for bs in range(NUM_COLS, NUM_SLOTS)):
                     # Swap the empty front slot into the weakest backline slot
@@ -1920,7 +1934,7 @@ def solve_battle(
                 candidates.append((sc_s, res_s))
 
         candidates.sort(key=lambda x: x[0], reverse=True)
-        # Deduplicate top results
+        # Deduplicate top results and guarantee diverse high-margin Siege-shielded finalists reach Monte Carlo!
         uniq: list[BattleResult] = []
         seen_s: set[tuple] = set()
         for _sc, res in candidates:
@@ -1928,8 +1942,25 @@ def solve_battle(
             if sig not in seen_s:
                 seen_s.add(sig)
                 uniq.append(res)
+        finalists: list[BattleResult] = list(uniq[:6])
+        if lock_s is not None and len(uniq) > 6:
+            shield_f = lock_s - NUM_COLS
+            by_shield = sorted(
+                uniq[6:],
+                key=lambda r: (
+                    (
+                        (r.player_outcomes[shield_f].surviving_count / max(1, r.player_outcomes[shield_f].initial_count))
+                        if (shield_f in r.player_outcomes and r.player_outcomes[shield_f].initial_count > 0)
+                        else 0.0
+                    ),
+                    r.player_grid[shield_f].total_power if r.player_grid[shield_f] is not None else 0,
+                    r.score,
+                ),
+                reverse=True,
+            )
+            finalists.extend(by_shield[:4])
         best_s, alts_s, mc_s = _apply_monte_carlo_validation(
-            uniq[0], tuple(uniq[1:4]), e_grid, objective=objective, mc_simulations=mc_simulations
+            finalists[0], tuple(finalists[1:]), e_grid, objective=objective, mc_simulations=mc_simulations
         )
         return SolveReport(
             best=best_s,
@@ -1960,9 +1991,27 @@ def solve_battle(
     if total_count <= 720:
         results = [simulate_battle(g, e_grid, objective=objective, build_details=False) for g in all_grids]
         results.sort(key=lambda r: r.score, reverse=True)
+        if allow_bench and len(active_squads) >= 2:
+            full_best = results[0]
+            cur_best_grid = full_best.player_grid
+            seen_b = {tuple(None if sq is None else (sq.troop.id, sq.count, sq.tier) for sq in r.player_grid) for r in results}
+            for drop_slot in range(NUM_SLOTS):
+                dropped_sq = cur_best_grid[drop_slot]
+                if dropped_sq is None:
+                    continue
+                benched = list(cur_best_grid)
+                benched[drop_slot] = None
+                opt_b = _local_polish(tuple(benched), e_grid, objective, sim_cache)
+                if not _bench_worth_taking(full_best, opt_b, dropped_sq, objective):
+                    continue
+                sig = tuple(None if sq is None else (sq.troop.id, sq.count, sq.tier) for sq in opt_b.player_grid)
+                if sig not in seen_b:
+                    seen_b.add(sig)
+                    results.append(opt_b)
+            results.sort(key=lambda r: r.score, reverse=True)
         best_raw = results[0]
         exhaustive = True
-        full_sims = len(results)
+        full_sims = len(results) + len(sim_cache)
         top_alts = results[1:4]
     else:
         # Stage 1: screen ALL distinct placements (exact static buffs + lane clash)
@@ -2408,9 +2457,9 @@ def select_best_army_from_pool(
             selected_power += army_by_idx[keep_extra].total_power
         swap_out_army = tuple(i for i in active_indices if i not in keep_army)
 
-    free_army_slots = list(swap_out_army) + [
+    free_army_slots = [
         i for i in range(NUM_SLOTS) if i not in keep_army and i not in swap_out_army
-    ]
+    ] + list(swap_out_army)
     reserve_to_army_slot: dict[int, int] = {}
     for res_idx, free_slot in zip(sorted(take_reserves.keys()), free_army_slots):
         reserve_to_army_slot[res_idx] = free_slot
@@ -2654,8 +2703,30 @@ def reconcile_live_reserves(
     need_swaps = max(0, total_missing_from_army - len(empty_army))
 
     if loadout.has_siege_weapon and len(non_optimal_army) > need_swaps:
-        # In 7+1 Siege mode, up to 1 extra active squad can stay benched in YOUR ARMY once swaps are satisfied
-        swap_out_list = non_optimal_army[-need_swaps:] if need_swaps > 0 else []
+        # In 7+1 Siege mode, up to 1 extra active squad can stay benched in YOUR ARMY once swaps are satisfied.
+        # Prefer swapping out the exact squad(s) marked in loadout.swap_out_army (and lowest-power excess first)
+        # so the live Reserves red glow ALWAYS agrees with the Atlas Map overlay instead of picking by slot index!
+        saved_army_pwr = {
+            sq.roster_index: sq.total_power
+            for sq in saved_pool
+            if sq.source == "army" and 0 <= sq.roster_index < NUM_SLOTS
+        }
+        saved_by_portrait: dict[tuple[str, int], int] = {}
+        for sq in saved_pool:
+            key_p = (sq.troop.portrait_medium, sq.tier)
+            saved_by_portrait[key_p] = max(saved_by_portrait.get(key_p, 0), sq.troop.power)
+
+        def _swap_out_priority(a_idx: int) -> tuple[int, int, int]:
+            in_orig = 0 if a_idx in loadout.swap_out_army else 1
+            if a_idx in saved_army_pwr:
+                est_pwr = saved_army_pwr[a_idx]
+            else:
+                fn, tr, cnt = live_army[a_idx]
+                est_pwr = (cnt or 0) * saved_by_portrait.get((fn, tr), 1)
+            return (in_orig, est_pwr, a_idx)
+
+        ordered_non_opt = sorted(non_optimal_army, key=_swap_out_priority)
+        swap_out_list = ordered_non_opt[:need_swaps] if need_swaps > 0 else []
         for extra_idx in non_optimal_army:
             if extra_idx not in swap_out_list:
                 keep_army[extra_idx] = -1  # ✓ BENCH

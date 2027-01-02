@@ -91,6 +91,7 @@ def build_battle_entry(
     gate_override: str | None = None,
     required_power: int = 0,
     benched: list[Squad] | tuple[Squad, ...] = (),
+    mission_name: str = "",
 ) -> dict[str, Any]:
     """Create a structured battle log record for player history and session diagnostics."""
     best = report.best
@@ -126,9 +127,11 @@ def build_battle_entry(
         if NUM_COLS <= gs < NUM_SLOTS:
             detected_gate = SHORT_SLOT_LABELS[gs]
 
+    resolved_mission = str(mission_name or (getattr(scan, "mission_name", "") if scan is not None else "") or "").strip()
     return {
         "id": now_local.strftime("%Y%m%d_%H%M%S_%f")[:19],
         "timestamp": now_local.strftime("%Y-%m-%d %H:%M:%S"),
+        "mission_name": resolved_mission,
         "source": str(source),
         "objective": str(objective),
         "mc_simulations": int(mc.simulations if mc is not None else mc_simulations),

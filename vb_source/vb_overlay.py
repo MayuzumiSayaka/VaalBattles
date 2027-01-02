@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import re
 import sys
 import time
 import tkinter as tk
@@ -21,12 +22,15 @@ from vb_assets import open_asset_image, resolve_asset
 from vb_config import APP_DIR, DATA_DIR
 from vb_effect_glow import EFFECT_GLOW_FPS, glow2_frame_index, glow2_premultiplied_bgra, glow2_rgba_image
 from vb_scanner import (
+    CENTER_ENEMY_POWER_REF,
+    CENTER_PLAYER_POWER_REF,
     ENEMY_SLOT_REF_CENTERS,
     PLAYER_SLOT_REF_CENTERS,
     REFERENCE_H,
     ROSTER_COLS_REF_X,
     ROSTER_ROWS_REF_Y,
     ScanResult,
+    ref_bottom_center_box_to_screen,
     ref_center_to_screen,
     ref_roster_box_to_screen,
     reserves_army_boxes_for_screen,
@@ -45,6 +49,31 @@ from vb_solver import (
 )
 from vb_theme import AppTheme, TRANSPARENT_KEY, get_theme, hex_to_rgba
 from vb_troops import ARTWORK_REL, load_portrait_pil
+from vb_ui_kit import RoundedButton, RoundedFrame, draw_canvas_crosshair, draw_canvas_rounded_rect, fmt_win_pct, is_rounded_ui, load_theme_logo_icon, mix_hex, rounded_rect_points, ui_radius
+
+
+def _draw_canvas_kbd(
+    c: tk.Canvas,
+    x_right: float,
+    cy: float,
+    text: str,
+    theme: AppTheme,
+    scale: float = 1.0,
+    *,
+    anchor_right: bool = True,
+    tags=(),
+) -> float:
+    """Draw a sleek rounded <kbd> keycap chip directly on a Tk Canvas and return its width."""
+    fs = max(7, int(round(7.4 * scale)))
+    kw = max(20, int(round(len(text) * 5.6 * scale + 12 * scale)))
+    kh = max(16, int(round(18 * scale)))
+    x0 = (x_right - kw) if anchor_right else x_right
+    x1 = x0 + kw
+    y0 = cy - kh * 0.5
+    y1 = cy + kh * 0.5
+    draw_canvas_rounded_rect(c, x0, y0, x1, y1, radius=4 * scale, fill=theme.panel_3, outline=theme.panel_border, width=1, tags=tags)
+    c.create_text((x0 + x1) * 0.5, cy, text=text, fill=theme.text, font=("Segoe UI", fs, "bold"), tags=tags)
+    return kw
 from vb_win32 import format_catapult_keys_hint, make_click_through, make_draggable_overlay
 
 OVERLAY_POSITION_KEYS: tuple[str, ...] = ("atlas_card", "top_hud", "live_battle_hud")
@@ -316,26 +345,29 @@ _IS_WIN = sys.platform == "win32"
 
 
 def _circular_badge_photo(filename: str, size: int, ring_color: str, master: tk.Misc) -> ImageTk.PhotoImage:
-    """Create a clean circular portrait icon with a bright glowing ring on transparent background."""
+    """Create a clean circular (or square in square-corners mode) portrait icon with a glowing ring."""
     pad = 4
     total = size + pad * 2
     img = Image.new("RGBA", (total, total), (0, 0, 0, 0))
     portrait = load_portrait_pil(filename, medium=False, size=(size, size))
 
-    mask = Image.new("L", (size, size), 0)
-    mdraw = ImageDraw.Draw(mask)
-    mdraw.ellipse((1, 1, size - 2, size - 2), fill=255)
-    img.paste(portrait, (pad, pad), mask)
-
     draw = ImageDraw.Draw(img)
     r, g, b, _ = hex_to_rgba(ring_color)
-    draw.ellipse((1, 1, total - 2, total - 2), outline=(14, 12, 14, 255), width=4)
-    draw.ellipse((2, 2, total - 3, total - 3), outline=(r, g, b, 255), width=3)
+    if is_rounded_ui():
+        mask = Image.new("L", (size, size), 0)
+        ImageDraw.Draw(mask).ellipse((1, 1, size - 2, size - 2), fill=255)
+        img.paste(portrait, (pad, pad), mask)
+        draw.ellipse((1, 1, total - 2, total - 2), outline=(14, 12, 14, 255), width=4)
+        draw.ellipse((2, 2, total - 3, total - 3), outline=(r, g, b, 255), width=3)
+    else:
+        img.paste(portrait, (pad, pad))
+        draw.rectangle((1, 1, total - 2, total - 2), outline=(14, 12, 14, 255), width=4)
+        draw.rectangle((2, 2, total - 3, total - 3), outline=(r, g, b, 255), width=3)
     return ImageTk.PhotoImage(img, master=master)
 
 
 def _siege_badge_photo(size: int, ring_color: str, master: tk.Misc) -> ImageTk.PhotoImage:
-    """Create a circular Siege Weapon badge icon from packed artwork (with clean drawn fallback)."""
+    """Create a circular (or square in square-corners mode) Siege Weapon badge icon from packed artwork."""
     pad = 4
     total = size + pad * 2
     img = Image.new("RGBA", (total, total), (0, 0, 0, 0))
@@ -349,14 +381,18 @@ def _siege_badge_photo(size: int, ring_color: str, master: tk.Misc) -> ImageTk.P
         d.line((size * 0.2, size * 0.75, size * 0.8, size * 0.75), fill=(245, 194, 73, 255), width=3)
         d.line((size * 0.3, size * 0.75, size * 0.72, size * 0.25), fill=(245, 194, 73, 255), width=3)
 
-    mask = Image.new("L", (size, size), 0)
-    ImageDraw.Draw(mask).ellipse((1, 1, size - 2, size - 2), fill=255)
-    img.paste(art, (pad, pad), mask)
-
     draw = ImageDraw.Draw(img)
     r, g, b, _ = hex_to_rgba(ring_color)
-    draw.ellipse((1, 1, total - 2, total - 2), outline=(18, 14, 10, 255), width=4)
-    draw.ellipse((2, 2, total - 3, total - 3), outline=(r, g, b, 255), width=3)
+    if is_rounded_ui():
+        mask = Image.new("L", (size, size), 0)
+        ImageDraw.Draw(mask).ellipse((1, 1, size - 2, size - 2), fill=255)
+        img.paste(art, (pad, pad), mask)
+        draw.ellipse((1, 1, total - 2, total - 2), outline=(18, 14, 10, 255), width=4)
+        draw.ellipse((2, 2, total - 3, total - 3), outline=(r, g, b, 255), width=3)
+    else:
+        img.paste(art, (pad, pad))
+        draw.rectangle((1, 1, total - 2, total - 2), outline=(18, 14, 10, 255), width=4)
+        draw.rectangle((2, 2, total - 3, total - 3), outline=(r, g, b, 255), width=3)
     return ImageTk.PhotoImage(img, master=master)
 
 
@@ -669,10 +705,16 @@ class BattlefieldOverlay:
             grid_right = max((b[2] for b in scan.atlas_boxes), default=ox + 320.0 * scale)
             popup_right = grid_right + 48.0 * scale
             popup_left = ox - 45.0 * scale
-            if popup_right + card_w + 18 <= mon_w:
+            # When PoE2 opens Inventory on the right (~664 ref px wide), it shifts the Atlas modal left (ox < 40% width).
+            # Place the overlay in the open space LEFT of the modal so it never overlaps Inventory!
+            inv_left = mon_w - 664.0 * scale
+            right_fits_clean = (popup_right + card_w + 18 <= (inv_left if ox < mon_w * 0.40 else mon_w))
+            if right_fits_clean:
                 def_x = int(round(popup_right + 16 * scale))
             elif popup_left - card_w - 18 >= 0:
                 def_x = int(round(popup_left - card_w - 16 * scale))
+            elif popup_right + card_w + 18 <= mon_w:
+                def_x = int(round(popup_right + 16 * scale))
             else:
                 def_x = max(16, mon_w - card_w - 16)
             def_y = int(round(max(40 * scale, min(mon_h - card_h - 40 * scale, oy - 75 * scale))))
@@ -710,21 +752,27 @@ class BattlefieldOverlay:
         hud_h = max(40, int(hud_h))
         target_geom = f"{hud_w}x{hud_h}+{mon_left + x}+{mon_top + y}"
         created = False
+        hud_bg = TRANSPARENT_KEY if sys.platform == "win32" else self.theme.bg
         if self._hud_win is None or not self._hud_win.winfo_exists():
             win = tk.Toplevel(self.root)
             win.title("VaalBattles Overlay")
             win.overrideredirect(True)
             win.attributes("-topmost", True)
-            win.configure(bg=self.theme.panel)
-            canvas = tk.Canvas(win, bg=self.theme.panel, bd=0, highlightthickness=0)
+            if sys.platform == "win32":
+                try:
+                    win.attributes("-transparentcolor", TRANSPARENT_KEY)
+                except tk.TclError:
+                    hud_bg = self.theme.bg
+            win.configure(bg=hud_bg)
+            canvas = tk.Canvas(win, bg=hud_bg, bd=0, highlightthickness=0)
             canvas.pack(fill="both", expand=True)
             self._hud_win = win
             self._hud_canvas = canvas
             self._hud_geom = None
             created = True
         assert self._hud_win is not None and self._hud_canvas is not None
-        self._hud_canvas.configure(bg=self.theme.panel)
-        self._hud_win.configure(bg=self.theme.panel)
+        self._hud_canvas.configure(bg=hud_bg)
+        self._hud_win.configure(bg=hud_bg)
         was_hidden = (not self._hud_active) or (not self._fg_shown)
         if created or self._hud_geom != target_geom:
             self._hud_win.geometry(target_geom)
@@ -787,9 +835,17 @@ class BattlefieldOverlay:
         bar.title("VaalBattles Edit Overlay")
         bar.overrideredirect(True)
         bar.attributes("-topmost", True)
-        bar.configure(bg=t.accent)
-        inner = tk.Frame(bar, bg=t.panel, padx=14, pady=8)
-        inner.pack(fill="both", expand=True, padx=2, pady=2)
+        bar.configure(bg=TRANSPARENT_KEY)
+        try:
+            bar.wm_attributes("-transparentcolor", TRANSPARENT_KEY)
+        except tk.TclError:
+            bar.configure(bg=t.panel)
+        outer = TRANSPARENT_KEY if sys.platform == "win32" else t.panel
+        inner = RoundedFrame(
+            bar, bg=t.panel, border=t.accent, outer_bg=outer,
+            radius=10, border_w=2, padx=14, pady=8,
+        )
+        inner.pack(fill="both", expand=True)
 
         top_row = tk.Frame(inner, bg=t.panel)
         top_row.pack(fill="x")
@@ -797,16 +853,15 @@ class BattlefieldOverlay:
             top_row, text="VAALBATTLES  \u2022  EDIT OVERLAY",
             bg=t.panel, fg=t.accent_hi, font=("Segoe UI", 9, "bold"),
         ).pack(side="left", padx=(0, 14))
-        tk.Button(
-            top_row, text="Reset All", command=lambda: self.reset_positions(None),
-            bg=t.panel_3, fg=t.text, activebackground=t.btn_hover, activeforeground=t.text,
-            relief="flat", bd=0, padx=10, pady=3, font=("Segoe UI", 8, "bold"), cursor="hand2",
-            highlightthickness=1, highlightbackground=t.btn_border,
+        RoundedButton(
+            top_row, "Reset All", lambda: self.reset_positions(None), t,
+            compact=True, radius=6, font_size=8, padx=10, pady=3,
+            outer_bg=t.panel,
         ).pack(side="left", padx=(0, 6))
-        tk.Button(
-            top_row, text=f"Done [{hk_edit}]", command=self._finish_edit_from_toolbar,
-            bg=t.accent, fg="#120b09", activebackground=t.accent_hi, activeforeground="#120b09",
-            relief="flat", bd=0, padx=12, pady=3, font=("Segoe UI", 8, "bold"), cursor="hand2",
+        RoundedButton(
+            top_row, f"Done [{hk_edit}]", self._finish_edit_from_toolbar, t,
+            primary=True, compact=True, radius=6, font_size=8, padx=12, pady=3,
+            outer_bg=t.panel,
         ).pack(side="left")
 
         tk.Label(
@@ -861,9 +916,16 @@ class BattlefieldOverlay:
     def _draw_edit_chrome(self, c: tk.Canvas, w: int, h: int, widget_key: str, *, show_size: bool = False):
         """Draw crisp Edit Mode border accents, corner resize grips, and optional live size pill."""
         t = self.theme
-        c.create_rectangle(1, 1, w - 1, h - 1, outline=t.accent_hi, width=2, dash=(6, 3))
-        arm = max(8, min(14, min(w, h) // 4))
+        rad = ui_radius(8)
         col = t.accent_hi
+        if rad > 0:
+            c.create_polygon(
+                rounded_rect_points(1, 1, w - 1, h - 1, rad),
+                smooth=False, fill="", outline=col, width=2, dash=(6, 3),
+            )
+        else:
+            c.create_rectangle(1, 1, w - 1, h - 1, outline=col, width=2, dash=(6, 3))
+        arm = max(8, min(14, min(w, h) // 4))
         # Corner L-brackets signaling 8-way resizability
         for (cx, cy, dx, dy) in ((2, 2, 1, 1), (w - 2, 2, -1, 1), (2, h - 2, 1, -1), (w - 2, h - 2, -1, -1)):
             c.create_line(cx, cy, cx + dx * arm, cy, fill=col, width=3)
@@ -872,7 +934,7 @@ class BattlefieldOverlay:
         tw = min(w - 16, max(58, len(tag_txt) * 6 + 14))
         bx0 = max(6, w - tw - 6)
         by0 = max(4, h - 20)
-        c.create_rectangle(bx0, by0, bx0 + tw, by0 + 16, fill="#1a1114", outline=col, width=1)
+        draw_canvas_rounded_rect(c, bx0, by0, bx0 + tw, by0 + 16, ui_radius(5), fill="#1a1114", outline=col, width=1)
         c.create_text(bx0 + tw * 0.5, by0 + 8, text=tag_txt, fill=col, font=("Segoe UI", 7, "bold"))
 
     def _paint_edit_card(self, c: tk.Canvas, widget_key: str, w: int, h: int, *, show_size: bool = False):
@@ -894,24 +956,30 @@ class BattlefieldOverlay:
         elif widget_key == "top_hud":
             self._paint_top_hud_card(
                 c, w, h, scale,
-                "VAALBATTLES  \u2022  96.4% WIN  (Losses: 120\u2013240 troops)",
-                f"Focus First: EF2 Cultist Witch (42%)  |  [{hk_scan}] Scan  [{hk_hide}] Hide",
+                "100% WIN",
+                "Est. 49-72 losses (med 58) · 50k sims",
                 _TAKE_GREEN,
                 in_edit=True,
+                focus_txt="EB3 Cultist Archer",
+                saved_txt="Saved +283 Pwr",
+                hk_hide=hk_hide,
             )
         else:
             t = self.theme
-            sample_lines = [
-                ("Team Power: 101,857  (Req: 31,322 \u2713)", _TAKE_GREEN, True),
-                ("Win Chance: 98.4% (\u00b10.2% \u2022 50k sims)", _TAKE_GREEN, True),
-                ("Blue/Yellow Losses: 280\u2013490 troops (med -4,120 Pwr)", t.text, False),
-                ("\u2316 Focus First: Row I-4 Faridun Spearwoman (36%)", "#ff7b8f", True),
-                ("", t.muted, False),
-                ("\u2713 Your current Active Army is already optimal!", _TAKE_GREEN, True),
-                ("No Reserve swaps needed. Ready for battle!", t.muted, False),
-            ]
+            sample_metrics = {
+                "power_vs": "2,062 vs 1,205",
+                "losses": "49-72 (med 58)",
+                "required": "1,800 ✓",
+                "siege": "B2 (7+1)",
+                "ci": "±0.01%",
+                "focus_label": "EB3 Cultist Archer",
+                "focus_share": "25% of losses",
+                "saves": "Saves +283 Pwr (+7,075g)",
+                "swaps": [("TAKE", "R1-C2 Hedge Knight (22) → I-1"), ("OUT", "II-3 Azak Shaman (48)")],
+            }
             self._paint_atlas_card(
-                c, w, h, scale, sample_lines, "98.4% WIN", _TAKE_GREEN, hk_scan, hk_hide, hk_edit, in_edit=True
+                c, w, h, scale, [], "100% WIN", _TAKE_GREEN, hk_scan, hk_hide, hk_edit,
+                in_edit=True, mission_name="Vulnerable Colony", structured=sample_metrics,
             )
         self._draw_edit_chrome(c, w, h, widget_key, show_size=show_size)
 
@@ -925,12 +993,26 @@ class BattlefieldOverlay:
         if self._hud_win is not None and self._hud_win.winfo_exists():
             self._hud_win.withdraw()
 
+    def refresh_edit_mode(self):
+        if not self._edit_mode:
+            return
+        for card in self._edit_cards.values():
+            card.repaint()
+        if self._edit_bar is not None:
+            try:
+                if self._edit_bar.winfo_exists():
+                    self._edit_bar.destroy()
+            except Exception:
+                pass
+            self._edit_bar = None
+        if self._monitor is not None:
+            self._create_edit_toolbar(self._monitor)
+
     def set_theme(self, theme: AppTheme):
         self.theme = theme
         self._live_hud_items.clear()
         if self._edit_mode:
-            for card in self._edit_cards.values():
-                card.repaint()
+            self.refresh_edit_mode()
         elif self._visible:
             self.show_existing()
 
@@ -1168,6 +1250,86 @@ class BattlefieldOverlay:
         elif self._last_report is not None:
             self.render(self._last_report, self._last_scan, self._monitor, hotkeys=self._last_hotkeys)
 
+    def _build_accented_overlay_photo(
+        self,
+        c: tk.Canvas,
+        w: int,
+        h: int,
+        rad: int,
+        fill: str,
+        outline: str,
+        accent_col: str,
+        *,
+        edge: str = "left",
+        stripe_w: int = 4,
+    ):
+        """Build a 2x-supersampled PIL PhotoImage for an overlay card with rounded-corner accent edge."""
+        eff_r = ui_radius(rad)
+        bg_hex = str(c.cget("bg") or "#010203")
+        aa = 2
+        sw, sh = max(4, w * aa), max(4, h * aa)
+        sr = min(eff_r * aa, min(sw, sh) // 2)
+        inset = aa
+        mask = Image.new("L", (sw, sh), 0)
+        md = ImageDraw.Draw(mask)
+        if sr > 0:
+            md.rounded_rectangle((inset, inset, sw - inset - 1, sh - inset - 1), radius=sr, fill=255)
+        else:
+            md.rectangle((inset, inset, sw - inset - 1, sh - inset - 1), fill=255)
+
+        card_im = Image.new("RGBA", (sw, sh), hex_to_rgba(fill, 255))
+        cd = ImageDraw.Draw(card_im)
+        st = max(2, stripe_w) * aa
+        if edge == "top":
+            cd.rectangle((0, 0, sw, inset + st), fill=hex_to_rgba(accent_col, 255))
+        else:
+            cd.rectangle((0, 0, inset + st, sh), fill=hex_to_rgba(accent_col, 255))
+
+        out = Image.new("RGBA", (sw, sh), hex_to_rgba(bg_hex, 255))
+        out.paste(card_im, (0, 0), mask)
+        rim_im = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        rd = ImageDraw.Draw(rim_im)
+        if sr > 0:
+            rd.rounded_rectangle(
+                (inset, inset, sw - inset - 1, sh - inset - 1),
+                radius=sr, outline=hex_to_rgba(outline, 255), width=aa,
+            )
+        else:
+            rd.rectangle(
+                (inset, inset, sw - inset - 1, sh - inset - 1),
+                outline=hex_to_rgba(outline, 255), width=aa,
+            )
+        out = Image.alpha_composite(out, rim_im).resize((w, h), Image.Resampling.LANCZOS)
+        return ImageTk.PhotoImage(out, master=c)
+
+    def _draw_accented_overlay_shell(
+        self,
+        c: tk.Canvas,
+        w: int,
+        h: int,
+        rad: int,
+        fill: str,
+        outline: str,
+        accent_col: str,
+        *,
+        edge: str = "left",
+        stripe_w: int = 4,
+    ) -> int:
+        """Render a crisp 2x-supersampled overlay card whose accent edge curves cleanly around the outer corners."""
+        eff_r = ui_radius(rad)
+        if ImageTk is None:
+            bid = draw_canvas_rounded_rect(c, 1, 1, w - 2, h - 2, radius=eff_r, fill=fill, outline=outline, width=1)
+            if edge == "top":
+                c.create_line(eff_r, 3, w - eff_r, 3, fill=accent_col, width=stripe_w, capstyle=tk.ROUND)
+            else:
+                c.create_line(3, eff_r, 3, h - eff_r, fill=accent_col, width=stripe_w, capstyle=tk.ROUND)
+            return bid
+        ph = self._build_accented_overlay_photo(
+            c, w, h, rad, fill, outline, accent_col, edge=edge, stripe_w=stripe_w,
+        )
+        self._photos.append(ph)
+        return c.create_image(0, 0, image=ph, anchor="nw")
+
     def _paint_top_hud_card(
         self,
         hc: tk.Canvas,
@@ -1179,49 +1341,96 @@ class BattlefieldOverlay:
         accent_col: str,
         *,
         in_edit: bool = False,
+        focus_txt: str = "",
+        saved_txt: str = "",
+        hk_hide: str = "",
     ):
-        pad_l = max(10, int(round(14 * scale)))
-        pad_r = max(8, int(round(10 * scale)))
-        wrap_w = max(80, hud_w - pad_l - pad_r)
-        compact = hud_w < int(round(300 * scale))
-        t_sz = max(7, int(round((8.4 if compact else 9.3) * scale)))
-        s_sz = max(7, int(round((7.4 if compact else 8.0) * scale)))
-        hc.create_rectangle(
-            1, 1, hud_w - 1, hud_h - 1,
-            fill=self.theme.panel, outline=self.theme.accent, width=2,
+        t = self.theme
+        pad_l = max(13, int(round(15 * scale)))
+        pad_r = max(10, int(round(12 * scale)))
+        rad = max(8, int(round(10 * scale)))
+        self._draw_accented_overlay_shell(
+            hc, hud_w, hud_h, rad, t.panel, t.panel_border, accent_col,
+            edge="left", stripe_w=max(3, int(round(3.5 * scale))),
         )
-        hc.create_rectangle(
-            1, 1, max(4, int(round(6 * scale))), hud_h - 1,
-            fill=accent_col, outline="",
+
+        # Row 1: Sleek rounded-rect [100% WIN] badge + crosshair Focus target; [F8] centered vertically on right
+        row1_y = max(16, int(round(hud_h * 0.34)))
+        pill_txt = title_line
+        pw = max(68, int(round(len(pill_txt) * 6.4 * scale + 18 * scale)))
+        ph = max(20, int(round(22 * scale)))
+        draw_canvas_rounded_rect(
+            hc, pad_l, row1_y - ph * 0.5, pad_l + pw, row1_y + ph * 0.5,
+            radius=max(6, int(round(7 * scale))),
+            fill=mix_hex(t.panel, accent_col, 0.22),
+            outline=mix_hex(t.panel, accent_col, 0.65),
+            width=1,
         )
-        top_y = max(6, int(round(10 * scale)))
-        t_id = hc.create_text(
-            pad_l, top_y,
-            anchor="nw", text=title_line, fill=self.theme.text,
-            font=("Segoe UI", t_sz, "bold"), width=wrap_w,
+        hc.create_text(
+            pad_l + pw * 0.5, row1_y, text=pill_txt, fill=accent_col,
+            font=("Segoe UI", max(8, int(round(8.8 * scale))), "bold"),
         )
-        bbox = hc.bbox(t_id)
-        sub_y = (bbox[3] + max(4, int(round(5 * scale)))) if bbox else int(round(32 * scale))
-        bottom_limit = hud_h - (22 if in_edit else 6)
-        if sub_y + 10 < bottom_limit:
+
+        fx = pad_l + pw + max(10, int(round(12 * scale)))
+        if focus_txt:
+            r_ico = max(4.0, 4.8 * scale)
+            draw_canvas_crosshair(hc, fx + r_ico, row1_y, r_ico, "#ff7b8f", width=1.4)
             hc.create_text(
-                pad_l, sub_y,
-                anchor="nw", text=sub_line, fill=self.theme.muted,
-                font=("Segoe UI", s_sz), width=wrap_w,
+                fx + r_ico * 2 + 7, row1_y, anchor="w", text=focus_txt, fill="#ff8fa0",
+                font=("Segoe UI", max(8, int(round(9.0 * scale))), "bold"),
             )
 
-    def _draw_top_hud(self, _c: tk.Canvas | None, scale: float, title_line: str, sub_line: str, accent_col: str):
+        if hk_hide and not in_edit:
+            _draw_canvas_kbd(hc, hud_w - pad_r, hud_h * 0.5, hk_hide, t, scale, anchor_right=True)
+
+        # Row 2: Losses · Saved highlight · sims (tight symmetric middot spacing)
+        row2_y = max(row1_y + 18, int(round(hud_h * 0.72)))
+        if row2_y < hud_h - (18 if in_edit else 6):
+            cx = pad_l
+            fs = max(7, int(round(8.0 * scale)))
+            parts_before, sep_sims, sims_tail = sub_line.partition(" · ") if (saved_txt and " · " in sub_line) else (sub_line, "", "")
+            if parts_before:
+                t1 = hc.create_text(cx, row2_y, anchor="w", text=parts_before, fill=t.muted, font=("Segoe UI", fs))
+                bb = hc.bbox(t1)
+                cx = (bb[2] + 4) if bb else (cx + 120)
+            if saved_txt:
+                td = hc.create_text(cx, row2_y, anchor="w", text="· ", fill=t.muted, font=("Segoe UI", fs))
+                dbb = hc.bbox(td)
+                cx = (dbb[2] + 1) if dbb else (cx + 10)
+                t2 = hc.create_text(cx, row2_y, anchor="w", text=saved_txt, fill=_TAKE_GREEN, font=("Segoe UI", fs, "bold"))
+                bb2 = hc.bbox(t2)
+                cx = (bb2[2] + 4) if bb2 else (cx + 90)
+            if sep_sims and sims_tail:
+                hc.create_text(cx, row2_y, anchor="w", text=f"· {sims_tail}", fill=t.muted, font=("Segoe UI", fs))
+
+    def _draw_top_hud(
+        self,
+        _c: tk.Canvas | None,
+        scale: float,
+        title_line: str,
+        sub_line: str,
+        accent_col: str,
+        *,
+        focus_txt: str = "",
+        saved_txt: str = "",
+        hk_hide: str = "",
+    ):
         mon = self._monitor or {"left": 0, "top": 0, "width": 1920, "height": 1080}
         mon_w = int(mon.get("width", 1920))
         mon_h = int(mon.get("height", 1080))
-        content_w = int(round(max(490, len(title_line) * 6.8 + 44, len(sub_line) * 5.6 + 44) * scale))
+        content_w = int(round(max(440, (len(sub_line) + len(saved_txt)) * 5.8 + 56, (len(title_line) + len(focus_txt)) * 7.2 + 92) * scale))
         def_x, def_y, def_w, def_h = self._default_top_hud_box(mon_w, mon_h, scale, content_w)
         hud_x, hud_y, hud_w, hud_h = self._resolve_hud_rect(
             "top_hud", def_x, def_y, def_w, def_h, mon_w, mon_h, scale
         )
         hc = self._ensure_hud_window("top_hud", mon, hud_x, hud_y, hud_w, hud_h)
         hc.delete("all")
-        self._paint_top_hud_card(hc, hud_w, hud_h, scale, title_line, sub_line, accent_col)
+        if c is None:
+            self._photos.clear()
+        self._paint_top_hud_card(
+            hc, hud_w, hud_h, scale, title_line, sub_line, accent_col,
+            focus_txt=focus_txt, saved_txt=saved_txt, hk_hide=hk_hide,
+        )
 
     def _attach_glow2_card(
         self,
@@ -1326,6 +1535,11 @@ class BattlefieldOverlay:
         # 2. Draw glowing portrait guides + slot label + tactical callout at each optimal Player slot
         badge_sz = max(36, int(round(52 * scale)))
         used_roster_indices: dict[int, int] = {}
+        pwr_p_box = ref_bottom_center_box_to_screen(*CENTER_PLAYER_POWER_REF, w, h)
+        pwr_e_box = ref_bottom_center_box_to_screen(*CENTER_ENEMY_POWER_REF, w, h)
+        pwr_guard_x0 = min(pwr_p_box[0], pwr_e_box[0]) - int(round(8 * scale))
+        pwr_guard_x1 = max(pwr_p_box[2], pwr_e_box[2]) + int(round(8 * scale))
+        pwr_guard_y0 = min(pwr_p_box[1], pwr_e_box[1]) - int(round(6 * scale))
 
         for slot, sq in enumerate(best.player_grid):
             if sq is None:
@@ -1349,24 +1563,13 @@ class BattlefieldOverlay:
             pill_y = cy - badge_sz * 0.5 - 12 * scale
             pw = max(24, int(round(28 * scale)))
             ph = max(10, int(round(10 * scale)))
-            c.create_rectangle(cx - pw, pill_y - ph, cx + pw, pill_y + ph, fill="#110e10", outline=ring, width=2)
-            c.create_text(
-                cx, pill_y, text=tag_text, fill=ring,
-                font=("Segoe UI", max(8, int(round(9 * scale))), "bold"),
-            )
 
             oc = best.player_outcomes.get(slot)
-            sub_y = cy + badge_sz * 0.5 + 13 * scale
             label_name = sq.display_name
             short_name = label_name if len(label_name) <= 18 else label_name[:16] + ".."
             line1 = f"{short_name} ({sq.count:,})"
             box_w = max(72, int(round((len(line1) * 3.8 + 14) * scale)))
             box_h = max(10, int(round(11 * scale)))
-            c.create_rectangle(cx - box_w, sub_y - box_h, cx + box_w, sub_y + box_h, fill="#130f12", outline=ring, width=1)
-            c.create_text(
-                cx, sub_y, text=line1, fill="#f8efe4",
-                font=("Segoe UI", max(8, int(round(8.5 * scale))), "bold"),
-            )
 
             reason = ""
             if oc is not None:
@@ -1374,10 +1577,38 @@ class BattlefieldOverlay:
                     reason = oc.buff_notes[0]
                 elif oc.matchup_notes:
                     reason = oc.matchup_notes[0]
-            if reason:
+            rw = max(56, int(round((len(reason) * 3.4 + 12) * scale))) if reason else 0
+            rh = max(8, int(round(9 * scale))) if reason else 0
+
+            # Avoid covering PoE2's bottom-center power numbers (e.g. B4 overlapping enemy power)
+            sub_y = cy + badge_sz * 0.5 + 13 * scale
+            bottom_edge = sub_y + box_h + (2 * rh + 4 * scale if reason else 0)
+            max_w = max(box_w, rw)
+            hits_power_bar = (
+                (cx + max_w) > pwr_guard_x0
+                and (cx - max_w) < pwr_guard_x1
+                and bottom_edge >= pwr_guard_y0
+            )
+            if hits_power_bar:
+                # Stack label (and reason) cleanly above the slot pill instead of over the power readout.
+                sub_y = pill_y - ph - box_h - 4 * scale
+                r_y = sub_y - box_h - rh - 3 * scale
+            else:
                 r_y = sub_y + box_h + 10 * scale
-                rw = max(56, int(round((len(reason) * 3.4 + 12) * scale)))
-                rh = max(8, int(round(9 * scale)))
+
+            c.create_rectangle(cx - pw, pill_y - ph, cx + pw, pill_y + ph, fill="#110e10", outline=ring, width=2)
+            c.create_text(
+                cx, pill_y, text=tag_text, fill=ring,
+                font=("Segoe UI", max(8, int(round(9 * scale))), "bold"),
+            )
+
+            c.create_rectangle(cx - box_w, sub_y - box_h, cx + box_w, sub_y + box_h, fill="#130f12", outline=ring, width=1)
+            c.create_text(
+                cx, sub_y, text=line1, fill="#f8efe4",
+                font=("Segoe UI", max(8, int(round(8.5 * scale))), "bold"),
+            )
+
+            if reason:
                 c.create_rectangle(cx - rw, r_y - rh, cx + rw, r_y + rh, fill="#1b1418", outline=self.theme.accent, width=1)
                 c.create_text(
                     cx, r_y, text=reason, fill=self.theme.accent_hi,
@@ -1506,11 +1737,12 @@ class BattlefieldOverlay:
             c.create_line(ecx, ecy + r_in - 2, ecx, ecy + r_out + tk_len, fill=_FOCUS_RED, width=w_tk)
 
             f_y = max(18 * scale, ecy - r_out - 14 * scale)
-            fpw = max(56, int(round(62 * scale)))
+            fpw = max(58, int(round(64 * scale)))
             fph = max(10, int(round(11 * scale)))
             c.create_rectangle(ecx - fpw, f_y - fph, ecx + fpw, f_y + fph, fill="#290810", outline=_FOCUS_RED, width=2)
+            draw_canvas_crosshair(c, ecx - fpw + 12 * scale, f_y, max(3.5, 4.5 * scale), "#ff859a", width=1.4)
             c.create_text(
-                ecx, f_y, text="\u2316 FOCUS FIRST", fill="#ff859a",
+                ecx + 6 * scale, f_y, text="FOCUS FIRST", fill="#ff859a",
                 font=("Segoe UI", max(8, int(round(9.0 * scale))), "bold"),
             )
             if mc.focus_kill_share > 0.01:
@@ -1524,37 +1756,34 @@ class BattlefieldOverlay:
                     font=("Segoe UI", max(7, int(round(7.8 * scale))), "bold"),
                 )
 
-        # 4. Top-left compact summary HUD pill
+        # 4. Top-left compact rounded Prep HUD card (matching vb_overlay_after.png!)
         if mc is not None:
             pct = mc.win_rate * 100.0
             status_col = self.theme.green if pct >= 95.0 else (self.theme.gold if pct >= 70.0 else self.theme.red)
-            outcome_word = f"{pct:.1f}% WIN"
+            outcome_word = f"{fmt_win_pct(mc.win_rate)} WIN"
             loss_summary = (
-                f"Losses: {mc.losses_p10:,}\u2013{mc.losses_p90:,} troops (med -{mc.lost_power_p50:,} Pwr) \u2022 {_fmt_sims_short(mc.simulations)} sims"
+                f"Est. {mc.losses_p10:,}-{mc.losses_p90:,} losses (med {mc.losses_p50:,}) · {_fmt_sims_short(mc.simulations)} sims"
             )
         else:
             status_col = self.theme.green if best.victory else self.theme.red
             outcome_word = "VICTORY" if best.victory else "DEFEAT"
-            loss_summary = f"Losses: {best.player_permanent_losses} troops / -{best.player_lost_power:,} Pwr / -{best.player_lost_gold:,}g"
-        siege_txt = f"  \u2022  Siege \u2192 {SHORT_SLOT_LABELS[best.siege_slot]}" if 0 <= best.siege_slot < NUM_SLOTS else ""
-        delta_txt = ""
+            loss_summary = f"Est. {best.player_permanent_losses} losses · -{best.player_lost_power:,} Pwr"
+        saved_txt = ""
         if report.baseline is not None and report.baseline.player_initial_power > 0:
             saved_p = report.baseline.player_lost_power - best.player_lost_power
             if saved_p > 0:
-                delta_txt = f"  \u2022  Saved +{saved_p:,} Pwr"
+                saved_txt = f"Saved +{saved_p:,} Pwr"
 
-        title_line = f"VAALBATTLES  \u2022  {outcome_word}{siege_txt}  ({loss_summary}){delta_txt}"
-        hk_scan = self._last_hotkeys.get("scan", "F7")
         hk_hide = self._last_hotkeys.get("toggle_overlay", "F8")
-        focus_hint = (
-            f"\u2316 Focus First: E{SHORT_SLOT_LABELS[mc.focus_slot]} {mc.focus_troop_name} ({mc.focus_kill_share * 100:.0f}% losses)   |   "
+        focus_txt = (
+            f"E{SHORT_SLOT_LABELS[mc.focus_slot]} {mc.focus_troop_name}"
             if (mc is not None and 0 <= mc.focus_slot < NUM_SLOTS and mc.focus_troop_name)
-            else ""
+            else (getattr(scan, "mission_name", "") if scan is not None else "")
         )
-        cat_keys = format_catapult_keys_hint(self._last_hotkeys)
-        cat_hint = f"[{cat_keys}] Catapult B1\u2013B4   " if 0 <= best.siege_slot < NUM_SLOTS else f"[{cat_keys}] Siege B1\u2013B4   "
-        sub_line = f"{focus_hint}{cat_hint}[{hk_scan}] Rescan   [{hk_hide}] Hide"
-        self._draw_top_hud(c, scale, title_line, sub_line, status_col)
+        self._draw_top_hud(
+            c, scale, outcome_word, loss_summary, status_col,
+            focus_txt=focus_txt, saved_txt=saved_txt, hk_hide=hk_hide,
+        )
 
     # ── Mode 2: Reserves Highlight Overlay with VaalAuras Rotating Glow 2 ────
 
@@ -1686,7 +1915,7 @@ class BattlefieldOverlay:
         swap_n = len(loadout.swap_out_army)
         if mc is not None:
             pct = mc.win_rate * 100.0
-            outcome_word = f"{pct:.1f}% WIN ({_fmt_sims_short(mc.simulations)} sims)"
+            outcome_word = f"{fmt_win_pct(mc.win_rate)} WIN ({_fmt_sims_short(mc.simulations)} sims)"
             accent = _TAKE_GREEN if pct >= 95.0 else (self.theme.gold if pct >= 70.0 else self.theme.red)
         else:
             outcome_word = "VICTORY" if best.victory else "DEFEAT"
@@ -1717,9 +1946,12 @@ class BattlefieldOverlay:
 
         hk_scan = self._last_hotkeys.get("scan", "F7")
         hk_hide = self._last_hotkeys.get("toggle_overlay", "F8")
-        title_line = f"VAALBATTLES  \u2022  MAP LOADOUT: {outcome_word}{siege_txt}  (Power {loadout.selected_power:,}){save_txt}"
-        sub_line = f"{action_txt}   |   [{hk_scan}] Rescan   [{hk_hide}] Hide"
-        self._draw_top_hud(c, scale, title_line, sub_line, accent)
+        title_line = outcome_word
+        sub_line = f"Power {loadout.selected_power:,}{siege_txt}  \u2022  {action_txt}"
+        self._draw_top_hud(
+            c, scale, title_line, sub_line, accent,
+            saved_txt=save_txt.lstrip(" \u2022"), hk_hide=hk_hide,
+        )
         self._discard_unused_stashed_glow_cards()
 
         # Kick off smooth 30 FPS constantly rotating VaalAuras Glow 2 animation (green forward, red reverse)!
@@ -1754,17 +1986,17 @@ class BattlefieldOverlay:
         scale = int(self._monitor["height"]) / REFERENCE_H
         hk_scan = self._last_hotkeys.get("scan", "F7")
         hk_hide = self._last_hotkeys.get("toggle_overlay", "F8")
-        title_line = f"VAALBATTLES  \u2022  RESERVES SAVED  ({active_count} Active + {reserve_count} Reserves = {active_count + reserve_count} Squads)"
+        title_line = f"RESERVES SAVED ({active_count + reserve_count})"
         if has_scrollbar and scroll_has_below:
-            sub_line = f"Scroll down to auto-save remaining rows! Or click a map/mission and press [{hk_scan}].   [{hk_hide}] Hide"
+            sub_line = f"{active_count} Active + {reserve_count} Reserves  \u2022  Scroll down to save remaining rows or press [{hk_scan}] on a map."
             accent = _SIEGE_GOLD
         elif has_scrollbar:
-            sub_line = f"All scrolled rows captured! Next: hover or click a map/mission and press [{hk_scan}].   [{hk_hide}] Hide"
+            sub_line = f"{active_count} Active + {reserve_count} Reserves  \u2022  All rows captured! Hover a map & press [{hk_scan}]."
             accent = _TAKE_GREEN
         else:
-            sub_line = f"Next: hover or click any map/mission and press [{hk_scan}] to see glowing Reserve picks.   [{hk_hide}] Hide"
+            sub_line = f"{active_count} Active + {reserve_count} Reserves  \u2022  Hover any map/mission & press [{hk_scan}]."
             accent = _TAKE_GREEN
-        self._draw_top_hud(None, scale, title_line, sub_line, accent)
+        self._draw_top_hud(None, scale, title_line, sub_line, accent, hk_hide=hk_hide)
 
     # ── Mode 3: Atlas Map Node Summary Overlay (draggable card with saved placement) ─
 
@@ -1782,71 +2014,200 @@ class BattlefieldOverlay:
         hk_edit: str,
         *,
         in_edit: bool = False,
+        mission_name: str = "",
+        structured: dict | None = None,
     ):
         t = self.theme
-        compact = card_w < int(round(290 * scale))
-        hdr_h = max(28, int(round((32 if compact else 36) * scale)))
-        ftr_h = max(20, int(round((22 if in_edit else 24) * scale)))
-        pad_l = max(10, int(round(14 * scale)))
-        wrap_w = max(70, card_w - pad_l - max(10, int(round(12 * scale))))
+        rad = max(9, int(round(11 * scale)))
+        hdr_h = max(36, int(round(40 * scale)))
+        ftr_h = max(28, int(round(30 * scale)))
+        pad = max(12, int(round(14 * scale)))
 
-        hc.create_rectangle(
-            1, 1, card_w - 1, card_h - 1,
-            fill=t.panel, outline=t.accent, width=2,
-        )
-        hc.create_rectangle(
-            2, 2, card_w - 2, hdr_h,
-            fill=t.panel_2, outline="",
-        )
-        hc.create_rectangle(
-            1, 1, max(4, int(round(6 * scale))), card_h - 1,
-            fill=status_col, outline="",
-        )
-        hdr_title = "MAP LOADOUT" if compact else "VAALBATTLES  \u2022  MAP LOADOUT"
-        hc.create_text(
-            pad_l, hdr_h * 0.5,
-            anchor="w", text=hdr_title, fill=t.accent_hi,
-            font=("Segoe UI", max(7, int(round((8.5 if compact else 9.5) * scale))), "bold"),
-        )
-        hc.create_text(
-            card_w - max(8, int(round(12 * scale))), hdr_h * 0.5,
-            anchor="e", text=outcome_word, fill=status_col,
-            font=("Segoe UI", max(8, int(round((9.0 if compact else 10.0) * scale))), "bold"),
+        self._draw_accented_overlay_shell(
+            hc, card_w, card_h, rad, t.panel, t.panel_border, status_col,
+            edge="left", stripe_w=max(3, int(round(3.5 * scale))),
         )
 
-        body_sz = max(7, int(round((7.8 if compact else 8.3) * scale)))
-        gap = max(3, int(round(4 * scale)))
-        cur_y = hdr_h + max(6, int(round(8 * scale)))
-        max_body_y = card_h - ftr_h - 4
-        for txt, col, bold in lines:
-            if cur_y >= max_body_y:
-                break
-            if not txt:
-                cur_y += max(5, int(round(8 * scale)))
-                continue
-            tid = hc.create_text(
-                pad_l, cur_y,
-                anchor="nw", text=txt, fill=col,
-                font=("Segoe UI", body_sz, "bold" if bold else "normal"),
-                width=wrap_w,
+        # Header: Static Vaal emblem + crisp white "Map loadout" + gold "· Mission" (left) + unified [100% WIN ±0.01%] pill (right)
+        tx = pad
+        logo_im = load_theme_logo_icon(t.name, max(16, int(round(20 * scale))))
+        if logo_im is not None:
+            lph = ImageTk.PhotoImage(logo_im, master=hc)
+            self._photos.append(lph)
+            hc.create_image(tx, hdr_h * 0.5, image=lph, anchor="w")
+            tx += logo_im.width + max(7, int(round(8 * scale)))
+
+        m_clean = str(mission_name or "").strip()
+        if m_clean and m_clean.lower() != "map loadout":
+            p_id = hc.create_text(
+                tx, hdr_h * 0.5, anchor="w", text="Map loadout", fill=t.text,
+                font=("Segoe UI", max(8, int(round(9.0 * scale))), "bold"),
             )
-            bb = hc.bbox(tid)
-            if bb and bb[3] > max_body_y:
-                hc.delete(tid)
-                break
-            cur_y = (bb[3] + gap) if bb else (cur_y + int(round(18 * scale)))
-
-        if not in_edit:
-            ftr_txt = (
-                f"[{hk_scan}] Scan \u00b7 [{hk_edit}] Edit \u00b7 [{hk_hide}] Hide"
-                if compact
-                else f"[{hk_scan}] Rescan   |   [{hk_edit}] Edit   |   [{hk_hide}] Hide"
-            )
+            p_bb = hc.bbox(p_id)
+            mx = (p_bb[2] + 3) if p_bb else (tx + 72)
             hc.create_text(
-                pad_l, card_h - max(10, int(round(11 * scale))),
-                anchor="w", text=ftr_txt,
-                fill=t.muted, font=("Segoe UI", max(7, int(round(7.4 * scale)))),
+                mx, hdr_h * 0.5, anchor="w", text=f"· {m_clean}", fill=t.gold,
+                font=(t.title_font, max(9, int(round(9.8 * scale))), "bold"),
             )
+        else:
+            hc.create_text(
+                tx, hdr_h * 0.5, anchor="w", text="Map loadout", fill=t.text,
+                font=(t.title_font, max(9, int(round(10.5 * scale))), "bold"),
+            )
+
+        rx = card_w - pad
+        ci_txt = (structured or {}).get("ci", "")
+        pill_main = outcome_word
+        pill_sub = f" {ci_txt}" if ci_txt else ""
+        pw_main = int(round(len(pill_main) * 6.5 * scale))
+        pw_sub = int(round(len(pill_sub) * 5.2 * scale))
+        pill_w = max(72, pw_main + pw_sub + int(round(20 * scale)))
+        pill_h = max(21, int(round(23 * scale)))
+        draw_canvas_rounded_rect(
+            hc, rx - pill_w, hdr_h * 0.5 - pill_h * 0.5, rx, hdr_h * 0.5 + pill_h * 0.5,
+            radius=max(6, int(round(7 * scale))),
+            fill=mix_hex(t.panel, status_col, 0.20),
+            outline=mix_hex(t.panel, status_col, 0.62),
+            width=1,
+        )
+        px_in = rx - pill_w + int(round(9 * scale))
+        m_tid = hc.create_text(
+            px_in, hdr_h * 0.5, anchor="w", text=pill_main, fill=status_col,
+            font=("Segoe UI", max(8, int(round(8.6 * scale))), "bold"),
+        )
+        if pill_sub:
+            m_bb = hc.bbox(m_tid)
+            sx_in = (m_bb[2] + 3) if m_bb else (px_in + pw_main + 3)
+            hc.create_text(
+                sx_in, hdr_h * 0.5, anchor="w", text=ci_txt, fill=mix_hex(status_col, t.text, 0.35),
+                font=("Segoe UI", max(7, int(round(7.4 * scale)))),
+            )
+        hc.create_line(pad, hdr_h, card_w - pad, hdr_h, fill=t.line, width=1)
+
+        cur_y = hdr_h + max(8, int(round(10 * scale)))
+        max_body_y = card_h - ftr_h - 6
+
+        if structured is not None:
+            # 1. 2x2 Rounded KPI Metric Grid (matching vb_overlay_after.png!)
+            gap = max(6, int(round(8 * scale)))
+            cell_w = (card_w - pad * 2 - gap) * 0.5
+            cell_h = max(44, int(round(46 * scale)))
+            req_raw = str(structured.get("required", "None"))
+            if "✓" in req_raw and "Met" not in req_raw:
+                req_disp = f"{req_raw} Met"
+            else:
+                req_disp = req_raw
+            siege_raw = str(structured.get("siege", "None"))
+            if "(7+1)" in siege_raw:
+                s_code = siege_raw.split("(")[0].strip()
+                siege_disp = f"Auto · {s_code} shielded" if s_code else siege_raw
+            else:
+                siege_disp = siege_raw
+            grid_specs = (
+                ("POWER VS ENEMY", structured.get("power_vs", "--"), t.text),
+                ("EST. LOSSES", structured.get("losses", "--"), t.text),
+                ("REQUIRED POWER", req_disp, _TAKE_GREEN if "✓" in req_disp else t.muted),
+                ("SIEGE GATE", siege_disp, t.gold if siege_disp != "None" else t.muted),
+            )
+            for idx, (k_lbl, k_val, k_col) in enumerate(grid_specs):
+                r, col = divmod(idx, 2)
+                cx0 = pad + col * (cell_w + gap)
+                cy0 = cur_y + r * (cell_h + gap)
+                if cy0 + cell_h > max_body_y:
+                    break
+                draw_canvas_rounded_rect(hc, cx0, cy0, cx0 + cell_w, cy0 + cell_h, radius=7 * scale, fill=t.panel_2, outline=t.line, width=1)
+                hc.create_text(cx0 + 10, cy0 + 7, anchor="nw", text=k_lbl, fill=t.muted, font=("Segoe UI", max(6, int(round(6.6 * scale))), "bold"))
+                val_s = str(k_val)
+                if k_lbl == "EST. LOSSES" and " (" in val_s:
+                    v_main, v_rest = val_s.split(" (", 1)
+                    v_id = hc.create_text(cx0 + 10, cy0 + cell_h - 7, anchor="sw", text=v_main, fill=k_col, font=("Segoe UI", max(8, int(round(9.0 * scale))), "bold"))
+                    v_bb = hc.bbox(v_id)
+                    hc.create_text((v_bb[2] + 4) if v_bb else (cx0 + 62), cy0 + cell_h - 7, anchor="sw", text=f"({v_rest}", fill=t.muted, font=("Segoe UI", max(7, int(round(7.8 * scale)))))
+                else:
+                    hc.create_text(cx0 + 10, cy0 + cell_h - 7, anchor="sw", text=val_s, fill=k_col, font=("Segoe UI", max(8, int(round(9.0 * scale))), "bold"))
+            cur_y += 2 * cell_h + gap + max(8, int(round(10 * scale)))
+
+            # 2. Dedicated Rounded Crimson Focus Banner
+            f_lbl = structured.get("focus_label", "")
+            if f_lbl and cur_y + 30 < max_body_y:
+                fh = max(28, int(round(30 * scale)))
+                fbg = mix_hex(t.panel, _FOCUS_RED, 0.16)
+                frim = mix_hex(t.panel, _FOCUS_RED, 0.56)
+                draw_canvas_rounded_rect(hc, pad, cur_y, card_w - pad, cur_y + fh, radius=7 * scale, fill=fbg, outline=frim, width=1)
+                draw_canvas_crosshair(hc, pad + 12, cur_y + fh * 0.5, 4.2 * scale, "#ff859a", width=1.4)
+                hc.create_text(
+                    pad + 24, cur_y + fh * 0.5, anchor="w", text=f"Focus first · {f_lbl}",
+                    fill="#ff94a6", font=("Segoe UI", max(8, int(round(8.6 * scale))), "bold"),
+                )
+                f_share = structured.get("focus_share", "")
+                if f_share:
+                    hc.create_text(
+                        card_w - pad - 10, cur_y + fh * 0.5, anchor="e", text=f_share,
+                        fill="#ffd0d9", font=("Segoe UI", max(7, int(round(7.6 * scale))), "bold"),
+                    )
+                cur_y += fh + max(8, int(round(10 * scale)))
+
+            # 3. Recommended Reserve Swaps (rounded dark rows with count header & structured slot/unit/count formatting)
+            swaps = structured.get("swaps") or []
+            status_note = structured.get("status_note", "")
+            if swaps and cur_y + 24 < max_body_y:
+                hc.create_text(
+                    pad, cur_y, anchor="nw", text=f"RECOMMENDED RESERVE SWAPS ({len(swaps)})",
+                    fill=t.muted, font=("Segoe UI", max(6, int(round(7.0 * scale))), "bold"),
+                )
+                cur_y += max(15, int(round(17 * scale)))
+                row_h = max(24, int(round(26 * scale)))
+                for kind, payload in swaps:
+                    if cur_y + row_h > max_body_y:
+                        break
+                    draw_canvas_rounded_rect(hc, pad, cur_y, card_w - pad, cur_y + row_h, radius=6 * scale, fill=t.panel_2, outline=t.line, width=1)
+                    is_take = kind == "TAKE"
+                    p_col = _TAKE_GREEN if is_take else _SWAP_AMBER
+                    p_txt = "+ TAKE" if is_take else "- OUT"
+                    bw = max(44, int(round(48 * scale)))
+                    bh = max(15, int(round(16 * scale)))
+                    py_c = cur_y + row_h * 0.5
+                    draw_canvas_rounded_rect(
+                        hc, pad + 6, py_c - bh * 0.5, pad + 6 + bw, py_c + bh * 0.5,
+                        radius=4 * scale, fill=mix_hex(t.panel_2, p_col, 0.22), outline=mix_hex(t.panel_2, p_col, 0.65), width=1,
+                    )
+                    hc.create_text(pad + 6 + bw * 0.5, py_c, text=p_txt, fill=p_col, font=("Segoe UI", max(6, int(round(6.8 * scale))), "bold"))
+                    clean_payload = re.sub(r"\((\d[\d,]*)\)", r"×\1", str(payload)).replace("→ ", "→ Slot ")
+                    slot_tok, sp, rest_tok = clean_payload.partition(" ")
+                    tx_row = pad + bw + 14
+                    if sp:
+                        st_id = hc.create_text(tx_row, py_c, anchor="w", text=slot_tok, fill=t.muted, font=("Segoe UI", max(7, int(round(7.8 * scale))), "bold"))
+                        st_bb = hc.bbox(st_id)
+                        hc.create_text(
+                            (st_bb[2] + 5) if st_bb else (tx_row + 34), py_c, anchor="w", text=rest_tok,
+                            fill=t.text if is_take else "#ffe0cc",
+                            font=("Segoe UI", max(7, int(round(8.0 * scale))), "bold"),
+                        )
+                    else:
+                        hc.create_text(tx_row, py_c, anchor="w", text=clean_payload, fill=t.text, font=("Segoe UI", max(7, int(round(8.0 * scale))), "bold"))
+                    cur_y += row_h + max(4, int(round(5 * scale)))
+            elif status_note and cur_y + 20 < max_body_y:
+                hc.create_text(
+                    pad, cur_y, anchor="nw", text=status_note,
+                    fill=_TAKE_GREEN if "optimal" in status_note.lower() else t.gold,
+                    font=("Segoe UI", max(8, int(round(8.2 * scale))), "bold"),
+                    width=max(100, card_w - pad * 2),
+                )
+
+        # Footer: green savings callout (left) + rounded <kbd> keycap hints (right)
+        fy = card_h - ftr_h * 0.5
+        hc.create_line(pad, card_h - ftr_h, card_w - pad, card_h - ftr_h, fill=t.line, width=1)
+        saves_txt = (structured or {}).get("saves", "")
+        if saves_txt:
+            hc.create_text(pad, fy, anchor="w", text=f"↑ {saves_txt}", fill=_TAKE_GREEN, font=("Segoe UI", max(7, int(round(8.0 * scale))), "bold"))
+        if not in_edit:
+            rx = card_w - pad
+            for k_str, k_lbl in reversed(((hk_scan, "Rescan"), (hk_edit, "Edit"), (hk_hide, "Hide"))):
+                lid = hc.create_text(rx, fy, anchor="e", text=k_lbl, fill=t.muted, font=("Segoe UI", max(7, int(round(7.2 * scale)))))
+                bb = hc.bbox(lid)
+                rx = (bb[0] - 4) if bb else (rx - 30)
+                kw = _draw_canvas_kbd(hc, rx, fy, k_str, t, scale, anchor_right=True)
+                rx -= kw + 8
 
     def _paint_live_battle_card(
         self,
@@ -1870,55 +2231,54 @@ class BattlefieldOverlay:
             verdict_txt = "DEFEAT"
         else:
             accent = _TAKE_GREEN if pct >= 85.0 else (t.gold if pct >= 55.0 else _FOCUS_RED)
-            verdict_txt = f"{pct:.1f}% WIN"
+            verdict_txt = fmt_win_pct(update.win_rate) if hud_w < int(round(265 * scale)) else f"{fmt_win_pct(update.win_rate)} WIN"
 
         compact = hud_w < int(round(265 * scale))
-        if compact:
-            p_txt = f"YOU {update.player_power_now:,} ({update.player_pct * 100:.0f}%)"
-            e_txt = f"ENEMY {update.enemy_power_now:,} ({update.enemy_pct * 100:.0f}%)"
-        else:
-            p_txt = f"YOU {update.player_power_now:,}/{update.player_power_init:,} ({update.player_pct * 100:.0f}%)"
-            e_txt = f"ENEMY {update.enemy_power_now:,}/{update.enemy_power_init:,} ({update.enemy_pct * 100:.0f}%)"
+        p_txt = f"YOU {update.player_power_now:,}/{update.player_power_init:,} ({update.player_pct * 100:.0f}%)"
+        e_txt = f"ENEMY {update.enemy_power_now:,}/{update.enemy_power_init:,} ({update.enemy_pct * 100:.0f}%)"
 
-        if update.status == "fighting" and 0 <= update.focus_slot < NUM_SLOTS and update.focus_troop_name:
+        has_focus = (update.status == "fighting" and 0 <= update.focus_slot < NUM_SLOTS and bool(update.focus_troop_name))
+        if has_focus:
             sh = f" ({update.focus_kill_share * 100:.0f}%)" if update.focus_kill_share > 0.01 else ""
             f_line = (
-                f"\u2316 E{SHORT_SLOT_LABELS[update.focus_slot]} {update.focus_troop_name}{sh}"
+                f"E{SHORT_SLOT_LABELS[update.focus_slot]} {update.focus_troop_name}"
                 if compact
-                else f"\u2316 Focus: E{SHORT_SLOT_LABELS[update.focus_slot]} {update.focus_troop_name}{sh}"
+                else f"Focus: E{SHORT_SLOT_LABELS[update.focus_slot]} {update.focus_troop_name}{sh}"
             )
-            f_col = "#ff7b8f"
+            f_col = "#ff859a"
         elif update.status == "victory":
-            f_line = "Enemy army wiped out!"
-            f_col = _TAKE_GREEN
+            f_line, f_col = "Enemy army wiped out!", _TAKE_GREEN
         elif update.status == "defeat":
-            f_line = "Your army was depleted."
-            f_col = _FOCUS_RED
+            f_line, f_col = "Your army was depleted.", _FOCUS_RED
         else:
-            f_line = "Tracking live battle..." if compact else "Tracking live troop depletion..."
-            f_col = t.muted
+            f_line, f_col = "Tracking live battle...", t.muted
 
-        bg_id = c.create_rectangle(1, 1, hud_w - 1, hud_h - 1, fill=t.panel, outline=accent, width=2)
-        stripe_id = c.create_rectangle(1, 1, max(4, int(round(5 * scale))), hud_h - 1, fill=accent, outline="")
+        rad = max(9, int(round(10 * scale)))
+        bg_id = self._draw_accented_overlay_shell(
+            c, hud_w, hud_h, rad, t.panel, t.panel_border, accent,
+            edge=("top" if compact else "left"),
+            stripe_w=max(3, int(round(3.5 * scale))),
+        )
+        stripe_id = bg_id
 
-        bx0 = max(10, int(round(14 * scale)))
-        bx1 = max(bx0 + 24, hud_w - max(10, int(round(12 * scale))))
+        bx0 = max(13, int(round(15 * scale)))
+        bx1 = max(bx0 + 24, hud_w - max(12, int(round(14 * scale))))
         mid_x = (bx0 + bx1) * 0.5
 
         if compact:
-            # Square / narrow responsive layout: stacked header -> large Win % -> bar -> YOU/ENEMY -> Focus
-            title_y = max(10, int(round(hud_h * 0.11)))
-            verdict_y = max(title_y + 16, int(round(hud_h * 0.29)))
-            bar_h = max(8, min(16, int(round(hud_h * 0.09))))
-            by0 = max(verdict_y + 12, int(round(hud_h * 0.44)))
-            by1 = min(hud_h - 24, by0 + bar_h)
-            v_sz = max(10, min(20, int(round(min(hud_w / 10.5, hud_h / 7.5)))))
-            s_sz = max(7, min(11, int(round(min(hud_w / 22.0, hud_h / 16.0)))))
+            title_y = max(15, int(round(hud_h * 0.16)))
+            verdict_y = max(title_y + 20, int(round(hud_h * 0.37)))
+            bar_h = max(7, min(9, int(round(hud_h * 0.065))))
+            by0 = max(verdict_y + 15, int(round(hud_h * 0.55)))
+            by1 = min(hud_h - 36, by0 + bar_h)
+            v_sz = max(12, min(19, int(round(min(hud_w / 10.5, hud_h / 7.2)))))
+            s_sz = max(7, min(10, int(round(min(hud_w / 22.0, hud_h / 15.0)))))
 
+            dot_id = c.create_text(hud_w * 0.5 - 38, title_y, anchor="e", text="●", fill=accent, font=("Segoe UI", max(7, s_sz - 1), "bold"))
             title_id = c.create_text(
-                hud_w * 0.5, title_y, anchor="center",
-                text="LIVE BATTLE", fill=t.accent_hi,
-                font=("Segoe UI", max(7, int(round(s_sz))), "bold"),
+                hud_w * 0.5 + 4, title_y, anchor="center",
+                text="LIVE BATTLE", fill=t.muted,
+                font=("Segoe UI", max(7, s_sz - 1), "bold"),
             )
             verdict_id = c.create_text(
                 hud_w * 0.5, verdict_y, anchor="center",
@@ -1926,56 +2286,57 @@ class BattlefieldOverlay:
                 font=("Segoe UI", v_sz, "bold"),
             )
             fill_w = max(0, int(round((bx1 - bx0 - 2) * max(0.0, min(1.0, update.win_rate)))))
-            c.create_rectangle(bx0, by0, bx1, by1, fill="#1a1518", outline=t.line, width=1)
-            bar_fill_id = c.create_rectangle(
-                bx0 + 1, by0 + 1, bx0 + 1 + max(1, fill_w), by1 - 1,
-                fill=accent, outline="", state=("normal" if fill_w > 0 else "hidden"),
+            inner_r = max(2.0, (by1 - by0 - 2) * 0.5)
+            draw_canvas_rounded_rect(c, bx0, by0, bx1, by1, radius=bar_h * 0.5, fill=mix_hex(t.panel, _FOCUS_RED, 0.55), outline=t.line, width=1)
+            bar_fill_id = draw_canvas_rounded_rect(
+                c, bx0 + 1, by0 + 1, bx0 + 1 + max(4, fill_w), by1 - 1,
+                radius=inner_r, fill=accent, outline="",
             )
-            c.create_line(mid_x, by0 - 1, mid_x, by1 + 1, fill="#e8dfd4", width=1)
+            if fill_w <= 0:
+                c.itemconfigure(bar_fill_id, state="hidden")
+            c.create_line(mid_x, by0 + 1, mid_x, by1 - 1, fill="#e8dfd4", width=1)
 
-            rem_top = by1 + max(6, int(round(hud_h * 0.06)))
-            rem_bot = hud_h - (22 if in_edit else max(12, int(round(hud_h * 0.08))))
-            p_y = rem_top + max(6, int(round((rem_bot - rem_top) * 0.16)))
-            e_y = rem_top + max(18, int(round((rem_bot - rem_top) * 0.46)))
-            f_y = rem_top + max(30, int(round((rem_bot - rem_top) * 0.78)))
-            show_e = (e_y + 4) <= rem_bot
-            show_f = (f_y + 4) <= rem_bot and (rem_bot - rem_top) >= 34
-
+            p_y = min(hud_h - 30, by1 + 14)
+            f_y = min(hud_h - (22 if in_edit else 13), p_y + 18)
             p_id = c.create_text(
-                hud_w * 0.5, p_y, anchor="center",
-                text=p_txt if show_e else f"YOU {update.player_pct * 100:.0f}% \u00b7 EN {update.enemy_pct * 100:.0f}%",
-                fill="#f5d57a", font=("Segoe UI", s_sz, "bold"),
+                hud_w * 0.5 - 6, p_y, anchor="e",
+                text=f"YOU {update.player_pct * 100:.0f}%",
+                fill=t.text, font=("Segoe UI", s_sz, "bold"),
             )
+            c.create_text(hud_w * 0.5, p_y, anchor="center", text="·", fill=t.muted, font=("Segoe UI", s_sz, "bold"))
             e_id = c.create_text(
-                hud_w * 0.5, e_y, anchor="center",
-                text=e_txt, fill="#ff8f8f", font=("Segoe UI", s_sz, "bold"),
-                state=("normal" if show_e else "hidden"),
+                hud_w * 0.5 + 6, p_y, anchor="w",
+                text=f"EN {update.enemy_pct * 100:.0f}%",
+                fill="#ff7d8a", font=("Segoe UI", s_sz, "bold"),
             )
+            show_f = f_y + 6 < hud_h - (18 if in_edit else 3)
+            if show_f:
+                est_w = len(f_line) * 5.2
+                draw_canvas_crosshair(c, hud_w * 0.5 - est_w * 0.5 - 6, f_y, 3.5, "#ff859a", width=1.2, tags=("live_focus_ico",))
+                if not has_focus:
+                    c.itemconfigure("live_focus_ico", state="hidden")
             focus_id = c.create_text(
-                hud_w * 0.5, f_y, anchor="center",
-                text=f_line, fill=f_col, font=("Segoe UI", max(7, s_sz)),
-                width=max(60, hud_w - 20), state=("normal" if show_f else "hidden"),
+                hud_w * 0.5 + (5 if has_focus else 0), f_y, anchor="center",
+                text=f_line, fill=f_col, font=("Segoe UI", max(7, s_sz), "bold"),
+                state=("normal" if show_f else "hidden"),
             )
-            hint_id = c.create_text(
-                hud_w * 0.5, hud_h - 8, anchor="center",
-                text=f"[{hk_edit}] Edit \u00b7 [{hk_hide}] Hide", fill=t.muted,
-                font=("Segoe UI", 7), state=("hidden" if (in_edit or hud_h < 130) else "normal"),
-            )
+            hint_id = c.create_text(hud_w * 0.5, hud_h - 8, text="", state="hidden")
         else:
-            # Wide / landscape responsive layout distributed proportionally across hud_h
-            title_y = max(12, int(round(hud_h * 0.16)))
-            by0 = max(title_y + 11, int(round(hud_h * 0.30)))
-            bar_h = max(9, min(18, int(round(hud_h * 0.13))))
-            by1 = min(hud_h - 28, by0 + bar_h)
-            stats_y = min(hud_h - 18, max(by1 + 12, int(round(hud_h * 0.58))))
-            foot_y = min(hud_h - (22 if in_edit else 12), max(stats_y + 14, int(round(hud_h * 0.82))))
-            t_sz = max(8, min(13, int(round(min(hud_w / 38.0, hud_h / 11.5)))))
-            v_sz = max(10, min(18, int(round(min(hud_w / 28.0, hud_h / 8.5)))))
-            s_sz = max(7, min(11, int(round(min(hud_w / 44.0, hud_h / 13.0)))))
+            title_y = max(16, int(round(hud_h * 0.18)))
+            bar_h = max(7, min(10, int(round(hud_h * 0.072))))
+            by0 = max(title_y + 14, int(round(hud_h * 0.37)))
+            by1 = min(hud_h - 38, by0 + bar_h)
+            stats_y = min(hud_h - 26, max(by1 + 14, int(round(hud_h * 0.62))))
+            foot_y = min(hud_h - (22 if in_edit else 14), max(stats_y + 18, int(round(hud_h * 0.85))))
+            t_sz = max(7, min(9, int(round(min(hud_w / 46.0, hud_h / 14.0)))))
+            v_sz = max(11, min(16, int(round(min(hud_w / 28.0, hud_h / 8.5)))))
+            s_sz = max(7, min(9, int(round(min(hud_w / 46.0, hud_h / 14.0)))))
 
+            dot_id = c.create_text(bx0, title_y, anchor="w", text="●", fill=accent, font=("Segoe UI", t_sz, "bold"))
+            dbb = c.bbox(dot_id)
             title_id = c.create_text(
-                bx0, title_y, anchor="w",
-                text="VAALBATTLES  \u2022  LIVE BATTLE", fill=t.accent_hi,
+                (dbb[2] + 6) if dbb else (bx0 + 12), title_y, anchor="w",
+                text="LIVE BATTLE", fill=t.muted,
                 font=("Segoe UI", t_sz, "bold"),
             )
             verdict_id = c.create_text(
@@ -1984,34 +2345,46 @@ class BattlefieldOverlay:
                 font=("Segoe UI", v_sz, "bold"),
             )
             fill_w = max(0, int(round((bx1 - bx0 - 2) * max(0.0, min(1.0, update.win_rate)))))
-            c.create_rectangle(bx0, by0, bx1, by1, fill="#1a1518", outline=t.line, width=1)
-            bar_fill_id = c.create_rectangle(
-                bx0 + 1, by0 + 1, bx0 + 1 + max(1, fill_w), by1 - 1,
-                fill=accent, outline="", state=("normal" if fill_w > 0 else "hidden"),
+            inner_r = max(2.0, (by1 - by0 - 2) * 0.5)
+            draw_canvas_rounded_rect(c, bx0, by0, bx1, by1, radius=bar_h * 0.5, fill=mix_hex(t.panel, _FOCUS_RED, 0.55), outline=t.line, width=1)
+            bar_fill_id = draw_canvas_rounded_rect(
+                c, bx0 + 1, by0 + 1, bx0 + 1 + max(4, fill_w), by1 - 1,
+                radius=inner_r, fill=accent, outline="",
             )
-            c.create_line(mid_x, by0 - 1, mid_x, by1 + 1, fill="#e8dfd4", width=1)
+            if fill_w <= 0:
+                c.itemconfigure(bar_fill_id, state="hidden")
+            c.create_line(mid_x, by0 + 1, mid_x, by1 - 1, fill="#e8dfd4", width=1)
 
-            p_id = c.create_text(bx0, stats_y, anchor="w", text=p_txt, fill="#f5d57a", font=("Segoe UI", s_sz, "bold"))
+            p_id = c.create_text(bx0, stats_y, anchor="w", text=p_txt, fill=t.text, font=("Segoe UI", s_sz, "bold"))
             e_id = c.create_text(bx1, stats_y, anchor="e", text=e_txt, fill="#ff8f8f", font=("Segoe UI", s_sz, "bold"))
             show_foot = (foot_y - stats_y) >= 13 and (foot_y + 6) <= (hud_h - (18 if in_edit else 2))
+            if show_foot:
+                draw_canvas_crosshair(c, bx0 + 5, foot_y, 3.8, "#ff859a", width=1.3, tags=("live_focus_ico",))
+                if not has_focus:
+                    c.itemconfigure("live_focus_ico", state="hidden")
+            focus_x = (bx0 + 14) if has_focus else bx0
             focus_id = c.create_text(
-                bx0, foot_y, anchor="w", text=f_line, fill=f_col,
+                focus_x, foot_y, anchor="w", text=f_line, fill=f_col,
                 font=("Segoe UI", max(7, s_sz), "bold"), state=("normal" if show_foot else "hidden"),
             )
-            hint_id = c.create_text(
-                bx1, foot_y, anchor="e", text=f"[{hk_edit}] Edit \u00b7 [{hk_hide}] Hide", fill=t.muted,
-                font=("Segoe UI", max(7, s_sz - 1)), state=("hidden" if (in_edit or not show_foot) else "normal"),
-            )
+            if not in_edit and show_foot:
+                rx = bx1
+                kw2 = _draw_canvas_kbd(c, rx, foot_y, hk_hide, t, scale, anchor_right=True)
+                _draw_canvas_kbd(c, rx - kw2 - 6, foot_y, hk_edit, t, scale, anchor_right=True)
+            hint_id = c.create_text(bx1, foot_y, text="", state="hidden")
 
         items = {
             "bg": bg_id,
             "stripe": stripe_id,
+            "dot": dot_id,
             "title": title_id,
             "verdict": verdict_id,
             "bar_fill": bar_fill_id,
             "p_txt": p_id,
             "e_txt": e_id,
             "focus": focus_id,
+            "focus_base_x": (hud_w * 0.5) if compact else bx0,
+            "focus_y": f_y if compact else foot_y,
             "hint": hint_id,
         }
         return items, (bx0, by0, bx1, by1), compact
@@ -2059,65 +2432,43 @@ class BattlefieldOverlay:
         pool_by_res = {sq.reserve_index: sq for sq in pool if sq.source == "reserve" and sq.reserve_index >= 0}
         pool_by_army = {sq.roster_index: sq for sq in pool if sq.source == "army" and sq.roster_index >= 0}
 
-        lines: list[tuple[str, str, bool]] = []
-        if loadout.has_siege_weapon:
-            s_lbl = SHORT_SLOT_LABELS[loadout.siege_slot] if 0 <= loadout.siege_slot < NUM_SLOTS else "Backline"
-            lines.append((f"\u2694 Siege Weapon Required  (7 Troops + Siege \u2192 {s_lbl})", _SIEGE_GOLD, True))
-
         mc = loadout.report.monte_carlo
-        req_str = ""
-        if loadout.required_power > 0:
-            chk = "\u2713" if loadout.meets_required_power else "\u2717 BELOW REQ"
-            req_str = f"  (Req: {loadout.required_power:,} {chk})"
-        lines.append((
-            f"Team Power: {loadout.selected_power:,}{req_str}",
-            _TAKE_GREEN if loadout.meets_required_power else t.red,
-            True,
-        ))
-        if mc is not None:
-            lines.append((
-                f"Win Chance: {mc.win_rate * 100.0:.1f}% (\u00b1{mc.ci99_half_width * 100.0:.1f}% \u2022 {_fmt_sims_short(mc.simulations)} sims)",
-                _TAKE_GREEN if mc.win_rate >= 0.95 else (t.gold if mc.win_rate >= 0.70 else t.red),
-                True,
-            ))
-            lines.append((
-                f"Blue/Yellow Losses: {mc.losses_p10:,}\u2013{mc.losses_p90:,} troops (med -{mc.lost_power_p50:,} Pwr)",
-                t.text,
-                False,
-            ))
-            if 0 <= mc.focus_slot < NUM_SLOTS and mc.focus_troop_name:
-                r_tag = "Row I" if mc.focus_slot < NUM_COLS else "Row II"
-                c_tag = (mc.focus_slot % NUM_COLS) + 1
-                share_s = f" ({mc.focus_kill_share * 100:.0f}% losses)" if mc.focus_kill_share > 0.01 else ""
-                lines.append((
-                    f"\u2316 Focus First: {r_tag}-{c_tag} {mc.focus_troop_name}{share_s}",
-                    "#ff7b8f",
-                    True,
-                ))
-        else:
-            lines.append((
-                f"Est. Losses: {best.player_permanent_losses} troops (-{best.player_lost_power:,} Pwr / -{best.player_lost_gold:,}g)",
-                t.text,
-                False,
-            ))
+        req_str = (
+            f"{loadout.required_power:,} {'✓' if loadout.meets_required_power else '✗'}"
+            if loadout.required_power > 0
+            else "None"
+        )
+        siege_str = (
+            f"{SHORT_SLOT_LABELS[loadout.siege_slot]} (7+1)"
+            if loadout.has_siege_weapon and 0 <= loadout.siege_slot < NUM_SLOTS
+            else ("Backline (7+1)" if loadout.has_siege_weapon else "None")
+        )
+        losses_str = (
+            f"{mc.losses_p10:,}-{mc.losses_p90:,} (med {mc.losses_p50:,})"
+            if mc is not None
+            else f"{best.player_permanent_losses:,} troops"
+        )
+        focus_label = ""
+        focus_share = ""
+        if mc is not None and 0 <= mc.focus_slot < NUM_SLOTS and mc.focus_troop_name:
+            focus_label = f"E{SHORT_SLOT_LABELS[mc.focus_slot]} {mc.focus_troop_name}"
+            if mc.focus_kill_share > 0.01:
+                focus_share = f"{mc.focus_kill_share * 100:.0f}% of losses"
 
+        saves_str = ""
         if loadout.current_army_report is not None:
             saved_p = loadout.current_army_report.best.player_lost_power - best.player_lost_power
             saved_g = loadout.current_army_report.best.player_lost_gold - best.player_lost_gold
             if saved_p > 0:
-                lines.append((f"Saves +{saved_p:,} Power (+{saved_g:,}g) vs Current Army!", t.gold, True))
+                saves_str = f"Saves +{saved_p:,} Pwr (+{saved_g:,}g)"
 
+        swaps: list[tuple[str, str]] = []
+        status_note = ""
         if not has_reserves:
-            lines.append(("", t.muted, False))
-            lines.append((f"Tip: Open Reserves tab & press [{hk_scan}] once to scan", t.gold, True))
-            lines.append(("all your Reserves for optimal squad recommendations.", t.muted, False))
+            status_note = f"Open Reserves & press {hk_scan} once to scan all reserves."
         elif not loadout.take_reserves:
-            lines.append(("", t.muted, False))
-            lines.append(("\u2713 Your current Active Army is already optimal!", _TAKE_GREEN, True))
-            lines.append(("No Reserve swaps needed. You are ready for battle!", t.muted, False))
+            status_note = "✓ Current active army is already optimal (0 swaps needed)."
         else:
-            lines.append(("", t.muted, False))
-            lines.append((f"TAKE FROM RESERVES ({len(loadout.take_reserves)}):", _TAKE_GREEN, True))
             for res_idx, target_slot in sorted(loadout.take_reserves.items()):
                 sq = pool_by_res.get(res_idx)
                 if sq is None:
@@ -2125,40 +2476,57 @@ class BattlefieldOverlay:
                 r_num, c_num = divmod(res_idx, 4)
                 dst_a = loadout.reserve_to_army_slot.get(res_idx)
                 dst_txt = (
-                    f"\u2192 {_ROSTER_CODES[dst_a]}"
+                    f"→ {_ROSTER_CODES[dst_a]}"
                     if (dst_a is not None and 0 <= dst_a < len(_ROSTER_CODES))
-                    else f"\u2192 {SHORT_SLOT_LABELS[target_slot]}"
+                    else f"→ {SHORT_SLOT_LABELS[target_slot]}"
                 )
-                lines.append((f"  Row {r_num + 1}, Col {c_num + 1}: {sq.display_name} ({sq.count:,}) {dst_txt}", "#d8ffe8", False))
+                swaps.append(("TAKE", f"R{r_num + 1}-C{c_num + 1} {sq.display_name} ({sq.count:,}) {dst_txt}"))
+            for a_idx in loadout.swap_out_army:
+                sq = pool_by_army.get(a_idx)
+                if sq is None:
+                    continue
+                swaps.append(("OUT", f"{_ROSTER_CODES[a_idx]} {sq.display_name} ({sq.count:,})"))
 
-            if loadout.swap_out_army:
-                lines.append(("", t.muted, False))
-                lines.append((f"SWAP OUT OF YOUR ARMY ({len(loadout.swap_out_army)}):", _SWAP_AMBER, True))
-                for a_idx in loadout.swap_out_army:
-                    sq = pool_by_army.get(a_idx)
-                    if sq is None:
-                        continue
-                    lines.append((f"  {_ROSTER_CODES[a_idx]}: {sq.display_name} ({sq.count:,})", "#ffd8c4", False))
+        structured = {
+            "power_vs": f"{loadout.selected_power:,} vs {best.enemy_initial_power:,}",
+            "losses": losses_str,
+            "required": req_str,
+            "siege": siege_str,
+            "ci": f"±{mc.ci99_half_width * 100.0:.2f}%" if mc is not None else "",
+            "focus_label": focus_label,
+            "focus_share": focus_share,
+            "saves": saves_str,
+            "swaps": swaps,
+            "status_note": status_note,
+        }
 
-            lines.append(("", t.muted, False))
-            lines.append(("Open Reserves to see your glowing troop picks.", _TAKE_GREEN, True))
-
-        def_x, def_y, def_w, def_h = self._default_atlas_box(w, h, scale, len(lines), scan or self._last_scan)
+        active_scan = scan or self._last_scan
+        row_est = 7 + len(swaps)
+        def_x, def_y, def_w, def_h = self._default_atlas_box(w, h, scale, row_est, active_scan)
+        def_w = max(def_w, int(round(408 * scale)))
+        # Exact body height: header + 2x2 KPI grid + footer (214) + optional Focus strip (42) + swaps/status note
+        need_h = 214 + (42 if focus_label else 0) + ((24 + len(swaps) * 32) if swaps else (32 if status_note else 0))
+        def_h = max(def_h, int(round(need_h * scale)))
         card_x, card_y, card_w, card_h = self._resolve_hud_rect(
             "atlas_card", def_x, def_y, def_w, def_h, w, h, scale
         )
         hc = self._ensure_hud_window("atlas_card", self._monitor, card_x, card_y, card_w, card_h)
         hc.delete("all")
+        self._photos.clear()
 
         if mc is not None:
             pct = mc.win_rate * 100.0
             status_col = _TAKE_GREEN if pct >= 95.0 else (t.gold if pct >= 70.0 else t.red)
-            outcome_word = f"{pct:.1f}% WIN"
+            outcome_word = f"{fmt_win_pct(mc.win_rate)} WIN"
         else:
             status_col = _TAKE_GREEN if best.victory else t.red
             outcome_word = "VICTORY" if best.victory else "DEFEAT"
 
-        self._paint_atlas_card(hc, card_w, card_h, scale, lines, outcome_word, status_col, hk_scan, hk_hide, hk_edit)
+        mission_name = getattr(active_scan, "mission_name", "") if active_scan is not None else ""
+        self._paint_atlas_card(
+            hc, card_w, card_h, scale, [], outcome_word, status_col, hk_scan, hk_hide, hk_edit,
+            mission_name=mission_name, structured=structured,
+        )
 
     # ── Mode 4: Live In-Battle Dynamic Win Probability HUD ───────────────────
 
@@ -2215,7 +2583,7 @@ class BattlefieldOverlay:
                 accent, verdict_txt = _FOCUS_RED, "DEFEAT"
             else:
                 accent = _TAKE_GREEN if pct >= 85.0 else (t.gold if pct >= 55.0 else _FOCUS_RED)
-                verdict_txt = f"{pct:.1f}% WIN"
+                verdict_txt = f"{fmt_win_pct(update.win_rate)} WIN"
             compact = self._live_hud_compact
             if compact:
                 p_txt = f"YOU {update.player_power_now:,} ({update.player_pct * 100:.0f}%)"
@@ -2223,12 +2591,13 @@ class BattlefieldOverlay:
             else:
                 p_txt = f"YOU {update.player_power_now:,}/{update.player_power_init:,} ({update.player_pct * 100:.0f}%)"
                 e_txt = f"ENEMY {update.enemy_power_now:,}/{update.enemy_power_init:,} ({update.enemy_pct * 100:.0f}%)"
-            if update.status == "fighting" and 0 <= update.focus_slot < NUM_SLOTS and update.focus_troop_name:
+            has_focus = (update.status == "fighting" and 0 <= update.focus_slot < NUM_SLOTS and bool(update.focus_troop_name))
+            if has_focus:
                 sh = f" ({update.focus_kill_share * 100:.0f}%)" if update.focus_kill_share > 0.01 else ""
                 f_line = (
-                    f"\u2316 E{SHORT_SLOT_LABELS[update.focus_slot]} {update.focus_troop_name}{sh}"
+                    f"E{SHORT_SLOT_LABELS[update.focus_slot]} {update.focus_troop_name}{sh}"
                     if compact
-                    else f"\u2316 Focus: E{SHORT_SLOT_LABELS[update.focus_slot]} {update.focus_troop_name}{sh}"
+                    else f"Focus: E{SHORT_SLOT_LABELS[update.focus_slot]} {update.focus_troop_name}{sh}"
                 )
                 f_col = "#ff7b8f"
             elif update.status == "victory":
@@ -2242,21 +2611,40 @@ class BattlefieldOverlay:
             items = self._live_hud_items
             bx0, by0, bx1, by1 = self._live_hud_bar_bounds
             fill_w = max(0, int(round((bx1 - bx0 - 2) * max(0.0, min(1.0, update.win_rate)))))
-            c.itemconfigure(items["bg"], fill=t.panel, outline=accent)
-            c.itemconfigure(items["stripe"], fill=accent)
-            c.itemconfigure(items["title"], fill=t.accent_hi)
-            c.itemconfigure(items["verdict"], text=verdict_txt, fill=accent)
+            if c.type(items["bg"]) != "image":
+                c.itemconfigure(items["bg"], fill=t.panel, outline=t.panel_border)
+                c.itemconfigure(items["stripe"], fill=accent)
+            elif getattr(self, "_live_hud_accent", None) != accent and ImageTk is not None:
+                rad = max(9, int(round(10 * scale)))
+                new_ph = self._build_accented_overlay_photo(
+                    c, hud_w, hud_h, rad, t.panel, t.panel_border, accent,
+                    edge=("top" if compact else "left"),
+                    stripe_w=max(3, int(round(3.5 * scale))),
+                )
+                self._live_hud_shell_photo = new_ph
+                c.itemconfigure(items["bg"], image=new_ph)
+                self._live_hud_accent = accent
+            if "dot" in items:
+                c.itemconfigure(items["dot"], fill=accent)
+            c.itemconfigure(items["title"], fill=t.muted)
+            compact_verdict = verdict_txt if update.status in ("victory", "defeat") else fmt_win_pct(update.win_rate)
+            c.itemconfigure(items["verdict"], text=compact_verdict if compact else verdict_txt, fill=accent)
             c.itemconfigure(items["bar_fill"], fill=accent, state=("normal" if fill_w > 0 else "hidden"))
             if fill_w > 0:
-                c.coords(items["bar_fill"], bx0 + 1, by0 + 1, bx0 + 1 + fill_w, by1 - 1)
-            show_e = c.itemcget(items["e_txt"], "state") != "hidden"
-            c.itemconfigure(
-                items["p_txt"],
-                text=p_txt if show_e else f"YOU {update.player_pct * 100:.0f}% \u00b7 EN {update.enemy_pct * 100:.0f}%",
-            )
-            c.itemconfigure(items["e_txt"], text=e_txt)
+                inner_r = max(2.0, (by1 - by0 - 2) * 0.5)
+                c.coords(items["bar_fill"], *rounded_rect_points(bx0 + 1, by0 + 1, bx0 + 1 + max(4, fill_w), by1 - 1, radius=inner_r))
+            if compact:
+                c.itemconfigure(items["p_txt"], text=f"YOU {update.player_pct * 100:.0f}%")
+                c.itemconfigure(items["e_txt"], text=f"EN {update.enemy_pct * 100:.0f}%")
+            else:
+                c.itemconfigure(items["p_txt"], text=p_txt)
+                c.itemconfigure(items["e_txt"], text=e_txt)
+            base_fx = items.get("focus_base_x")
+            fy = items.get("focus_y")
+            if base_fx is not None and fy is not None:
+                c.coords(items["focus"], base_fx + ((5 if compact else 14) if has_focus else 0), fy)
             c.itemconfigure(items["focus"], text=f_line, fill=f_col)
-            c.itemconfigure(items["hint"], text=f"[{hk_edit}] Edit \u00b7 [{hk_hide}] Hide", fill=t.muted)
+            c.itemconfigure("live_focus_ico", state=("normal" if has_focus else "hidden"))
             return
 
         # Full creation (only once when entering live_battle mode or when monitor/size/theme changes)
@@ -2267,8 +2655,15 @@ class BattlefieldOverlay:
         self._fg_shown = True
         c.delete("all")
         self._photos.clear()
+        pct_init = update.win_rate * 100.0
+        accent_init = (
+            _TAKE_GREEN if update.status == "victory"
+            else (_FOCUS_RED if update.status == "defeat"
+                  else (_TAKE_GREEN if pct_init >= 85.0 else (t.gold if pct_init >= 55.0 else _FOCUS_RED)))
+        )
         items, bar_bounds, compact = self._paint_live_battle_card(c, hud_w, hud_h, scale, update, hk_hide, hk_edit)
         self._live_hud_geom = target_geom
+        self._live_hud_accent = accent_init
         self._live_hud_compact = compact
         self._live_hud_bar_bounds = bar_bounds
         self._live_hud_items = items

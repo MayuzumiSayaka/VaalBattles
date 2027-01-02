@@ -39,6 +39,7 @@ if sys.platform == "win32":
     _WM_APP = 0x8000
     _WM_TRAY = _WM_USER + 20
     _WM_ACTIVATE_INSTANCE = _WM_APP + 1
+    _WM_UPDATE_ICON = _WM_APP + 2
     _WM_LBUTTONUP = 0x0202
     _WM_LBUTTONDBLCLK = 0x0203
     _WM_RBUTTONUP = 0x0205
@@ -205,12 +206,38 @@ if sys.platform == "win32":
     _OLE32.PropVariantClear.restype = ctypes.c_long
     _USER32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
     _USER32.GetAncestor.restype = wintypes.HWND
+    _USER32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _USER32.IsWindowVisible.restype = wintypes.BOOL
+    _USER32.GetForegroundWindow.argtypes = []
+    _USER32.GetForegroundWindow.restype = wintypes.HWND
+
+    _CLSID_TASKBAR_LIST = _GUID(
+        0x56FDF344, 0xFD6D, 0x11D0,
+        (ctypes.c_ubyte * 8)(0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90),
+    )
+    _IID_ITASKBAR_LIST = _GUID(
+        0x56FDF342, 0xFD6D, 0x11D0,
+        (ctypes.c_ubyte * 8)(0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90),
+    )
+    _COINIT_APARTMENTTHREADED = 0x2
+    _CLSCTX_INPROC_SERVER = 0x1
+    _OLE32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    _OLE32.CoInitializeEx.restype = ctypes.c_long
+    _OLE32.CoUninitialize.argtypes = []
+    _OLE32.CoUninitialize.restype = None
+    _OLE32.CoCreateInstance.argtypes = [
+        ctypes.POINTER(_GUID), ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p),
+    ]
+    _OLE32.CoCreateInstance.restype = ctypes.c_long
 
     _PROPSTORE_RELEASE = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)
     _PROPSTORE_SETVALUE = ctypes.WINFUNCTYPE(
         ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_PROPERTYKEY), ctypes.POINTER(_PROPVARIANT),
     )
     _PROPSTORE_COMMIT = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)
+    _TASKBAR_HRINIT = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)
+    _TASKBAR_HWND_OP = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.HWND)
 
 
 def default_relaunch_command(app_dir: str, script_rel: str, module_entry: str) -> str:
@@ -249,6 +276,59 @@ def _resolve_window_hwnd(window) -> int:
     return 0
 
 
+def _theme_slug(theme_name: str) -> str:
+    return "".join(ch.lower() for ch in str(theme_name or "default") if ch.isalnum()) or "default"
+
+
+def theme_taskbar_app_id(app_id: str, theme_name: str = "default") -> str:
+    """Scope the window's AppUserModelID by theme so Windows Explorer does not cache one theme's icon."""
+    base = str(app_id or "").strip()
+    if not base:
+        return ""
+    slug = _theme_slug(theme_name)
+    if slug == "default":
+        return base
+    return f"{base}.{slug}"
+
+
+def _refresh_taskbar_button(hwnd: int) -> bool:
+    """Force Windows Explorer to recreate the taskbar button so updated AUMID/icon apply immediately."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    hr_com = _OLE32.CoInitializeEx(None, _COINIT_APARTMENTTHREADED)
+    obj = ctypes.c_void_p()
+    try:
+        hr = _OLE32.CoCreateInstance(
+            ctypes.byref(_CLSID_TASKBAR_LIST), None, _CLSCTX_INPROC_SERVER,
+            ctypes.byref(_IID_ITASKBAR_LIST), ctypes.byref(obj),
+        )
+        if hr != 0 or not obj.value:
+            return False
+        vtable = ctypes.cast(ctypes.cast(obj, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        release = _PROPSTORE_RELEASE(vtable[2])
+        hr_init = _TASKBAR_HRINIT(vtable[3])
+        add_tab = _TASKBAR_HWND_OP(vtable[4])
+        delete_tab = _TASKBAR_HWND_OP(vtable[5])
+        activate_tab = _TASKBAR_HWND_OP(vtable[6])
+        try:
+            if hr_init(obj) != 0:
+                return False
+            win = wintypes.HWND(hwnd)
+            was_foreground = int(_USER32.GetForegroundWindow() or 0) == int(hwnd)
+            delete_tab(obj, win)
+            add_tab(obj, win)
+            if was_foreground:
+                activate_tab(obj, win)
+            return True
+        finally:
+            release(obj)
+    except Exception:
+        return False
+    finally:
+        if hr_com in (0, 1):
+            _OLE32.CoUninitialize()
+
+
 def _write_persistent_taskbar_ico(icon_image, app_folder: str, theme_name: str, fallback_ico: str | None = None) -> str | None:
     if sys.platform != "win32":
         return None
@@ -257,7 +337,7 @@ def _write_persistent_taskbar_ico(icon_image, app_folder: str, theme_name: str, 
         try:
             base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / app_folder
             base.mkdir(parents=True, exist_ok=True)
-            slug = "".join(ch.lower() for ch in str(theme_name or "default") if ch.isalnum()) or "default"
+            slug = _theme_slug(theme_name)
             dest = base / f"{app_folder.lower()}_taskbar_{slug}.ico"
             if dest.is_file() and dest.stat().st_size > 0:
                 return str(dest)
@@ -292,7 +372,7 @@ def apply_window_taskbar_identity(
     theme_name: str = "default",
     fallback_ico: str | None = None,
 ) -> bool:
-    """Set Windows taskbar Jump List name, icon, relaunch command, and AUMID on a top-level Tk window."""
+    """Set Windows taskbar Jump List name, icon, relaunch command, and per-theme AUMID on a top-level Tk window."""
     if sys.platform != "win32":
         return False
     hwnd = _resolve_window_hwnd(window)
@@ -301,13 +381,15 @@ def apply_window_taskbar_identity(
     ico_path = _write_persistent_taskbar_ico(
         icon_image, app_folder or display_name, theme_name, fallback_ico=fallback_ico,
     )
+    window_app_id = theme_taskbar_app_id(app_id, theme_name)
+    # Windows requires Relaunch* properties before AppUserModel.ID on the property store.
     entries = [
-        (_PKEY_AUM_ID, app_id),
         (_PKEY_AUM_RELAUNCH_NAME, display_name),
         (_PKEY_AUM_RELAUNCH_COMMAND, relaunch_command),
     ]
     if ico_path:
         entries.append((_PKEY_AUM_RELAUNCH_ICON, f"{ico_path},0"))
+    entries.append((_PKEY_AUM_ID, window_app_id))
     store = ctypes.c_void_p()
     hr = _SHELL32.SHGetPropertyStoreForWindow(
         wintypes.HWND(hwnd), ctypes.byref(_IID_IPROPERTYSTORE), ctypes.byref(store),
@@ -318,6 +400,7 @@ def apply_window_taskbar_identity(
     release = _PROPSTORE_RELEASE(vtable[2])
     set_value = _PROPSTORE_SETVALUE(vtable[6])
     commit = _PROPSTORE_COMMIT(vtable[7])
+    committed = False
     try:
         for pid, text in entries:
             if not text:
@@ -334,9 +417,12 @@ def apply_window_taskbar_identity(
                     return False
             finally:
                 _OLE32.PropVariantClear(ctypes.byref(pv))
-        return commit(store) == 0
+        committed = commit(store) == 0
     finally:
         release(store)
+    if committed and _USER32.IsWindowVisible(wintypes.HWND(hwnd)):
+        _refresh_taskbar_button(hwnd)
+    return committed
 
 
 def clear_window_taskbar_identity(window) -> bool:
@@ -460,31 +546,15 @@ class SystemTrayIcon:
             pass
 
     def set_icon(self, asset_path: str | None) -> None:
+        if not asset_path or asset_path == self._icon_asset:
+            return
         self._icon_asset = asset_path
         if not tray_supported() or not self._hwnd:
             return
-        old_hicon, old_owned, old_path = self._hicon, self._owns_hicon, self._ico_path
-        self._ico_path = None
-        new_hicon = self._load_hicon()
-        if not new_hicon:
-            self._ico_path = old_path
-            return
-        self._hicon = new_hicon
         try:
-            nid = self._make_nid(_NIF_ICON)
-            _SHELL32.Shell_NotifyIconW(_NIM_MODIFY, ctypes.byref(nid))
+            _USER32.PostMessageW(self._hwnd, _WM_UPDATE_ICON, 0, 0)
         except Exception:
             pass
-        if old_hicon and old_owned and old_hicon != new_hicon:
-            try:
-                _USER32.DestroyIcon(old_hicon)
-            except Exception:
-                pass
-        if old_path and old_path != self._ico_path:
-            try:
-                os.unlink(old_path)
-            except OSError:
-                pass
 
     def _cleanup_ico(self) -> None:
         path = self._ico_path
@@ -581,6 +651,21 @@ class SystemTrayIcon:
                     _SHELL32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(nid))
                 except Exception:
                     pass
+                return 0
+            elif msg == _WM_UPDATE_ICON:
+                old_hicon, old_owned = self._hicon, self._owns_hicon
+                self._cleanup_ico()
+                self._hicon = self._load_hicon()
+                try:
+                    nid = self._make_nid(_NIF_ICON)
+                    _SHELL32.Shell_NotifyIconW(_NIM_MODIFY, ctypes.byref(nid))
+                except Exception:
+                    pass
+                if old_hicon and old_owned:
+                    try:
+                        _USER32.DestroyIcon(old_hicon)
+                    except Exception:
+                        pass
                 return 0
             elif msg == _WM_CLOSE:
                 _USER32.DestroyWindow(hwnd)
